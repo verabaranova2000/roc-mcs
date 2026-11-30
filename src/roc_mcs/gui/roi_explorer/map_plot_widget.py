@@ -18,6 +18,7 @@ from  roc_mcs.gui.roi_explorer.map_tools_widget import MapToolsWidget, pooling_p
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.components.icon_provider import svg_icon
 from roc_mcs.gui.components.floating_legend import FloatingLegendPanel, LegendEntry
+from roc_mcs.gui.components.grouped_combo import configure_grouped_combo
 from roc_mcs.visualization.peak_count_map import peak_count_rgba
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, theme_colors
 from roc_mcs.gui.roi_explorer.plot_display_settings import load_plot_display_settings
@@ -296,6 +297,16 @@ class MapPlotWidget(QWidget):
             ],
             axis_label="Яркость цвета ∝ интегральной интенсивности",
         )
+        # Keep a deterministic stacking order for canvas-child overlays.
+        # The most recently shown/dragged legend is always last (frontmost).
+        self._legend_stack_order = [
+            self._branch_footprint_legend_panel,
+            self.peak_count_legend,
+        ]
+        for legend_panel in tuple(self._legend_stack_order):
+            legend_panel.raised.connect(
+                lambda panel=legend_panel: self._on_legend_panel_raised(panel)
+            )
         
         # Панель вынесена отдельно; публичные атрибуты сохранены для совместимости.
         self.current_cmap = "inferno"
@@ -339,6 +350,10 @@ class MapPlotWidget(QWidget):
         self.scan_combo = QComboBox()
         self.map_combo = QComboBox()
         self.mask_combo = QComboBox()
+        # Group headings are rendered by a delegate; the selected value and
+        # ordinary popup interaction remain those of a standard QComboBox.
+        configure_grouped_combo(self.map_combo)
+        configure_grouped_combo(self.mask_combo)
         self.reduction_combo = QComboBox()
         self.reduction_combo.addItems(["mean", "sum"])
         # Подсказки к полям заголовка
@@ -727,8 +742,30 @@ class MapPlotWidget(QWidget):
             tick.label2.set_fontsize(size)
             tick.label2.set_fontfamily(font)
 
+    def _on_legend_panel_raised(self, panel: FloatingLegendPanel) -> None:
+        """Remember which movable legend the user most recently brought forward."""
+        self._legend_stack_order = [
+            item for item in self._legend_stack_order if item is not panel
+        ] + [panel]
+        self._raise_canvas_overlays()
+
+    def _raise_canvas_overlays(self) -> None:
+        """Keep contrast controls below every visible floating legend.
+
+        Matplotlib's draw_event repositions and raises the Qt contrast controls.
+        Re-applying the overlay order afterwards prevents them from appearing
+        above a movable legend while keeping their hit targets functional when
+        no legend covers them.
+        """
+        for control in (self.range_slider, self.contrast_popup_btn):
+            if control.isVisible():
+                control.raise_()
+        for panel in self._legend_stack_order:
+            if not panel.isHidden():
+                panel.raise_()
+
     def _position_contrast_controls(self, _event=None) -> None:
-        """Привязывает ползунок к зазору, а кнопку — к ширине цветовой шкалы."""
+        """Привязывает ползунок к зазору, кнопку — к шкале; затем упорядочивает overlay."""
         if not hasattr(self, "range_slider") or self.map_image is None or self.cbar is None or self.cax is None:
             self.range_slider.hide(); self.contrast_popup_btn.hide(); return
         cw, ch = max(1, self.canvas.width()), max(1, self.canvas.height())
@@ -740,13 +777,14 @@ class MapPlotWidget(QWidget):
         if gap_px >= slider_w:
             sx = int(round((a.x1 + b.x0) * 0.5 * cw - slider_w / 2))
             self.range_slider.setGeometry(max(0, min(cw - slider_w, sx)), sy, slider_w, sh)
-            self.range_slider.show(); self.range_slider.raise_()
+            self.range_slider.show()
         else: self.range_slider.hide()
         bw = max(1, int(round((b.x1 - b.x0) * cw)))
         visual_h = max(5, min(8, round(bw * 0.82))); hit_w=max(CONTRAST_BUTTON_HIT_WIDTH,bw); hit_h=max(CONTRAST_BUTTON_HIT_HEIGHT,visual_h)
         center_x=int(round((b.x0+b.x1)*0.5*cw)); by=int(round((1.0-b.y0)*ch))+1
         bx=max(0,min(cw-hit_w,center_x-hit_w//2)); by=max(0,min(ch-hit_h,by))
-        self.contrast_popup_btn.set_visual_width(bw); self.contrast_popup_btn.setGeometry(bx,by,hit_w,hit_h); self.contrast_popup_btn.setPalette(self.canvas.palette()); self.contrast_popup_btn.show(); self.contrast_popup_btn.raise_()
+        self.contrast_popup_btn.set_visual_width(bw); self.contrast_popup_btn.setGeometry(bx,by,hit_w,hit_h); self.contrast_popup_btn.setPalette(self.canvas.palette()); self.contrast_popup_btn.show()
+        self._raise_canvas_overlays()
 
     def set_theta_axis(self, values, current_index=None) -> None:
         """Устанавливает угловую ось без лишних сигналов обновления карты."""

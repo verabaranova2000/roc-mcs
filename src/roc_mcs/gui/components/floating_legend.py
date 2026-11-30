@@ -188,6 +188,9 @@ class _DragHeader(QFrame):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            # Bring the panel forward as soon as the user grabs its title bar,
+            # even when the pointer does not move (or the position is clamped).
+            self._panel._raise_to_front()
             self._cursor_origin = event.globalPosition().toPoint()
             self._panel_origin_global = self._panel.mapToGlobal(QPoint(0, 0))
             # QWidget receives the subsequent move/release sequence through
@@ -269,13 +272,15 @@ class _ResizeGrip(QWidget):
 
 
 class FloatingLegendPanel(QFrame):
-    entry_toggled = pyqtSignal(str, bool)
     """Movable, resizable, collapsible and internally scrollable canvas legend.
 
     Create it as a child of the canvas/viewport it should overlay.  Content is
     intentionally supplied by the view so the same frame can host a 2D
     intensity key today and a long branch-ID key in a future 3D view.
     """
+
+    entry_toggled = pyqtSignal(str, bool)
+    raised = pyqtSignal()
 
     def __init__(
         self,
@@ -451,7 +456,12 @@ class FloatingLegendPanel(QFrame):
                 self.move(position)
                 self._user_moved = True
         self.show()
+        self._raise_to_front()
+
+    def _raise_to_front(self) -> None:
+        """Bring this legend above sibling overlays and notify its host."""
         self.raise_()
+        self.raised.emit()
 
     def hide_on_canvas(self) -> None:
         self.hide()
@@ -478,6 +488,7 @@ class FloatingLegendPanel(QFrame):
     def _move_by(self, delta: QPoint) -> None:
         # Kept for older callers; drag handling itself uses absolute positions.
         self._move_to_position(self.pos() + delta)
+        self._raise_to_front()
 
     def _move_to_position(self, position: QPoint) -> None:
         self._user_moved = True

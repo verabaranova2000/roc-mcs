@@ -54,9 +54,10 @@ def test_branch_footprint_renderer_has_no_unresolved_global_names():
     )
 
 
-def test_footprint_annotation_uses_the_map_widgets_active_theme():
+def test_footprints_do_not_add_an_inline_caption_to_detector_axes():
     source = _MAP_WIDGET_SOURCE.read_text(encoding="utf-8")
-    assert "annotation_theme = theme_colors(self._theme)" in source
-    assert 'color=annotation_theme["text"]' in source
-    assert '"facecolor": annotation_theme["base"]' in source
-    assert '"edgecolor": annotation_theme["border"]' in source
+    assert "no inline annotation is rendered" in source
+    assert "self._branch_footprint_provenance_note = None" in source
+    renderer = source.split("def draw_branch_footprints(", 1)[1].split("def draw_rois(", 1)[0]
+    assert "ax.text(" not in renderer
+    assert "annotate(" not in renderer

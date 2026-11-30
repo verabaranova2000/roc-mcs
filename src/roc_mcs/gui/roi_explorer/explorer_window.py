@@ -69,7 +69,10 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QSpli
 from PyQt6.QtCore import Qt, QSize
 
 
-from roc_mcs.roi.h5_scan_repository import H5ScanRepository
+from roc_mcs.roi.h5_scan_repository import H5ScanRepository, BUILTIN_MAPS
+from roc_mcs.gui.components.grouped_combo import (
+    GROUP_HEADER_ROLE, GROUP_ID_ROLE, fit_grouped_combo_popup,
+)
 from roc_mcs.roi.spatial_pooling import PoolSpec, pooled_shape
 from roc_mcs.gui.roi_explorer.roi_manager_widget import _pane_toggle_icon
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
@@ -768,11 +771,13 @@ class RockingCurveExplorerWindow(QMainWindow):
             self.map_widget.scan_combo.setCurrentText(selected_scan)
             self.map_widget.scan_combo.blockSignals(False)
             self._on_scan_changed()
-            if selected_map and self.map_widget.map_combo.findText(selected_map) >= 0:
-                self.map_widget.map_combo.setCurrentText(selected_map)
-                self.selected_map = selected_map
-                self.refresh_map()
-                self.refresh_curves(update_volume=False)
+            if selected_map:
+                map_index = self.map_widget.map_combo.findData(selected_map)
+                if map_index >= 0:
+                    self.map_widget.map_combo.setCurrentIndex(map_index)
+                    self.selected_map = str(selected_map)
+                    self.refresh_map()
+                    self.refresh_curves(update_volume=False)
         else:
             self.refresh_all()
         self.status.showMessage(f"Loaded session JSON: {path} ({restored} ROI(s) restored)")
@@ -912,30 +917,61 @@ class RockingCurveExplorerWindow(QMainWindow):
 
 
     def _populate_map_combo(self) -> None:
-        """Populate source-HDF5 map choices; workflow layers use a grouped catalog."""
+        """Populate source maps in the same compact, framed groups as workflow maps."""
         if self.repo is None or self.selected_scan is None:
             return
-        combo = self.map_widget.map_combo
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItem("—", "__none__")
-        combo.setItemData(0, "Не показывать пространственную карту", Qt.ItemDataRole.ToolTipRole)
+
         maps = list(self.repo.available_maps(self.selected_scan))
+        projection_names = {str(name).casefold() for name in BUILTIN_MAPS}
+        projection_aliases = {
+            "mean_projection": "Среднее по θ",
+            "max_projection": "Максимум по θ",
+            "sum_projection": "Сумма по θ",
+        }
+        projection_tooltips = {
+            "mean_projection": "Среднее значение интенсивности по всем отсчётам угла θ.",
+            "max_projection": "Максимальное значение интенсивности по всем отсчётам угла θ.",
+            "sum_projection": "Сумма интенсивности по всем отсчётам угла θ.",
+        }
+        projection_entries = []
+        additional_entries = []
+        leaf_counts = {}
         for map_name in maps:
-            combo.addItem(str(map_name), str(map_name))
-            combo.setItemData(combo.count() - 1, str(map_name), Qt.ItemDataRole.ToolTipRole)
-        combo.addItem("Срез по θ", "__theta_slice__")
-        combo.setItemData(
-            combo.count() - 1,
-            "Показать интенсивность для одного угла θ; ползунок управляет углом",
-            Qt.ItemDataRole.ToolTipRole,
-        )
+            leaf = str(map_name).rsplit("/", 1)[-1]
+            leaf_counts[leaf] = leaf_counts.get(leaf, 0) + 1
+        for map_name in maps:
+            key = str(map_name)
+            leaf = key.rsplit("/", 1)[-1]
+            normalized = leaf.strip().casefold()
+            normalized_alias = leaf.strip().lower().replace(" ", "_")
+            label = projection_aliases.get(normalized_alias, leaf.replace("_", " "))
+            if normalized_alias not in projection_aliases and leaf_counts.get(leaf, 0) > 1:
+                path_label = "/".join(key.split("/")[-2:])
+                label = path_label.replace("_", " ")
+            tooltip = projection_tooltips.get(normalized_alias, f"HDF5 dataset: {key}")
+            entry = (key, label, tooltip)
+            if normalized in projection_names or normalized.replace("_", " ") in projection_names:
+                projection_entries.append(entry)
+            else:
+                additional_entries.append(entry)
+
+        groups = []
+        if projection_entries:
+            groups.append(("Проекции", projection_entries))
+        if additional_entries:
+            groups.append(("Дополнительные карты", additional_entries))
+        groups.append(("Срезы", [(
+            "__theta_slice__", "Срез по θ",
+            "Показать интенсивность для одного угла θ; ползунок управляет углом.",
+        )]))
+
         if self.selected_map not in maps:
             self.selected_map = maps[0] if maps else None
         selected_data = "__theta_slice__" if self._theta_slice_mode else (self.selected_map or "__none__")
-        idx = combo.findData(selected_data)
-        combo.setCurrentIndex(max(0, idx))
-        combo.blockSignals(False)
+        self._set_combo_grouped(
+            self.map_widget.map_combo, groups, selected_data,
+            none_tip="Не показывать пространственную карту",
+        )
 
         mask_combo = self.map_widget.mask_combo
         mask_combo.blockSignals(True)
@@ -1670,52 +1706,100 @@ class RockingCurveExplorerWindow(QMainWindow):
 
     @staticmethod
     def _set_combo_grouped(combo, groups, selected_key, *, none_label="—", none_tip="Не показывать слой") -> None:
-        """Fill a QComboBox with disabled group headings and stable item keys."""
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItem(none_label, "__none__")
-        combo.setItemData(0, none_tip, Qt.ItemDataRole.ToolTipRole)
-        for group_name, entries in groups:
-            if not entries:
-                continue
-            combo.addItem(f"{group_name}", None)
-            heading_index = combo.count() - 1
-            try:
-                model_item = combo.model().item(heading_index)
-                if model_item is not None:
-                    model_item.setFlags(Qt.ItemFlag.NoItemFlags)
-                    model_item.setToolTip(group_name)
-            except AttributeError:
-                combo.setItemData(heading_index, "group", Qt.ItemDataRole.UserRole + 1)
-            for key, label, tooltip in entries:
-                combo.addItem(str(label), str(key))
-                combo.setItemData(combo.count() - 1, str(tooltip or label), Qt.ItemDataRole.ToolTipRole)
-        data = "__none__" if selected_key is None else str(selected_key)
-        index = combo.findData(data)
-        combo.setCurrentIndex(index if index >= 0 else 0)
-        combo.blockSignals(False)
+        """Fill a QComboBox with framed, non-selectable group headings and stable keys."""
+        previous_block_state = combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem(none_label, "__none__")
+            combo.setItemData(0, none_tip, Qt.ItemDataRole.ToolTipRole)
+            for group_index, (group_name, entries) in enumerate(groups):
+                if not entries:
+                    continue
+                combo.addItem(str(group_name), None)
+                heading_index = combo.count() - 1
+                combo.setItemData(heading_index, True, GROUP_HEADER_ROLE)
+                combo.setItemData(heading_index, str(group_name), Qt.ItemDataRole.ToolTipRole)
+                try:
+                    model_item = combo.model().item(heading_index)
+                    if model_item is not None:
+                        model_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                except AttributeError:
+                    pass
+                for key, label, tooltip in entries:
+                    combo.addItem(str(label), str(key))
+                    item_index = combo.count() - 1
+                    combo.setItemData(item_index, group_index, GROUP_ID_ROLE)
+                    combo.setItemData(item_index, str(tooltip or label), Qt.ItemDataRole.ToolTipRole)
+            data = "__none__" if selected_key is None else str(selected_key)
+            index = combo.findData(data)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            combo.blockSignals(previous_block_state)
+        fit_grouped_combo_popup(combo)
+
+    @staticmethod
+    def _analysis_map_combo_label(layer) -> str:
+        """Return a short selector label; the layer description remains in its tooltip."""
+        key = str(layer.key)
+        labels = {
+            "scan.intensity_sum": "Суммарная интенсивность",
+            "scan.intensity_mean": "Средняя интенсивность",
+            "scan.measured_intensity_sum": "Измеренная интенсивность · сумма",
+            "scan.valid_fraction": "Доля валидных отсчётов",
+            "peaks.max_height": "Высота пика · максимум",
+            "peaks.max_prominence": "Проминентность пика · макс.",
+            "peaks.mean_width": "Ширина пика · среднее",
+            "fit.n_detected": "Число обнаруженных компонент",
+            "fit.n_fitted": "Число успешно подогнанных компонент",
+            "fit.n_fitted_map": "Число подогнанных компонент · карта",
+            "fit.rmse": "RMSE",
+            "fit.redchi": "Приведённый χ²",
+            "fit.chisqr": "χ²",
+            "fit.p95_abs_residual": "|Остаток| · P95",
+            "fit.max_abs_residual": "|Остаток| · макс.",
+            "fit.rmse_over_noise": "RMSE / σ шума",
+            "fit.aic": "AIC",
+            "fit.bic": "BIC",
+            "fit.residual_mean": "Остаток · среднее",
+            "fit.residual_mae": "Остаток · MAE",
+            "fit.residual_rmse_cube": "Остаток · RMSE",
+        }
+        if key in labels:
+            return labels[key]
+        return str(layer.label)
 
     def _analysis_map_groups(self, state):
-        layers = list(self._analysis_menu_items(state, "map_layers"))
+        """Build a stable scientific order independent of the workflow node."""
+        order = (
+            "Проекции",
+            "Параметры пиков",
+            "Параметры подгонки",
+            "Качество и метрики",
+            "RCI-параметры",
+        )
         entries = []
-        for layer in layers:
+        for layer in self._analysis_menu_items(state, "map_layers"):
             key = str(layer.key)
             if key in _CATEGORICAL_MAP_KEYS:
-                # Event/occupancy counts are categorical layers. Their stable
-                # display role is Mask; putting them in Map as well would offer
-                # two conflicting representations of the same quantity.
+                # Categorical event counts are offered only as Mask layers.
                 continue
-            if key.startswith("scan."):
+            if key.startswith("scan.") and key != "scan.valid_fraction":
                 group = "Проекции"
+            elif key.startswith("peaks."):
+                group = "Параметры пиков"
+            elif key in {"fit.n_detected", "fit.n_fitted", "fit.n_fitted_map"}:
+                group = "Параметры подгонки"
             elif key.startswith("hkl.") or key.startswith("branch.parameter."):
                 group = "RCI-параметры"
-            elif key.startswith(("peaks.", "branches.")):
-                group = "Карты параметров"
             else:
                 group = "Качество и метрики"
-            if key == "spikes.count" or key.startswith("fit.") or key == "scan.valid_fraction":
-                group = "Качество и метрики"
-            entries.append((group, key, str(layer.label), str(getattr(layer, "description", ""))))
+            label = self._analysis_map_combo_label(layer)
+            description = str(getattr(layer, "description", "") or "")
+            unit = str(getattr(layer, "unit", "") or "")
+            tooltip = description
+            if unit:
+                tooltip = (tooltip + "\n" if tooltip else "") + f"Единица: {unit}"
+            entries.append((group, key, label, tooltip or str(layer.label)))
 
         selected = tuple(self.branch_manager.selected_branch_ids) if hasattr(self, "branch_manager") else ()
         if self._branch_catalog is not None and len(selected) == 1:
@@ -1726,19 +1810,19 @@ class RockingCurveExplorerWindow(QMainWindow):
                     if not parameter:
                         continue
                     key = f"branch.parameter.{branch_id}.{parameter}"
+                    unit = str(field.get("unit", ""))
                     if self._branch_parameter_layer is not None and key == str(self._branch_parameter_layer.key):
-                        label = str(self._branch_parameter_layer.label)
                         tooltip = str(self._branch_parameter_layer.description)
                     else:
-                        unit = str(field.get("unit", ""))
                         name = str(field.get("label", parameter))
-                        label = f"Ветвь {branch_id} · {name}" + (f" [{unit}]" if unit else "")
-                        tooltip = f"Построить пространственную карту параметра {name} для единственной выбранной ветви {branch_id}."
+                        tooltip = f"Пространственная карта параметра {name} для единственной выбранной ветви {branch_id}."
+                    label = f"Ветвь {branch_id} · {parameter}"
+                    if unit:
+                        tooltip = (tooltip + "\n" if tooltip else "") + f"Единица: {unit}"
                     entries.append(("RCI-параметры", key, label, tooltip))
             except (ValueError, TypeError, KeyError):
                 pass
 
-        order = ("Проекции", "Карты параметров", "Качество и метрики", "RCI-параметры")
         grouped = []
         for group in order:
             values = [(key, label, tip) for actual, key, label, tip in entries if actual == group]
