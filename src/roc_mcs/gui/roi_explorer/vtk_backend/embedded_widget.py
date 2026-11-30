@@ -105,6 +105,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
     # Emitted after the VTK toolbar receives a new physical theta axis.
     # The explorer uses it to re-evaluate 2D/3D range-link compatibility.
     theta_range_axis_changed = QtCore.pyqtSignal(object)
+    # Emitted only when a visible peak marker with a valid branch_id is
+    # double-clicked in the native VTK viewport.
+    branch_double_clicked = QtCore.pyqtSignal(int)
 
     # Choose one of the four supplied scientific source symbols (1..4).
     # 1 is the default nested-volume/cube glyph.
@@ -132,6 +135,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._scene = None
         self._display = None
         self._peak_hover_observer_id = None
+        self._peak_double_click_observer_id = None
         self._last_hover_peak_key = None
         self._last_hover_pick_time = 0.0
         self._payload = None
@@ -1526,6 +1530,10 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
                 self._peak_hover_observer_id = interactor.AddObserver(
                     "MouseMoveEvent", self._on_peak_hover, 0.10
                 )
+            if self._peak_double_click_observer_id is None:
+                self._peak_double_click_observer_id = interactor.AddObserver(
+                    "LeftButtonPressEvent", self._on_peak_double_click, 0.10
+                )
             self.tools.apply_theme(self._theme)
             self.tools.set_scene_available(False)
             if self.display is None:
@@ -1990,6 +1998,45 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._last_hover_peak_key = None
         QtWidgets.QToolTip.hideText()
 
+    def _peak_pick_tolerance(self) -> float:
+        window_size = (
+            self._render_window.GetSize()
+            if self._render_window is not None else (800, 600)
+        )
+        min_dimension = max(1, min(int(window_size[0]), int(window_size[1])))
+        return max(
+            0.006,
+            min(0.030, 1.8 * float(self.peak_marker_size.value()) / min_dimension),
+        )
+
+    def _on_peak_double_click(self, _caller=None, _event=None) -> None:
+        """Select the branch under a QVTK double-click without consuming it."""
+        scene = self._scene
+        interactor = self._interactor
+        marker_actor = getattr(scene, "_peak_marker_actor", None) if scene is not None else None
+        if (
+            self._closed or self._release_in_progress
+            or scene is None or interactor is None
+            or marker_actor is None or not marker_actor.GetVisibility()
+        ):
+            return
+        try:
+            # QVTKRenderWindowInteractor forwards Qt MouseButtonDblClick as a
+            # LeftButtonPressEvent with repeat=1. A normal press has repeat=0.
+            if int(interactor.GetRepeatCount()) != 1:
+                return
+            position = interactor.GetEventPosition()
+            info = scene.pick_peak_at_display(
+                float(position[0]), float(position[1]),
+                tolerance=self._peak_pick_tolerance(),
+            )
+            if info is None or info.get("branch_id") is None:
+                return
+            self.branch_double_clicked.emit(int(info["branch_id"]))
+        except Exception:
+            # Picking is an optional UI gesture; never interrupt VTK camera input.
+            logger.debug("Не удалось выбрать ветвь двойным щелчком в 3D", exc_info=True)
+
     def _on_peak_hover(self, _caller=None, _event=None) -> None:
         """Low-cost hover inspection for the currently rendered peak glyphs."""
         scene = self._scene
@@ -2006,14 +2053,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._last_hover_pick_time = now
         try:
             position = interactor.GetEventPosition()
-            window_size = self._render_window.GetSize() if self._render_window is not None else (800, 600)
-            min_dimension = max(1, min(int(window_size[0]), int(window_size[1])))
-            tolerance = max(
-                0.006,
-                min(0.030, 1.8 * float(self.peak_marker_size.value()) / min_dimension),
-            )
             info = scene.pick_peak_at_display(
-                float(position[0]), float(position[1]), tolerance=tolerance
+                float(position[0]), float(position[1]),
+                tolerance=self._peak_pick_tolerance(),
             )
         except Exception:
             logger.debug("Не удалось определить пик под курсором в 3D", exc_info=True)
@@ -2728,6 +2770,12 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
                 except Exception:
                     logger.debug("Не удалось снять peak-hover observer", exc_info=True)
             self._peak_hover_observer_id = None
+            if self._interactor is not None and self._peak_double_click_observer_id is not None:
+                try:
+                    self._interactor.RemoveObserver(self._peak_double_click_observer_id)
+                except Exception:
+                    logger.debug("Не удалось снять peak-double-click observer", exc_info=True)
+            self._peak_double_click_observer_id = None
             if self._interactor is not None and self._view_state_interaction_observer_id is not None:
                 try:
                     self._interactor.RemoveObserver(self._view_state_interaction_observer_id)

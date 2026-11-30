@@ -24,8 +24,8 @@ GROUP_ID_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 class GroupedComboBoxDelegate(QStyledItemDelegate):
     """Paint non-selectable group headings and a light frame around each group."""
 
-    HEADER_HEIGHT = 23
-    ITEM_MIN_HEIGHT = 25
+    HEADER_HEIGHT = 19
+    ITEM_MIN_HEIGHT = 21
     HORIZONTAL_INSET = 7
 
     @staticmethod
@@ -124,7 +124,22 @@ class GroupedComboBoxDelegate(QStyledItemDelegate):
 
 
 def configure_grouped_combo(combo: QComboBox) -> None:
-    """Install the framed-section delegate once on a layer selector."""
+    """Install a compact popup delegate without changing layer identities."""
+    view = combo.view()
+    # Keep the popup denser than the surrounding controls while respecting
+    # unusually small system fonts. The selected-value field keeps its own
+    # existing font and stylesheet; only the expanded list is compacted.
+    popup_font = QFont(view.font())
+    point_size = float(popup_font.pointSizeF())
+    if point_size > 8.0:
+        popup_font.setPointSizeF(min(9.0, point_size - 0.5))
+    else:
+        pixel_size = int(popup_font.pixelSize())
+        if pixel_size > 10:
+            popup_font.setPixelSize(max(8, round(pixel_size * 0.92)))
+    view.setFont(popup_font)
+    if hasattr(view, "setSpacing"):
+        view.setSpacing(0)
     if not isinstance(combo.itemDelegate(), GroupedComboBoxDelegate):
         combo.setItemDelegate(GroupedComboBoxDelegate(combo))
 

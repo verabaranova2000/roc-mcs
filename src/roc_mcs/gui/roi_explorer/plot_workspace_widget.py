@@ -81,8 +81,15 @@ class _PlotMdiArea(QMdiArea):
         self._viewport_timer.setSingleShot(True)
         self._viewport_timer.setInterval(16)
         self._viewport_timer.timeout.connect(self._fit_after_viewport_resize)
-        # Visibility changes are laid out synchronously in show_panel(); do not
-        # schedule a second 100 ms layout which caused the visible overlap/flicker.
+        # A side-manager rail changes the MDI viewport without changing the
+        # user's chosen panel layout. Coalesce only those structural changes
+        # into one layout pass after QSplitter has delivered its resize events.
+        # Ordinary MDI window moves/resizes remain fully user-controlled.
+        self._workspace_layout_pending = False
+        self._workspace_layout_timer = QTimer(self)
+        self._workspace_layout_timer.setSingleShot(True)
+        self._workspace_layout_timer.setInterval(0)
+        self._workspace_layout_timer.timeout.connect(self._apply_pending_workspace_layout)
         self.panel_visibility_changed.connect(self._schedule_save)
 
     def _queue_initial_layout(self):
@@ -99,6 +106,8 @@ class _PlotMdiArea(QMdiArea):
     def showEvent(self, event):
         super().showEvent(event)
         self._queue_initial_layout()
+        if self._workspace_layout_pending:
+            self._workspace_layout_timer.start()
 
     def add_plot(self, key, title, widget, *, initial_visible=True, on_close=None):
         win = _PlotSubWindow(self, key, title, on_close=on_close)
@@ -156,6 +165,8 @@ class _PlotMdiArea(QMdiArea):
             if self._maximized_key == key:
                 self._maximized_key = None
             QTimer.singleShot(0, lambda panel_key=key: self._restack_panel(panel_key))
+            if self._workspace_layout_pending:
+                QTimer.singleShot(0, lambda: self._workspace_layout_timer.start())
 
         if bool(old_state & minimized) and not bool(new_state & minimized):
             QTimer.singleShot(0, lambda panel_key=key: self._notify_panel_restored(panel_key))
@@ -177,6 +188,40 @@ class _PlotMdiArea(QMdiArea):
         if self.is_panel_visible(key):
             self._restack_panel(key)
             self.panel_restored.emit(key)
+            if self._workspace_layout_pending:
+                self._workspace_layout_timer.start()
+
+    def request_workspace_layout(self) -> None:
+        """Reapply the selected MDI layout after a side rail changes width.
+
+        The request is deliberately deferred to the next event-loop turn so
+        QSplitter/QWidget resize propagation is complete before geometries are
+        measured. Repeated manager signals collapse into one inexpensive pass.
+        A maximized subwindow is never disturbed; the pending request is applied
+        when that window is restored.
+        """
+        self._workspace_layout_pending = True
+        if self.isVisible():
+            self._workspace_layout_timer.start()
+
+    def _apply_pending_workspace_layout(self) -> None:
+        if not self._workspace_layout_pending or not self.isVisible():
+            return
+        if not self._initial_layout_done:
+            self._queue_initial_layout()
+            return
+        if self._current_maximized_key() is not None:
+            # Keep the request pending. _on_window_state_changed schedules it
+            # again after the maximized panel has been restored.
+            return
+        bounds = self._bounds()
+        if bounds.width() < 120 or bounds.height() < 100:
+            return
+        if not self._visible():
+            self._workspace_layout_pending = False
+            return
+        self._workspace_layout_pending = False
+        self._apply_layout(self._layout_choice)
 
     def _on_subwindow_closed(self, key):
         self._maximized_key = None if self._maximized_key == key else self._maximized_key
@@ -265,6 +310,8 @@ class _PlotMdiArea(QMdiArea):
             self._initial_layout_done = True
             self._viewport_size = self.viewport().size()
             self._area_size = self.size()
+            if self._workspace_layout_pending:
+                self._workspace_layout_timer.start()
             return
 
         prev = saved.get("viewport_size") or [bounds.width(), bounds.height()]
@@ -299,6 +346,8 @@ class _PlotMdiArea(QMdiArea):
         self._initial_layout_done = True
         self._viewport_size = self.viewport().size()
         self._area_size = self.size()
+        if self._workspace_layout_pending:
+            self._workspace_layout_timer.start()
 
     def set_layout_choice(self, choice):
         if choice not in _LAYOUTS:
@@ -455,6 +504,8 @@ class _PlotMdiArea(QMdiArea):
         elif not old.isValid():
             self._area_size = new
             self._viewport_size = self.viewport().size()
+        if self._workspace_layout_pending and self.isVisible():
+            self._workspace_layout_timer.start()
 
     def _fit_after_viewport_resize(self):
         bounds = self._bounds()
@@ -600,6 +651,10 @@ class PlotWorkspaceWidget(QSplitter):
         for key,button in self._layout_preview_buttons.items():button.set_selected(key==self.mdi_area._layout_choice)
     def set_branch_manager_visible(self, visible: bool) -> None:
         visible = bool(visible)
+        previous_state = (
+            bool(self._branch_manager_enabled),
+            bool(self.branch_manager.is_expanded),
+        )
         self._branch_manager_enabled = visible
         if not visible and self.branch_manager.is_expanded:
             self._manager_layout_guard = True
@@ -613,6 +668,9 @@ class PlotWorkspaceWidget(QSplitter):
              else BRANCH_RAIL_COMPACT_WIDTH) if visible else 0
         )
         self._apply_manager_sizes()
+        current_state = (bool(self._branch_manager_enabled), bool(self.branch_manager.is_expanded))
+        if current_state != previous_state:
+            self.mdi_area.request_workspace_layout()
 
     def _on_manager_expanded(self, which: str, expanded: bool) -> None:
         if self._manager_layout_guard:
@@ -626,6 +684,7 @@ class PlotWorkspaceWidget(QSplitter):
             self._apply_manager_sizes()
         finally:
             self._manager_layout_guard = False
+        self.mdi_area.request_workspace_layout()
 
     def _apply_manager_sizes(self, requested_plot_width: int | None = None) -> None:
         total = max(

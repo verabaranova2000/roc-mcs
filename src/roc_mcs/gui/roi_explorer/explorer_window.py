@@ -488,6 +488,7 @@ class RockingCurveExplorerWindow(QMainWindow):
         # their splitter geometry. The legacy 3-pane callback is intentionally
         # not connected because the workspace now has four conceptual regions.
         self.branch_manager.selection_changed.connect(self._on_branch_selection_changed)
+        self.volume_widget.branch_double_clicked.connect(self.branch_manager.select_branch)
         self.branch_manager.color_changed.connect(self._on_branch_color_changed)
         self.branch_manager.footprints_toggled.connect(self._on_branch_footprints_toggled)
         self.branch_manager.focus_3d_toggled.connect(self._on_branch_focus_3d_toggled)

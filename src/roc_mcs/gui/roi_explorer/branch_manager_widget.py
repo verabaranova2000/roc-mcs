@@ -38,6 +38,7 @@ class _BranchListModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
+        self._row_by_branch_id: dict[int, int] = {}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
@@ -75,7 +76,15 @@ class _BranchListModel(QAbstractListModel):
     def set_rows(self, rows: Iterable[dict[str, Any]]) -> None:
         self.beginResetModel()
         self._rows = [dict(row) for row in rows]
+        self._row_by_branch_id = {
+            int(row["branch_id"]): row_index
+            for row_index, row in enumerate(self._rows)
+        }
         self.endResetModel()
+
+    def index_for_branch_id(self, branch_id: int) -> QModelIndex:
+        row = self._row_by_branch_id.get(int(branch_id))
+        return self.index(row, 0) if row is not None else QModelIndex()
 
     def update_color(self, branch_id: int, color: str) -> None:
         for index, row in enumerate(self._rows):
@@ -476,6 +485,30 @@ class BranchManagerWidget(QWidget):
             int(row["branch_id"]): str(row["color"])
             for row in self.model._rows
         }
+
+    def select_branch(self, branch_id: int) -> bool:
+        """Select one branch and reveal its row without expanding the manager.
+
+        The model's ID index avoids scanning large branch catalogs on a double
+        click. Selection is routed through the existing Qt selection model so
+        all ordinary branch-selection synchronization remains authoritative.
+        """
+        try:
+            branch_id = int(branch_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        index = self.model.index_for_branch_id(branch_id)
+        if not index.isValid():
+            return False
+        selection_model = self.view.selectionModel()
+        selection_model.setCurrentIndex(
+            index,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self.view.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+        self.view.viewport().update()
+        return True
 
     def clear_selection(self) -> None:
         self.view.selectionModel().clearSelection()
