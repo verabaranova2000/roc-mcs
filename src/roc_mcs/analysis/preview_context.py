@@ -29,6 +29,146 @@ def _branch_catalog_preview_columns() -> tuple[str, ...]:
     )))
 
 
+
+def _restore_branch_analysis_inclusion(bundle: Any) -> None:
+    """Restore and validate the branch-size decision in a renderer-only bundle.
+
+    Current artifacts persist ``analysis_included`` on event rows and in the
+    compact ``branch_sizes`` table. If one representation is missing, the
+    other one (or the recorded threshold) restores it. A modern filtered
+    artifact is never silently treated as an all-included legacy catalogue.
+    """
+    import pandas as pd
+
+    tables = getattr(bundle, "tables", None)
+    if not isinstance(tables, dict):
+        return
+    catalog = tables.get("branch_catalog")
+    if catalog is None or getattr(catalog, "empty", True):
+        return
+
+    metadata = getattr(bundle, "metadata", {}) or {}
+    selection = metadata.get("branch_selection", {}) if hasattr(metadata, "get") else {}
+    if not hasattr(selection, "get"):
+        selection = {}
+    try:
+        minimum = int(selection.get("min_branch_events"))
+    except (TypeError, ValueError, OverflowError):
+        minimum = None
+    if minimum is not None and minimum < 1:
+        minimum = None
+
+    def as_included(value: Any) -> bool:
+        try:
+            if pd.isna(value):
+                return False
+        except (TypeError, ValueError):
+            pass
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"true", "1", "yes", "y", "да"}
+
+    branch_sizes = tables.get("branch_sizes")
+    inclusion_by_id: dict[int, bool] = {}
+    size_by_id: dict[int, int] = {}
+    if branch_sizes is not None and not getattr(branch_sizes, "empty", True):
+        if "branch_id" in branch_sizes.columns:
+            for row in branch_sizes.itertuples(index=False):
+                try:
+                    branch_id = int(getattr(row, "branch_id"))
+                except (TypeError, ValueError, OverflowError, AttributeError):
+                    continue
+                if hasattr(row, "analysis_included"):
+                    inclusion_by_id[branch_id] = as_included(getattr(row, "analysis_included"))
+                if hasattr(row, "event_count"):
+                    try:
+                        size_by_id[branch_id] = int(getattr(row, "event_count"))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+
+    # If event rows already carry the flag, keep it authoritative but validate
+    # it against the compact sizes table or the recorded threshold whenever
+    # those independent representations are available.
+    if "analysis_included" in catalog.columns:
+        expected_by_id = dict(inclusion_by_id)
+        if not expected_by_id and minimum is not None:
+            if size_by_id:
+                counts_by_id = size_by_id
+            else:
+                numeric_ids = pd.to_numeric(catalog["branch_id"], errors="coerce")
+                counts_by_id = {
+                    int(branch_id): int(count)
+                    for branch_id, count in numeric_ids.dropna().astype("int64").value_counts().items()
+                }
+            expected_by_id = {
+                branch_id: event_count >= minimum
+                for branch_id, event_count in counts_by_id.items()
+            }
+        if expected_by_id:
+            branch_ids = pd.to_numeric(catalog["branch_id"], errors="coerce")
+            expected = branch_ids.map(expected_by_id)
+            if expected.isna().any():
+                missing = sorted({
+                    int(value) for value in branch_ids[expected.isna()].dropna().unique()
+                })
+                raise ValueError(
+                    "Таблица/порог фильтрации не содержит статус для "
+                    f"branch_id={missing}; предпросмотр не будет скрывать расхождение."
+                )
+            actual = catalog["analysis_included"].map(as_included)
+            if not actual.equals(expected.astype(bool)):
+                raise ValueError(
+                    "analysis_included в branch_catalog расходится с branch_sizes "
+                    "или записанным порогом размера; проверьте целостность артефакта."
+                )
+        return
+
+    if not inclusion_by_id and minimum is not None:
+        if size_by_id:
+            inclusion_by_id = {
+                branch_id: event_count >= minimum
+                for branch_id, event_count in size_by_id.items()
+            }
+        else:
+            # Each branch_catalog row is one peak event. Group size is the
+            # original event_count used by the branch-size threshold.
+            counts = pd.to_numeric(catalog["branch_id"], errors="coerce").dropna().astype("int64").value_counts()
+            inclusion_by_id = {
+                int(branch_id): int(event_count) >= minimum
+                for branch_id, event_count in counts.items()
+            }
+
+    if inclusion_by_id:
+        branch_ids = pd.to_numeric(catalog["branch_id"], errors="coerce")
+        missing = sorted({
+            int(value) for value in branch_ids.dropna().unique()
+            if int(value) not in inclusion_by_id
+        })
+        if missing:
+            raise ValueError(
+                "Таблица branch_sizes не содержит статус фильтрации для "
+                f"branch_id={missing}; предпросмотр не будет ошибочно считать их принятыми."
+            )
+        catalog["analysis_included"] = branch_ids.map(inclusion_by_id).fillna(False).astype(bool)
+        return
+
+    has_filter_metadata = bool(
+        selection
+        or metadata.get("n_analysis_branches") is not None
+        or metadata.get("n_excluded_branches") is not None
+        or metadata.get("branch_size_filter") is not None
+    )
+    if has_filter_metadata:
+        raise ValueError(
+            "Артефакт ветвей содержит метаданные фильтра размера, но не содержит "
+            "достаточных данных для восстановления analysis_included. "
+            "Повторно выполните этап «Определение ветвей» актуальной версией."
+        )
+
+    # Legacy artifact compatibility: before the branch-size filter existed,
+    # all catalogue rows participated in downstream processing.
+    catalog["analysis_included"] = True
+
 def _require_successful_ancestor(history: Any, node_id: str, output_name: str):
     node = history.find_ancestor_output(node_id, output_name)
     if node is None:
@@ -112,8 +252,11 @@ def _branch_preview_context(node: Any, history: Any, executor: Any) -> dict[str,
     # simply omit the optional columns through missing_columns_ok.
     branch_catalog_columns = _branch_catalog_preview_columns()
     branch_bundle_selection = {
-        "tables": ("branch_catalog", "branch_edges"),
-        "columns": {"branch_catalog": branch_catalog_columns},
+        "tables": ("branch_catalog", "branch_edges", "branch_sizes"),
+        "columns": {
+            "branch_catalog": branch_catalog_columns,
+            "branch_sizes": ("branch_id", "event_count", "analysis_included"),
+        },
     }
     if node.operation_id == "peaks.branches":
         branch_node = node
@@ -225,6 +368,8 @@ def _branch_preview_context(node: Any, history: Any, executor: Any) -> dict[str,
             )
         else:
             raise RuntimeError(f"Неподдерживаемый branch preview для {node.operation_id!r}.")
+
+    _restore_branch_analysis_inclusion(branches_bundle)
 
     position_ref = branch_node.input_refs.get(position_port)
     if not isinstance(position_ref, dict) or not position_ref.get("node_id"):

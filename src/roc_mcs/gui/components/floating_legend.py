@@ -46,10 +46,15 @@ class _AlphaGradientRows(QWidget):
         self.font_scale = 0.84
         self.setMinimumWidth(188)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumHeight(142)
+        self.setMinimumHeight(self.sizeHint().height())
 
     def sizeHint(self) -> QSize:
-        return QSize(242, max(142, 58 + len(self.rows) * 19))
+        # Match the actual drawing geometry: header, N alpha strips, end labels
+        # and the axis description. One/two-row legends no longer reserve a
+        # large blank block beneath their content.
+        # The final axis-label text ends at y=61+18*N in paintEvent.
+        # Keep only a 3 px lower inset instead of a fixed empty tail.
+        return QSize(242, max(64, 64 + len(self.rows) * 18))
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -118,6 +123,7 @@ class _LegendEntryList(QWidget):
     def __init__(self, entries: Iterable[LegendEntry], parent=None, on_action=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
+        self._layout = layout
         layout.setContentsMargins(7, 6, 7, 6)
         layout.setSpacing(4)
         self._entry_labels: list[tuple[QWidget, QLabel | None]] = []
@@ -158,7 +164,15 @@ class _LegendEntryList(QWidget):
             layout.addLayout(row)
         layout.addStretch(1)
         self.setMinimumWidth(178)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(self.sizeHint().height())
         self.set_font_scale(self.font_scale)
+
+    def sizeHint(self) -> QSize:
+        return self._layout.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
 
     def set_font_scale(self, scale: float) -> None:
         self.font_scale = max(0.70, min(1.20, float(scale)))
@@ -256,10 +270,13 @@ class _ResizeGrip(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._start_global is not None and event.buttons() & Qt.MouseButton.LeftButton:
             delta = event.globalPosition().toPoint() - self._start_global
-            self._panel.resize(
+            new_size = QSize(
                 max(self._panel.minimumWidth(), self._start_size.width() + delta.x()),
                 max(self._panel.minimumHeight(), self._start_size.height() + delta.y()),
             )
+            if new_size != self._panel.size():
+                self._panel._user_resized = True
+                self._panel.resize(new_size)
             self._panel._clamp_to_parent()
             event.accept()
             return
@@ -298,6 +315,7 @@ class FloatingLegendPanel(QFrame):
         self._margin = max(0, int(margin))
         self._expanded_size = QSize(default_size)
         self._user_moved = False
+        self._user_resized = False
         self._collapsed = False
         self._content_widget: QWidget | None = None
         self._font_scale = 0.84
@@ -385,6 +403,7 @@ class FloatingLegendPanel(QFrame):
         self._content_widget = widget
         widget.setParent(self.scroll_area)
         self.scroll_area.setWidget(widget)
+        self._fit_to_content_if_automatic()
 
     def set_alpha_gradient_rows(
         self,
@@ -430,7 +449,10 @@ class FloatingLegendPanel(QFrame):
             self.setMaximumHeight(620)
             self.scroll_area.show()
             self.resize_grip.show()
-            self.resize(self._expanded_size)
+            if self._user_resized:
+                self.resize(self._expanded_size)
+            else:
+                self._fit_to_content_if_automatic()
             self.collapse_button.setText("−")
             self.collapse_button.setToolTip("Свернуть легенду")
         else:
@@ -442,6 +464,38 @@ class FloatingLegendPanel(QFrame):
             self.collapse_button.setText("＋")
             self.collapse_button.setToolTip("Развернуть легенду")
         self._clamp_to_parent()
+
+    def _fit_to_content_if_automatic(self) -> None:
+        """Use the content's real height until the user explicitly resizes it."""
+        if self._user_resized or self._collapsed or self._content_widget is None:
+            return
+        content_layout = self._content_widget.layout()
+        if content_layout is not None:
+            content_layout.activate()
+        self._content_widget.ensurePolished()
+        content_hint = self._content_widget.sizeHint()
+        content_height = max(
+            int(content_hint.height()),
+            int(self._content_widget.minimumSizeHint().height()),
+        )
+        # Outer frame (2 px), header (27 px), and the one-pixel body bottom
+        # margin are the only vertical overhead outside the legend content.
+        desired_height = max(self.minimumHeight(), self.header.height() + content_height + 4)
+        parent = self.parentWidget()
+        if parent is not None:
+            available_height = max(
+                self.header.height() + 2,
+                parent.height() - 2 * self._margin,
+            )
+            desired_height = min(desired_height, available_height)
+        desired_height = min(desired_height, self.maximumHeight())
+        self._expanded_size = QSize(self.width(), desired_height)
+        if self.height() != desired_height:
+            self.resize(self.width(), desired_height)
+        if self._user_moved:
+            self._clamp_to_parent()
+        else:
+            self._place_initially()
 
     def show_on_canvas(self, *, position: QPoint | None = None) -> None:
         """Show above the canvas, optionally at a view-selected anchor point.
@@ -531,7 +585,14 @@ class FloatingLegendPanel(QFrame):
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
-            if not self._user_moved and not self._collapsed:
-                self._place_initially()
-            self._clamp_to_parent()
+            if not self._collapsed and not self._user_resized:
+                # The canvas may be resized after the legend receives its
+                # content (for example during the first MDI layout pass).
+                # Recompute the natural height against the now-real viewport;
+                # a manually moved panel keeps its anchor and is only clamped.
+                self._fit_to_content_if_automatic()
+            else:
+                if not self._user_moved and not self._collapsed:
+                    self._place_initially()
+                self._clamp_to_parent()
         return super().eventFilter(watched, event)

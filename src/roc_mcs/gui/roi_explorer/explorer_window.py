@@ -501,6 +501,9 @@ class RockingCurveExplorerWindow(QMainWindow):
         # their splitter geometry. The legacy 3-pane callback is intentionally
         # not connected because the workspace now has four conceptual regions.
         self.branch_manager.selection_changed.connect(self._on_branch_selection_changed)
+        self.branch_manager.excluded_branches_visibility_changed.connect(
+            self.volume_widget.set_excluded_branches_visible
+        )
         self.volume_widget.branch_double_clicked.connect(self.branch_manager.select_branch)
         self.volume_widget.branch_ctrl_double_clicked.connect(
             self.branch_manager.toggle_branch_selection
@@ -933,8 +936,13 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._request_volume_refresh()
 
 
-    def _populate_map_combo(self) -> None:
-        """Populate source maps in the same compact, framed groups as workflow maps."""
+    def _populate_map_combo(self, *, refresh: bool = True) -> None:
+        """Populate source maps in the same compact, framed groups as workflow maps.
+
+        ``refresh=False`` is used when returning from a workflow preview: the
+        selector must be restored before the normal single ``refresh_all`` pass,
+        without drawing the source view twice.
+        """
         if self.repo is None or self.selected_scan is None:
             return
 
@@ -1000,8 +1008,9 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._set_theta_axis_for_current_scan()
         self.map_widget.set_theta_slice_mode(self._theta_slice_mode)
         self._sync_theta_range_context()
-        self.refresh_map()
-        self.refresh_curves()
+        if refresh:
+            self.refresh_map()
+            self.refresh_curves()
 
     @staticmethod
     def _scan_field(scan, key, default=None):
@@ -1475,13 +1484,50 @@ class RockingCurveExplorerWindow(QMainWindow):
         # Use the normal map refresh path; VTK has already updated synchronously.
         self._theta_render_timer.start(0)
 
+    def _activate_theta_slice_view(self) -> bool:
+        """Activate the θ slice of the currently displayed source/preview cube."""
+        if self._analysis_view is not None and not self._analysis_theta_slice_available(self._analysis_view):
+            self.status.showMessage(
+                "Срез по θ недоступен: результат workflow не содержит согласованный куб Y×X×θ.",
+                8000,
+            )
+            return False
+        self._theta_slice_mode = True
+        self.map_widget.set_theta_slice_mode(True)
+        if self._analysis_view is not None and self._analysis_mask_key is not None:
+            # Masks are XY overlays; the slice view is a separate scalar layer.
+            # Clear the UI selection too, rather than leaving a selected overlay
+            # that is intentionally not drawn on the θ slice.
+            self.set_analysis_mask_layer(None, refresh=False)
+        self._set_analysis_contrast_mode(None)
+        self._set_theta_axis_for_current_scan()
+        self._sync_theta_range_context()
+        return True
+
+    def _deactivate_theta_slice_view(self) -> None:
+        """Leave the special θ-slice view and restore normal volume context."""
+        if not self._theta_slice_mode:
+            return
+        self._theta_slice_mode = False
+        self.map_widget.set_theta_slice_mode(False)
+        self._sync_volume_theta_context()
+        if self._show_theta_guide:
+            self.curve_widget.set_theta_guide(None)
+
     def _on_map_changed(self, *args) -> None:
         combo = self.map_widget.map_combo
         value = combo.currentData()
         if self._analysis_view is not None:
+            if value == "__theta_slice__":
+                if self._activate_theta_slice_view():
+                    self.refresh_map()
+                    if self._show_theta_guide:
+                        self.curve_widget.set_theta_guide(self._current_theta_value())
+                else:
+                    self._sync_analysis_result_menus(self._analysis_view)
+                return
+            self._deactivate_theta_slice_view()
             if value in (None, "__none__"):
-                self._theta_slice_mode = False
-                self.map_widget.set_theta_slice_mode(False)
                 self.set_analysis_map_layer(None)
                 return
             if isinstance(value, str) and value.startswith("branch.parameter."):
@@ -1494,32 +1540,17 @@ class RockingCurveExplorerWindow(QMainWindow):
                     except (ValueError, TypeError, KeyError, IndexError) as exc:
                         self.status.showMessage(f"Не удалось построить карту параметра ветви: {exc}", 10000)
                 return
-            if value == "__theta_slice__":
-                return
-            self._theta_slice_mode = False
-            self.map_widget.set_theta_slice_mode(False)
-            self._sync_volume_theta_context()
-            if self._show_theta_guide:
-                self.curve_widget.set_theta_guide(None)
             self.set_analysis_map_layer(str(value))
             return
 
         if value == "__theta_slice__":
-            self._theta_slice_mode = True
-            self._set_analysis_contrast_mode(None)
-            self._set_theta_axis_for_current_scan()
-            self.map_widget.set_theta_slice_mode(True)
-            self._sync_theta_range_context()
-            self.refresh_map()
-            if self._show_theta_guide:
-                self.curve_widget.set_theta_guide(self._current_theta_value())
+            if self._activate_theta_slice_view():
+                self.refresh_map()
+                if self._show_theta_guide:
+                    self.curve_widget.set_theta_guide(self._current_theta_value())
             return
-        self._theta_slice_mode = False
+        self._deactivate_theta_slice_view()
         self._set_analysis_contrast_mode(None)
-        self.map_widget.set_theta_slice_mode(False)
-        self._sync_volume_theta_context()
-        if self._show_theta_guide:
-            self.curve_widget.set_theta_guide(None)
         self.selected_map = None if value in (None, "__none__") else str(value)
         self._sync_theta_range_context()
         self.refresh_map()
@@ -1655,6 +1686,36 @@ class RockingCurveExplorerWindow(QMainWindow):
             for layer in getattr(state, "map_layers", ())
             if str(layer.key) not in _CATEGORICAL_MAP_KEYS
         }
+
+    @staticmethod
+    def _analysis_theta_slice_available(state) -> bool:
+        """Whether the current preview exposes a valid Y×X×θ data cube.
+
+        A θ slice is a view operation over the preview's own 3D data, not a
+        scalar Map layer. The selector offers it only when the physical θ axis
+        matches the last dimension of that cube.
+        """
+        if state is None:
+            return False
+        try:
+            shape = tuple(np.shape(getattr(state, "data_yxt", None)))
+            theta = np.asarray(
+                getattr(state, "theta", ()), dtype=np.float64
+            ).reshape(-1)
+            if len(shape) != 3 or theta.size == 0 or shape[2] != theta.size:
+                return False
+            if not np.isfinite(theta).all():
+                return False
+            if theta.size > 1:
+                delta = np.diff(theta)
+                if not (np.all(delta > 0.0) or np.all(delta < 0.0)):
+                    return False
+            valid_mask = getattr(state, "valid_mask_yxt", None)
+            if valid_mask is not None and tuple(np.shape(valid_mask)) != shape:
+                return False
+            return True
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
 
     @staticmethod
     def _preferred_analysis_map_key(state, available_keys: set[str] | None = None) -> str | None:
@@ -1845,6 +1906,13 @@ class RockingCurveExplorerWindow(QMainWindow):
             values = [(key, label, tip) for actual, key, label, tip in entries if actual == group]
             if values:
                 grouped.append((group, values))
+        if self._analysis_theta_slice_available(state):
+            grouped.append(("Срезы", [(
+                "__theta_slice__",
+                "Срез по θ",
+                "Показать XY-срез куба данных текущего результата workflow для одного физического угла θ. "
+                "Положение среза задаётся θ-ползунком и синхронизируется с 3D-окном.",
+            )]))
         return grouped
 
     def _sync_analysis_result_menus(self, state) -> None:
@@ -1857,9 +1925,22 @@ class RockingCurveExplorerWindow(QMainWindow):
             curve_items = ()
             curve_button.setToolTip("Нет активного предпросмотра workflow")
         else:
+            if self._theta_slice_mode and not self._analysis_theta_slice_available(state):
+                # Do not keep a stale slice selection when a downstream preview
+                # no longer exposes a compatible Y×X×θ cube.
+                self._theta_slice_mode = False
+                self.map_widget.set_theta_slice_mode(False)
+                self._sync_volume_theta_context()
+                if self._show_theta_guide:
+                    self.curve_widget.set_theta_guide(None)
+            selected_map_key = (
+                "__theta_slice__"
+                if self._theta_slice_mode and self._analysis_theta_slice_available(state)
+                else self._analysis_map_key
+            )
             self._set_combo_grouped(
                 self.map_widget.map_combo, self._analysis_map_groups(state),
-                self._analysis_map_key, none_tip="Показывать только маску или оставить холст без карты",
+                selected_map_key, none_tip="Показывать только маску или оставить холст без карты",
             )
             mask_groups = []
             for group_name in ("Контроль качества", "Поиск пиков", "Дифракционные ветви"):
@@ -1947,6 +2028,10 @@ class RockingCurveExplorerWindow(QMainWindow):
             return
         if key is not None and not any(str(layer.key) == key for layer in available_layers):
             return
+
+        # A programmatic selection (for example, entering pixel-pick mode)
+        # must leave θ-slice mode just like a user changing the Map selector.
+        self._deactivate_theta_slice_view()
 
         if is_current_branch_layer:
             branch_id = self._branch_parameter_branch_id
@@ -2545,8 +2630,14 @@ class RockingCurveExplorerWindow(QMainWindow):
         self.map_widget.set_pool_enabled(self.repo is not None)
         self._theta_scan_cache_key = None; self._theta_scan_cache = None
         self._theta_projection_accumulator.clear()
-        self._set_theta_axis_for_current_scan()
-        self._sync_theta_range_context()
+        # _sync_analysis_result_menus(None) intentionally clears workflow-only
+        # Map/Mask entries. Rebuild the source-HDF5 selector after restoring the
+        # original pool; otherwise the Map popup remains empty after leaving a
+        # workflow preview even though the source repository is still active.
+        # Keep the existing source map key when it is still available and do not
+        # trigger an intermediate draw: refresh_all below performs one coherent
+        # redraw using the restored source menu and data view.
+        self._populate_map_combo(refresh=False)
         self.refresh_all()
         self.status.showMessage("Исходный HDF5-view восстановлен")
 
@@ -3037,14 +3128,23 @@ class RockingCurveExplorerWindow(QMainWindow):
             if img is None:
                 self.map_widget.draw_mask_only_background(shape_yx, title, x_coords=x_coords, y_coords=y_coords)
             else:
-                quantitative = self._is_quantitative_analysis_map(self._analysis_map_key)
+                # A θ slice is an intensity image from the preview cube, not
+                # the previously selected scalar metric. Do not inherit that
+                # metric's integer colorbar formatting or symmetric HKL limits.
+                quantitative = (
+                    not self._theta_slice_mode
+                    and self._is_quantitative_analysis_map(self._analysis_map_key)
+                )
                 p_lo = float(self.map_widget.low_pct.value())
                 p_hi = float(self.map_widget.high_pct.value())
                 display_cmap = self.map_widget.current_cmap
                 try:
                     finite = np.asarray(img, dtype=float)
                     finite = finite[np.isfinite(finite)]
-                    is_hkl_residual = str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
+                    is_hkl_residual = (
+                        not self._theta_slice_mode
+                        and str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
+                    )
                     if is_hkl_residual:
                         absolute = np.abs(finite)
                         limit = float(np.percentile(absolute, np.clip(p_hi, 0.0, 100.0))) if absolute.size else 1.0

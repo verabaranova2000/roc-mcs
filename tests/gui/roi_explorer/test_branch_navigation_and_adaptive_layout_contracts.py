@@ -97,16 +97,29 @@ def test_branch_lookup_is_constant_time_and_selection_uses_qt_scroll_to():
     assert "if not was_selected" in toggle  # deselection never jumps the viewport
 
 
-def test_branch_list_groups_selected_rows_by_selection_chronology_and_restores_catalogue_order():
-    model_data = _source(_method(BRANCH_MANAGER, "_BranchListModel", "data"))
-    set_selected_order = _source(_method(BRANCH_MANAGER, "_BranchListModel", "set_selected_order"))
+def test_branch_selection_never_reorders_the_size_ranked_catalogue():
+    set_rows = _source(_method(BRANCH_MANAGER, "_BranchListModel", "set_rows"))
     on_selection_changed = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "_on_selection_changed"))
-    assert "SortOrderRole" in model_data
-    assert "_selected_rank_by_branch_id" in set_selected_order
-    assert "previous_order" in on_selection_changed
-    assert "additions" in on_selection_changed
-    assert "_sort_model.sort" in on_selection_changed
-    assert "_original_row_by_branch_id" in model_data
+    toggle = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "toggle_branch_selection"))
+    assert "accepted = sorted(" in set_rows and "excluded = sorted(" in set_rows
+    assert "_selected_display_order" not in BRANCH_MANAGER.read_text(encoding="utf-8")
+    assert "_selected_rank_by_branch_id" not in BRANCH_MANAGER.read_text(encoding="utf-8")
+    assert "_original_row_by_branch_id" not in BRANCH_MANAGER.read_text(encoding="utf-8")
+    assert "self.selection_changed.emit(self._selected_ids)" in on_selection_changed
+    assert "_sort_model.sort" not in on_selection_changed
+    assert "SelectionFlag.Toggle" in toggle
+    assert "self._reveal_branch(branch_id)" in toggle
+
+
+def test_excluded_disclosure_is_an_in_flow_keyboard_accessible_row():
+    flags = _source(_method(BRANCH_MANAGER, "_BranchListModel", "flags"))
+    view_init = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "__init__"))
+    section_paint = _source(_method(BRANCH_MANAGER, "_BranchItemDelegate", "_paint_excluded_section"))
+    assert "ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable" in flags
+    assert "setUniformItemSizes(False)" in view_init
+    assert "owner._show_excluded_branches else" in section_paint and "···" in section_paint
+    assert "drawLine" in section_paint
+    assert "excluded_toggle_button" not in BRANCH_MANAGER.read_text(encoding="utf-8")
 
 
 def test_ctrl_double_click_is_a_distinct_toggle_route_and_preserves_legacy_signal():
@@ -167,8 +180,41 @@ def test_branch_selection_downstream_work_is_coalesced_after_the_list_paints():
 
 
 def test_excluded_branch_visibility_invalidates_cached_hover_hit_before_scene_update():
-    handler = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_branch_legend_entry_toggled"))
-    assert handler.index("_invalidate_peak_pick_cache()") < handler.index("set_excluded_branches_visible")
+    handler = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "set_excluded_branches_visible"))
+    assert handler.index("_invalidate_peak_pick_cache()") < handler.index("set_excluded_branches_visible(visible, render=False)")
+
+
+def test_branch_manager_uses_analysis_inclusion_and_size_order_without_legend_overlay():
+    model = _source(_method(BRANCH_MANAGER, "_BranchListModel", "set_rows"))
+    sort_key = _source(_method(BRANCH_MANAGER, "_BranchListModel", "_size_sort_key"))
+    proxy = _source(_method(BRANCH_MANAGER, "_BranchSortFilterProxyModel", "filterAcceptsRow"))
+    display_color = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "_branch_display_color"))
+    paint_section = _source(_method(BRANCH_MANAGER, "_BranchItemDelegate", "_paint_excluded_section"))
+    theme = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "apply_theme"))
+    embedded = EMBEDDED_VTK.read_text(encoding="utf-8")
+
+    assert "'analysis_included'" in model
+    assert "accepted = sorted(" in model and "excluded = sorted(" in model
+    assert "-count, int(row['branch_id'])" in sort_key
+    assert "self.owner._show_excluded_branches" in proxy
+    assert "self.owner._selected_ids" in proxy
+    assert "ИСКЛЮЧЕНО ·" in paint_section
+    assert "left_end" in paint_section and "right_start" in paint_section
+    assert "QColor('#858B95')" in display_color
+    assert "self._excluded_colors_enabled" in display_color
+    assert "colors['highlight_text']" in theme
+    assert "colors['highlighted_text']" not in theme
+    assert 'title="BRANCH ID · ЦВЕТА"' not in embedded
+    assert 'title="3D-КОРРЕЛЯЦИЯ · СООТВЕТСТВИЯ"' in embedded
+
+
+def test_branch_manager_connects_excluded_group_to_3d_visibility():
+    connections = EXPLORER.read_text(encoding="utf-8")
+    setter = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "set_excluded_branches_visible"))
+    assert "excluded_branches_visibility_changed.connect" in connections
+    assert "volume_widget.set_excluded_branches_visible" in connections
+    assert "_invalidate_peak_pick_cache()" in setter
+    assert "self._scene.set_excluded_branches_visible(visible, render=False)" in setter
 
 
 def test_vtk_double_click_uses_qvtk_repeat_flag_and_existing_scientific_picker():
@@ -185,3 +231,11 @@ def test_vtk_double_click_uses_qvtk_repeat_flag_and_existing_scientific_picker()
     assert "branch_double_clicked.emit" in double_click and "branch_id" in double_click
     assert "RemoveObserver(self._peak_double_click_observer_id)" in release
     assert "branch_double_clicked.connect(self.branch_manager.select_branch)" in EXPLORER.read_text(encoding="utf-8")
+
+
+def test_excluded_group_state_is_restored_for_same_branch_catalogue_in_downstream_previews():
+    install = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "_install_branch_context"))
+    assert "previous_visibility_signature == visibility_signature" in install
+    assert "preserve_excluded_visibility=preserve_excluded_visibility" in install
+    assert "self.branch_manager.excluded_branches_expanded" in install
+    assert "volume_widget.set_excluded_branches_visible" in install

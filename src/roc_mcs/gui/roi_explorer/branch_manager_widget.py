@@ -13,7 +13,7 @@ from PyQt6.QtCore import (
     Qt,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QBrush, QFont, QPainter, QPen, QPalette
+from PyQt6.QtGui import QColor, QBrush, QFont, QMouseEvent, QPainter, QPen, QPalette
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -44,13 +44,18 @@ class _BranchListModel(QAbstractListModel):
     ColorRole = int(Qt.ItemDataRole.UserRole) + 2
     SummaryRole = int(Qt.ItemDataRole.UserRole) + 3
     SortOrderRole = int(Qt.ItemDataRole.UserRole) + 4
+    SectionRole = int(Qt.ItemDataRole.UserRole) + 5
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
         self._row_by_branch_id: dict[int, int] = {}
-        self._original_row_by_branch_id: dict[int, int] = {}
-        self._selected_rank_by_branch_id: dict[int, int] = {}
+        self._accepted_branch_ids: tuple[int, ...] = ()
+        self._excluded_branch_ids: tuple[int, ...] = ()
+        self._excluded_branch_id_set: set[int] = set()
+        self._sort_order_by_branch_id: dict[int, int] = {}
+        self._section_row: int | None = None
+        self._section_sort_order = 0
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
@@ -59,6 +64,20 @@ class _BranchListModel(QAbstractListModel):
         if not index.isValid() or not (0 <= index.row() < len(self._rows)):
             return None
         row = self._rows[index.row()]
+        if row.get("_row_type") == "excluded_section":
+            if role == self.SectionRole:
+                return True
+            if role == self.SortOrderRole:
+                return int(self._section_sort_order)
+            if role == Qt.ItemDataRole.ToolTipRole:
+                action = "Скрыть" if self.parent()._show_excluded_branches else "Показать"
+                return (
+                    f"{action} {len(self._excluded_branch_ids):,} ветвей, "
+                    "исключённых фильтром размера."
+                )
+            if role == self.BranchIdRole:
+                return None
+            return None
         if role == Qt.ItemDataRole.DisplayRole:
             return f"Ветвь {row['branch_id']}"
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -69,11 +88,16 @@ class _BranchListModel(QAbstractListModel):
                     f"θ: median {row['median_theta']:.6g}; "
                     f"range {row['theta_min']:.6g}…{row['theta_max']:.6g}"
                 )
+            color_note = (
+                "Индивидуальный цвет скрыт: включите «Цвета» в менеджере."
+                if not row["analysis_included"] else ""
+            )
             return (
                 f"Ветвь {row['branch_id']}\n"
                 f"Событий: {row['event_count']:,}\n"
                 f"Занятых пикселей: {row['occupied_pixels']:,}\n"
-                f"{theta}\nСтатус: {included}\n\n"
+                f"{theta}\nСтатус: {included}\n"
+                f"{color_note}\n\n"
                 "Ctrl+click — добавить/убрать ветвь из выделения; "
                 "Shift+click — диапазон; правый клик — действия."
             )
@@ -84,60 +108,148 @@ class _BranchListModel(QAbstractListModel):
         if role == self.SummaryRole:
             return dict(row)
         if role == self.SortOrderRole:
-            branch_id = int(row["branch_id"])
-            selected_rank = self._selected_rank_by_branch_id.get(branch_id)
-            if selected_rank is not None:
-                return int(selected_rank)
-            # Selected branches occupy [0, selected_count) in the proxy view.
-            # Unselected branches retain their immutable catalogue order.
-            return int(
-                len(self._selected_rank_by_branch_id)
-                + self._original_row_by_branch_id.get(branch_id, index.row())
-            )
+            return int(self._sort_order_by_branch_id.get(int(row["branch_id"]), index.row()))
+        if role == self.SectionRole:
+            return False
         return None
 
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        row = self._rows[index.row()]
+        if row.get("_row_type") == "excluded_section":
+            # The disclosure row is keyboard-navigable but never resolves to a
+            # branch ID; selection extraction deliberately ignores it.
+            return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+
+    @staticmethod
+    def _size_sort_key(row: dict[str, Any]) -> tuple[int, int]:
+        try:
+            count = max(0, int(row.get("event_count", 0)))
+        except (TypeError, ValueError, OverflowError):
+            count = 0
+        return (-count, int(row["branch_id"]))
+
     def set_rows(self, rows: Iterable[dict[str, Any]]) -> None:
+        """Install the catalogue in accepted/excluded size order.
+
+        The section marker is a presentation-only row. It has no branch ID,
+        no selection identity and never enters scientific/display sidecars.
+        """
+        normalized: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw in rows:
+            row = dict(raw)
+            try:
+                branch_id = int(row["branch_id"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if branch_id < 0 or branch_id in seen:
+                continue
+            seen.add(branch_id)
+            row["branch_id"] = branch_id
+            row["analysis_included"] = bool(row.get("analysis_included", True))
+            try:
+                row["event_count"] = max(0, int(row.get("event_count", 0)))
+            except (TypeError, ValueError, OverflowError):
+                row["event_count"] = 0
+            row.setdefault("occupied_pixels", 0)
+            row.setdefault("median_theta", None)
+            row.setdefault("theta_min", None)
+            row.setdefault("theta_max", None)
+            normalized.append(row)
+
+        accepted = sorted(
+            (row for row in normalized if row["analysis_included"]),
+            key=self._size_sort_key,
+        )
+        excluded = sorted(
+            (row for row in normalized if not row["analysis_included"]),
+            key=self._size_sort_key,
+        )
+
         self.beginResetModel()
-        self._rows = [dict(row) for row in rows]
+        self._accepted_branch_ids = tuple(int(row["branch_id"]) for row in accepted)
+        self._excluded_branch_ids = tuple(int(row["branch_id"]) for row in excluded)
+        self._excluded_branch_id_set = set(self._excluded_branch_ids)
+        self._rows = list(accepted)
+        self._section_row = None
+        if excluded:
+            self._section_row = len(self._rows)
+            self._rows.append({
+                "_row_type": "excluded_section",
+                "excluded_count": len(excluded),
+            })
+        self._rows.extend(excluded)
         self._row_by_branch_id = {
             int(row["branch_id"]): row_index
             for row_index, row in enumerate(self._rows)
+            if row.get("_row_type") != "excluded_section"
         }
-        self._original_row_by_branch_id = dict(self._row_by_branch_id)
-        self._selected_rank_by_branch_id = {}
+        self._rebuild_sort_order()
         self.endResetModel()
 
-    def set_selected_order(self, branch_ids: Iterable[int]) -> None:
-        """Set selected-row chronology used only by the presentation proxy."""
-        selected_rank: dict[int, int] = {}
-        for raw_id in branch_ids:
-            try:
-                branch_id = int(raw_id)
-            except (TypeError, ValueError, OverflowError):
+    def _rebuild_sort_order(self) -> None:
+        """Keep the display order identical to the size-ranked catalogue."""
+        order: dict[int, int] = {}
+        self._section_sort_order = len(self._rows)
+        for rank, row in enumerate(self._rows):
+            if row.get("_row_type") == "excluded_section":
+                self._section_sort_order = rank
                 continue
-            if branch_id in self._row_by_branch_id and branch_id not in selected_rank:
-                selected_rank[branch_id] = len(selected_rank)
-        self._selected_rank_by_branch_id = selected_rank
+            order[int(row["branch_id"])] = rank
+        self._sort_order_by_branch_id = order
+
+    @property
+    def accepted_count(self) -> int:
+        return len(self._accepted_branch_ids)
+
+    @property
+    def excluded_count(self) -> int:
+        return len(self._excluded_branch_ids)
+
+    def is_excluded(self, branch_id: int) -> bool:
+        return int(branch_id) in self._excluded_branch_id_set
 
     def index_for_branch_id(self, branch_id: int) -> QModelIndex:
         row = self._row_by_branch_id.get(int(branch_id))
         return self.index(row, 0) if row is not None else QModelIndex()
 
     def update_color(self, branch_id: int, color: str) -> None:
-        for index, row in enumerate(self._rows):
-            if int(row["branch_id"]) == int(branch_id):
-                row["color"] = str(color)
-                model_index = self.index(index, 0)
-                self.dataChanged.emit(
-                    model_index, model_index,
-                    [self.ColorRole, Qt.ItemDataRole.ToolTipRole],
-                )
-                return
+        row_index = self._row_by_branch_id.get(int(branch_id))
+        if row_index is None:
+            return
+        row = self._rows[row_index]
+        row["color"] = str(color)
+        model_index = self.index(row_index, 0)
+        self.dataChanged.emit(
+            model_index, model_index,
+            [self.ColorRole, Qt.ItemDataRole.ToolTipRole],
+        )
 
-    def set_compact(self, compact: bool) -> None:
-        # Item geometry is owned by the delegate; a layout change asks Qt to
-        # recalculate the visible rows without rebuilding model identity.
-        self.layoutChanged.emit()
+
+class _BranchSortFilterProxyModel(QSortFilterProxyModel):
+    """Hide size-excluded rows until the user opens their compact section."""
+
+    def __init__(self, owner: "BranchManagerWidget"):
+        super().__init__(owner)
+        self.owner = owner
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        source = self.sourceModel()
+        index = source.index(source_row, 0, source_parent)
+        if index.data(_BranchListModel.SectionRole):
+            return True
+        summary = index.data(_BranchListModel.SummaryRole)
+        if not summary:
+            return False
+        if bool(summary.get("analysis_included", True)):
+            return True
+        return bool(
+            self.owner._show_excluded_branches
+            or int(summary.get("branch_id", -1)) in self.owner._selected_ids
+        )
 
 
 class _BranchItemDelegate(QStyledItemDelegate):
@@ -146,9 +258,18 @@ class _BranchItemDelegate(QStyledItemDelegate):
         self.owner = owner
 
     def sizeHint(self, option, index):
-        return QSize(22 if not self.owner.is_expanded else 240, self.owner._branch_row_height())
+        width = 22 if not self.owner.is_expanded else 240
+        height = (
+            self.owner._excluded_section_row_height()
+            if index.data(_BranchListModel.SectionRole)
+            else self.owner._branch_row_height()
+        )
+        return QSize(width, height)
 
     def paint(self, painter: QPainter, option, index):
+        if index.data(_BranchListModel.SectionRole):
+            self._paint_excluded_section(painter, option)
+            return
         row = index.data(_BranchListModel.SummaryRole) or {}
         if not row:
             return
@@ -165,18 +286,7 @@ class _BranchItemDelegate(QStyledItemDelegate):
         elif self.owner.is_expanded and index.row() % 2:
             painter.fillRect(rect, palette.brush(QPalette.ColorRole.Base))
 
-        # A quiet separator keeps the selected-first block distinct without
-        # introducing another header or consuming additional row height.
-        selected_count = len(self.owner._selected_display_order)
-        if selected_count and index.row() == selected_count:
-            separator = palette.color(QPalette.ColorRole.Mid)
-            separator.setAlpha(150)
-            painter.setPen(QPen(separator, 1.0))
-            painter.drawLine(rect.left() + 3, rect.top(), rect.right() - 3, rect.top())
-
-        color = QColor(str(row.get("color", "#4C9FD6")))
-        if not color.isValid():
-            color = QColor("#4C9FD6")
+        color = self.owner._branch_display_color(row)
         center = rect.left() + 12
         radius = max(4.0, self.owner._global_icon_size() * 0.5 - 1.5)
         included = bool(row.get("analysis_included", True))
@@ -218,6 +328,7 @@ class _BranchItemDelegate(QStyledItemDelegate):
             detail = (
                 f"{int(row['event_count']):,} событий"
                 + (f" · θ̄={float(theta):.4g}" if theta is not None else "")
+                + (" · исключена" if not included else "")
             )
             painter.drawText(
                 rect.adjusted(112, 0, -8, 0),
@@ -225,6 +336,131 @@ class _BranchItemDelegate(QStyledItemDelegate):
                 detail,
             )
         painter.restore()
+
+    def _paint_excluded_section(self, painter: QPainter, option) -> None:
+        """Draw the excluded-group toggle as a quiet break in the circle rail."""
+        owner = self.owner
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect
+        palette = option.palette
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        if hovered:
+            painter.fillRect(rect, palette.brush(QPalette.ColorRole.AlternateBase))
+
+        line_color = palette.color(QPalette.ColorRole.Mid)
+        line_color.setAlpha(185 if hovered or selected else 125)
+        label_color = (
+            palette.color(QPalette.ColorRole.Highlight)
+            if selected else palette.color(QPalette.ColorRole.PlaceholderText)
+        )
+        y = rect.center().y()
+        if owner.is_expanded:
+            count = owner.model.excluded_count
+            label = (
+                f"ИСКЛЮЧЕНО · {count:,}"
+                if owner._show_excluded_branches else f"··· {count:,}"
+            )
+            font = owner._derived_point_font(option.font, decrement=1.8, minimum=7.0)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            label_width = metrics.horizontalAdvance(label) + 10
+            center_x = rect.center().x()
+            left_end = center_x - label_width // 2 - 4
+            right_start = center_x + label_width // 2 + 4
+            painter.setPen(QPen(line_color, 1.0))
+            if left_end > rect.left() + 4:
+                painter.drawLine(rect.left() + 4, y, left_end, y)
+            if right_start < rect.right() - 4:
+                painter.drawLine(right_start, y, rect.right() - 4, y)
+            painter.setPen(label_color)
+            painter.drawText(
+                rect.adjusted(2, 0, -2, 0),
+                Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+        else:
+            label = "−" if owner._show_excluded_branches else "···"
+            font = owner._derived_point_font(option.font, decrement=1.6, minimum=7.0)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            label_width = max(8, painter.fontMetrics().horizontalAdvance(label) + 4)
+            center_x = rect.center().x()
+            left_end = center_x - label_width // 2 - 2
+            right_start = center_x + label_width // 2 + 2
+            painter.setPen(QPen(line_color, 1.0))
+            if left_end > rect.left() + 2:
+                painter.drawLine(rect.left() + 2, y, left_end, y)
+            if right_start < rect.right() - 2:
+                painter.drawLine(right_start, y, rect.right() - 2, y)
+            painter.setPen(label_color)
+            painter.drawText(
+                rect.adjusted(0, 0, 0, 0),
+                Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+        painter.restore()
+
+
+class _BranchListView(QListView):
+    """List view with an accessible, in-flow excluded-group disclosure row."""
+
+    section_activated = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pressed_section_row: int | None = None
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        position = event.position().toPoint()
+        index = self.indexAt(position)
+        if event.button() == Qt.MouseButton.LeftButton and index.isValid() and index.data(_BranchListModel.SectionRole):
+            self._pressed_section_row = index.row()
+            event.accept()
+            return
+        self._pressed_section_row = None
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        pressed_row = self._pressed_section_row
+        self._pressed_section_row = None
+        if event.button() == Qt.MouseButton.LeftButton and pressed_row is not None:
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid() and index.row() == pressed_row and index.data(_BranchListModel.SectionRole):
+                self.section_activated.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid() and index.data(_BranchListModel.SectionRole):
+            self._pressed_section_row = None
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid() and index.data(_BranchListModel.SectionRole):
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.viewport().unsetCursor()
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            index = self.currentIndex()
+            if index.isValid() and index.data(_BranchListModel.SectionRole):
+                self.section_activated.emit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 class BranchManagerWidget(QWidget):
@@ -240,6 +476,7 @@ class BranchManagerWidget(QWidget):
     focus_3d_toggled = pyqtSignal(bool)
     parameter_map_requested = pyqtSignal(int, str)
     expanded_changed = pyqtSignal(bool)
+    excluded_branches_visibility_changed = pyqtSignal(bool)
 
     COMPACT_WIDTH = 24
     EXPANDED_WIDTH = 270
@@ -256,10 +493,8 @@ class BranchManagerWidget(QWidget):
         self.setFixedWidth(self.COMPACT_WIDTH)
         self._expanded = False
         self._selected_ids: tuple[int, ...] = ()
-        # Display order is intentionally separate from selected_branch_ids:
-        # downstream consumers retain a stable sorted tuple, while the list
-        # groups selected branches by selection chronology.
-        self._selected_display_order: tuple[int, ...] = ()
+        self._show_excluded_branches = False
+        self._excluded_colors_enabled = False
         self._parameter_fields: list[dict[str, str]] = []
         self._footprints_enabled = False
         self._focus_3d_enabled = False
@@ -294,10 +529,12 @@ class BranchManagerWidget(QWidget):
         header_layout.addWidget(self.count_label, 1)
         root.addWidget(header)
 
-        self.view = QListView(self)
+        self.view = _BranchListView(self)
         self.view.setObjectName("branchManagerList")
         self.view.setFrameShape(QFrame.Shape.NoFrame)
-        self.view.setUniformItemSizes(True)
+        # Branch rows and the in-flow disclosure divider intentionally have
+        # different heights; uniformItemSizes would clip/expand one of them.
+        self.view.setUniformItemSizes(False)
         self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -306,7 +543,7 @@ class BranchManagerWidget(QWidget):
         self.view.setAlternatingRowColors(False)
         self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.model = _BranchListModel(self)
-        self._sort_model = QSortFilterProxyModel(self)
+        self._sort_model = _BranchSortFilterProxyModel(self)
         self._sort_model.setSourceModel(self.model)
         self._sort_model.setSortRole(_BranchListModel.SortOrderRole)
         # Sort only after explicit selection/catalogue changes, not for every
@@ -316,9 +553,29 @@ class BranchManagerWidget(QWidget):
         self.view.setModel(self._sort_model)
         self.view.setItemDelegate(_BranchItemDelegate(self))
         self.view.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.view.section_activated.connect(self._toggle_excluded_group)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._show_context_menu)
         root.addWidget(self.view, 1)
+
+        # Excluded-category colour mode is an optional presentation control.
+        # The disclosure itself is the in-flow section row inside the list,
+        # immediately after the last accepted branch.
+        self.excluded_colors_button = QToolButton(self)
+        self.excluded_colors_button.setObjectName("branchExcludedColors")
+        self.excluded_colors_button.setText("Цвета")
+        self.excluded_colors_button.setCheckable(True)
+        self.excluded_colors_button.setAutoRaise(True)
+        self.excluded_colors_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.excluded_colors_button.setFixedHeight(18)
+        self.excluded_colors_button.setToolTip(
+            "Показывать индивидуальные цвета исключённых ветвей вместо нейтрально-серого"
+        )
+        self.excluded_colors_button.setAccessibleName(
+            "Индивидуальные цвета исключённых ветвей"
+        )
+        self.excluded_colors_button.toggled.connect(self._set_excluded_colors_enabled)
+        self.excluded_colors_button.hide()
 
         self.actions_widget = QWidget(self)
         self.actions_widget.setObjectName("branchManagerActions")
@@ -352,6 +609,7 @@ class BranchManagerWidget(QWidget):
         )
         self.focus_3d_button.toggled.connect(self._set_focus_3d)
         buttons.addWidget(self.focus_3d_button)
+        buttons.addWidget(self.excluded_colors_button)
         actions.addLayout(buttons)
 
         self.parameter_button = QToolButton(self.actions_widget)
@@ -374,6 +632,7 @@ class BranchManagerWidget(QWidget):
         self.actions_widget.hide()
         self._sync_parameter_menu()
         self._sync_enabled_actions()
+        self._sync_excluded_controls()
         self.apply_theme()
 
     @staticmethod
@@ -387,6 +646,72 @@ class BranchManagerWidget(QWidget):
     def _branch_row_height(self) -> int:
         # ROI swatches use an icon-sized square plus a two-pixel row gap.
         return self._global_icon_size() + 2
+
+    def _excluded_section_row_height(self) -> int:
+        return 12 if not self._expanded else 18
+
+    def _branch_display_color(self, row: dict[str, Any]) -> QColor:
+        if not bool(row.get("analysis_included", True)) and not self._excluded_colors_enabled:
+            return QColor("#858B95")
+        color = QColor(str(row.get("color", "#4C9FD6")))
+        return color if color.isValid() else QColor("#4C9FD6")
+
+    def _sync_excluded_controls(self) -> None:
+        count = self.model.excluded_count
+        if count <= 0:
+            self._show_excluded_branches = False
+            self._excluded_colors_enabled = False
+        self.excluded_colors_button.setVisible(
+            bool(count > 0 and self._expanded and self._show_excluded_branches)
+        )
+        self.excluded_colors_button.blockSignals(True)
+        self.excluded_colors_button.setChecked(self._excluded_colors_enabled)
+        self.excluded_colors_button.blockSignals(False)
+        if count > 0:
+            action = "Скрыть" if self._show_excluded_branches else "Показать"
+            self.view.setToolTip(
+                f"{action} {count:,} ветвей, исключённых фильтром размера"
+            )
+
+    def _toggle_excluded_group(self) -> None:
+        self.set_excluded_branches_expanded(not self._show_excluded_branches, reveal=True)
+
+    def set_excluded_branches_expanded(
+        self, expanded: bool, *, reveal: bool = False, emit: bool = True,
+    ) -> None:
+        expanded = bool(expanded and self.model.excluded_count > 0)
+        if expanded == self._show_excluded_branches:
+            return
+        self._show_excluded_branches = expanded
+        self._sort_model.invalidateFilter()
+        self._sync_excluded_controls()
+        self.view.viewport().update()
+        if emit:
+            self.excluded_branches_visibility_changed.emit(expanded)
+        if expanded and reveal:
+            first_unselected = next(
+                (value for value in self.model._excluded_branch_ids if value not in self._selected_ids),
+                None,
+            )
+            target = first_unselected
+            if target is None and self.model._excluded_branch_ids:
+                target = self.model._excluded_branch_ids[0]
+            if target is not None:
+                self._reveal_branch(int(target))
+
+    def set_excluded_colors_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled and self._expanded and self._show_excluded_branches)
+        self._set_excluded_colors_enabled(enabled)
+
+    def _set_excluded_colors_enabled(self, enabled: bool) -> None:
+        self._excluded_colors_enabled = bool(
+            enabled and self._expanded and self._show_excluded_branches
+        )
+        if self.excluded_colors_button.isChecked() != self._excluded_colors_enabled:
+            self.excluded_colors_button.blockSignals(True)
+            self.excluded_colors_button.setChecked(self._excluded_colors_enabled)
+            self.excluded_colors_button.blockSignals(False)
+        self.view.viewport().update()
 
     @staticmethod
     def _derived_point_font(source: QFont, *, decrement: float, minimum: float) -> QFont:
@@ -411,6 +736,11 @@ class BranchManagerWidget(QWidget):
     @property
     def selected_branch_ids(self) -> tuple[int, ...]:
         return self._selected_ids
+
+    @property
+    def excluded_branches_expanded(self) -> bool:
+        """Whether the size-excluded catalogue group is currently visible."""
+        return bool(self._show_excluded_branches)
 
     @property
     def footprints_enabled(self) -> bool:
@@ -446,6 +776,15 @@ class BranchManagerWidget(QWidget):
             "QToolButton:checked {"
             f"background:{colors['highlight']}; border-color:{colors['highlight']};"
             "}"
+            "QToolButton#branchExcludedColors {"
+            f"color:{colors['muted']}; background:transparent; border:0; font-size:8px;"
+            "padding:0 3px; border-radius:2px; }"
+            "QToolButton#branchExcludedColors:hover {"
+            f"color:{colors['text']}; background:{colors['hover']};"
+            "}"
+            "QToolButton#branchExcludedColors:checked {"
+            f"color:{colors['highlight_text']}; background:{colors['highlight']};"
+            "}"
         )
         self.expand_button.setStyleSheet(
             "QToolButton { background:transparent; border:0; padding:0; font-size:16px; }"
@@ -460,6 +799,8 @@ class BranchManagerWidget(QWidget):
         summaries: Iterable[dict[str, Any]],
         colors: dict[int, str] | None = None,
         parameter_fields: Iterable[dict[str, str]] = (),
+        *,
+        preserve_excluded_visibility: bool = False,
     ) -> None:
         palette = colors or {}
         rows = []
@@ -468,6 +809,9 @@ class BranchManagerWidget(QWidget):
             branch_id = int(row["branch_id"])
             row["color"] = str(palette.get(branch_id, "#4C9FD6"))
             rows.append(row)
+
+        was_excluded_expanded = self._show_excluded_branches
+        was_individual_colors = self._excluded_colors_enabled
         selection_model = self.view.selectionModel()
         view_blocker = self.view.blockSignals(True)
         selection_blocker = selection_model.blockSignals(True)
@@ -475,12 +819,20 @@ class BranchManagerWidget(QWidget):
             selection_model.clearSelection()
             self.view.setCurrentIndex(QModelIndex())
             self.model.set_rows(rows)
-            self._selected_display_order = ()
+            self._selected_ids = ()
+            keep_excluded_view = bool(
+                preserve_excluded_visibility and was_excluded_expanded
+                and self.model.excluded_count > 0
+            )
+            self._show_excluded_branches = keep_excluded_view
+            self._excluded_colors_enabled = bool(
+                keep_excluded_view and was_individual_colors
+            )
+            self._sort_model.invalidateFilter()
             self._sort_model.sort(0, Qt.SortOrder.AscendingOrder)
         finally:
             selection_model.blockSignals(selection_blocker)
             self.view.blockSignals(view_blocker)
-        self._selected_ids = ()
         self._parameter_fields = [dict(item) for item in parameter_fields]
         has_fit_values = any(
             str(item.get("key", "")) in {"FWHM", "S", "sigma", "gamma", "H", "eta", "Delta",
@@ -493,19 +845,29 @@ class BranchManagerWidget(QWidget):
             "Сейчас ветви построены по обнаруженным пикам. Для карт FWHM, S и параметров модели "
             "создайте этап «Определение ветвей» непосредственно от принятого результата «Fit»."
         )
-        # Replacing the catalog is a new branch context. Reset only the local
-        # action state without emitting user interaction signals downstream.
+        # Replacing the catalogue is a new branch context. Excluded visibility
+        # and presentation-only color mode must not leak into the next result.
         self._footprints_enabled = False
         self._focus_3d_enabled = False
         for button in (self.footprints_button, self.focus_3d_button):
             button.blockSignals(True)
             button.setChecked(False)
             button.blockSignals(False)
-        self.count_label.setText(str(len(rows)))
-        self.expand_button.setToolTip(f"Развернуть менеджер ветвей ({len(rows)})")
+        self.count_label.setText(str(self.model.accepted_count))
+        self.count_label.setToolTip(
+            f"Включено в анализ: {self.model.accepted_count:,}; "
+            f"исключено порогом размера: {self.model.excluded_count:,}"
+        )
+        self.expand_button.setToolTip(
+            f"Развернуть менеджер ветвей · принято {self.model.accepted_count:,} · "
+            f"исключено {self.model.excluded_count:,}"
+        )
         self._sync_parameter_menu()
         self._sync_enabled_actions()
+        self._sync_excluded_controls()
         self.view.viewport().update()
+        if was_excluded_expanded and not self._show_excluded_branches:
+            self.excluded_branches_visibility_changed.emit(False)
 
     def set_parameter_fields(self, parameter_fields: Iterable[dict[str, str]]) -> None:
         """Update the menu for the current single-branch selection.
@@ -525,7 +887,8 @@ class BranchManagerWidget(QWidget):
             return False
         candidate = parsed.name(QColor.NameFormat.HexRgb).upper()
         return all(
-            int(row["branch_id"]) == int(branch_id)
+            row.get("_row_type") == "excluded_section"
+            or int(row["branch_id"]) == int(branch_id)
             or QColor(str(row.get("color", ""))).name(QColor.NameFormat.HexRgb).upper() != candidate
             for row in self.model._rows
         )
@@ -543,6 +906,7 @@ class BranchManagerWidget(QWidget):
         return {
             int(row["branch_id"]): str(row["color"])
             for row in self.model._rows
+            if row.get("_row_type") != "excluded_section"
         }
 
     def _view_index_for_branch_id(self, branch_id: int) -> QModelIndex:
@@ -559,16 +923,17 @@ class BranchManagerWidget(QWidget):
             self.view.viewport().update()
 
     def select_branch(self, branch_id: int) -> bool:
-        """Replace the selection with one branch and reveal its row.
+        """Replace the selection with one branch and reveal its fixed row.
 
         The model's ID index avoids scanning large branch catalogs on a double
-        click. Selection is routed through the existing Qt selection model so
-        all ordinary branch-selection synchronization remains authoritative.
+        click. Selection never changes the size-ranked display order.
         """
         try:
             branch_id = int(branch_id)
         except (TypeError, ValueError, OverflowError):
             return False
+        if self.model.is_excluded(branch_id) and not self._show_excluded_branches:
+            self.set_excluded_branches_expanded(True, reveal=False)
         index = self._view_index_for_branch_id(branch_id)
         if not index.isValid():
             return False
@@ -578,22 +943,22 @@ class BranchManagerWidget(QWidget):
             QItemSelectionModel.SelectionFlag.ClearAndSelect
             | QItemSelectionModel.SelectionFlag.Rows,
         )
-        # selectionChanged updates the selected-first sort role synchronously.
-        # Resolve the index again because the proxy may have moved this row.
+        # The row remains at its size-ranked catalogue position.
         self._reveal_branch(branch_id)
         return True
 
     def toggle_branch_selection(self, branch_id: int) -> bool:
-        """Toggle one branch while preserving the other selected branches.
+        """Toggle one branch while keeping every row in catalogue order.
 
         This is the Ctrl+double-click action from the 3D view. Adding a branch
-        appends it to the selected block and reveals it. Removing a branch does
-        not scroll the list, so the remaining block stays visually stable.
+        reveals its existing row; removing it does not move or scroll the list.
         """
         try:
             branch_id = int(branch_id)
         except (TypeError, ValueError, OverflowError):
             return False
+        if self.model.is_excluded(branch_id) and not self._show_excluded_branches:
+            self.set_excluded_branches_expanded(True, reveal=False)
         index = self._view_index_for_branch_id(branch_id)
         if not index.isValid():
             return False
@@ -630,7 +995,13 @@ class BranchManagerWidget(QWidget):
             "Свернуть менеджер ветвей" if self._expanded else
             f"Развернуть менеджер ветвей ({self.model.rowCount()})"
         )
-        self.model.set_compact(not self._expanded)
+        self.excluded_colors_button.setVisible(bool(self._expanded and self._show_excluded_branches))
+        if not self._expanded:
+            self._excluded_colors_enabled = False
+        self._sync_excluded_controls()
+        self.model.layoutChanged.emit()
+        self.view.doItemsLayout()
+        self.view.viewport().update()
         self.expanded_changed.emit(self._expanded)
 
     def _selected_branch_from_indexes(self) -> tuple[int, ...]:
@@ -642,29 +1013,13 @@ class BranchManagerWidget(QWidget):
         return tuple(sorted(set(values)))
 
     def _on_selection_changed(self, *_args) -> None:
+        """Publish branch selection without changing the size-ranked row order."""
         selected_ids = self._selected_branch_from_indexes()
-        selected_set = set(selected_ids)
-        previous_order = self._selected_display_order
-        previous_set = set(previous_order)
-        # Keep the existing order of surviving selections. When Qt adds several
-        # rows at once (e.g. Shift+click), append new ones in catalogue order.
-        next_order = [value for value in previous_order if value in selected_set]
-        additions = selected_set.difference(previous_set)
-        next_order.extend(
-            sorted(
-                additions,
-                key=lambda value: self.model._original_row_by_branch_id.get(value, value),
-            )
-        )
+        if selected_ids == self._selected_ids:
+            # Navigating to the divider row must not trigger map/VTK updates.
+            self.view.viewport().update()
+            return
         self._selected_ids = selected_ids
-        self._selected_display_order = tuple(next_order)
-        expected_ranks = {
-            branch_id: rank
-            for rank, branch_id in enumerate(self._selected_display_order)
-        }
-        if self.model._selected_rank_by_branch_id != expected_ranks:
-            self.model.set_selected_order(self._selected_display_order)
-            self._sort_model.sort(0, Qt.SortOrder.AscendingOrder)
         self._sync_enabled_actions()
         # A display mode is bound to the current selection, but repeatedly
         # emitting its signals here would synchronously rebuild the map/VTK
@@ -765,7 +1120,7 @@ class BranchManagerWidget(QWidget):
 
     def _show_context_menu(self, position: QPoint) -> None:
         index = self.view.indexAt(position)
-        if not index.isValid():
+        if not index.isValid() or index.data(_BranchListModel.SectionRole):
             return
         branch_id = int(index.data(_BranchListModel.BranchIdRole))
         selected = self._selected_branch_from_indexes()
@@ -806,14 +1161,17 @@ class BranchManagerWidget(QWidget):
         color = index.data(_BranchListModel.ColorRole) if index is not None else None
         if not color:
             summary = next(
-                (row for row in self.model._rows if int(row["branch_id"]) == int(branch_id)),
+                (row for row in self.model._rows
+                 if row.get("_row_type") != "excluded_section"
+                 and int(row["branch_id"]) == int(branch_id)),
                 None,
             )
             color = summary.get("color", "#4C9FD6") if summary else "#4C9FD6"
         unavailable_colors = [
             str(row.get("color", ""))
             for row in self.model._rows
-            if int(row["branch_id"]) != int(branch_id)
+            if row.get("_row_type") != "excluded_section"
+            and int(row["branch_id"]) != int(branch_id)
         ]
         picker = CompactColorPicker(
             str(color), self, unavailable_colors=unavailable_colors,

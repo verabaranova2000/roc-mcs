@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+import copy
 from pathlib import Path
+
+import numpy as np
 
 
 _REPO_ROOT = Path(__file__).parents[3]
@@ -78,3 +81,116 @@ def test_grouped_combo_popup_width_is_independent_from_compact_header_width():
     assert "view.setMinimumWidth" in source
     assert "combo.width()" in source
     assert "QFontMetrics(view.font())" in source
+
+
+def test_returning_to_source_view_rebuilds_hdf5_map_selector_after_workflow_menu_clear():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "restore_analysis_preview")
+    segment = ast.get_source_segment(source, method)
+
+    clear_index = segment.index("self._sync_analysis_result_menus(None)")
+    pool_enabled_index = segment.index("self.map_widget.set_pool_enabled(self.repo is not None)")
+    repopulate_index = segment.index("self._populate_map_combo(refresh=False)")
+    refresh_index = segment.index("self.refresh_all()")
+
+    assert clear_index < pool_enabled_index < repopulate_index < refresh_index
+    assert "self._analysis_view = None" in segment[:repopulate_index]
+
+
+def test_source_map_population_can_skip_intermediate_redraw_on_preview_restore():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "_populate_map_combo")
+    segment = ast.get_source_segment(source, method)
+
+    assert "def _populate_map_combo(self, *, refresh: bool = True)" in segment
+    assert "if refresh:" in segment
+    refresh_block = segment.split("if refresh:", 1)[1]
+    assert "self.refresh_map()" in refresh_block
+    assert "self.refresh_curves()" in refresh_block
+
+
+def test_workflow_map_catalog_keeps_theta_slice_as_a_separate_view_operation():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    available = _class_method(source, "RockingCurveExplorerWindow", "_analysis_theta_slice_available")
+    available_segment = ast.get_source_segment(source, available)
+    assert "data_yxt" in available_segment
+    assert 'getattr(state, "theta"' in available_segment
+    assert "shape[2] != theta.size" in available_segment
+    assert "valid_mask_yxt" in available_segment
+
+    groups = _class_method(source, "RockingCurveExplorerWindow", "_analysis_map_groups")
+    groups_segment = ast.get_source_segment(source, groups)
+    assert 'grouped.append(("Срезы"' in groups_segment
+    assert '"__theta_slice__"' in groups_segment
+    assert "self._analysis_theta_slice_available(state)" in groups_segment
+
+
+def test_workflow_theta_slice_selection_activates_preview_cube_and_clears_incompatible_mask():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    activate = _class_method(source, "RockingCurveExplorerWindow", "_activate_theta_slice_view")
+    activate_segment = ast.get_source_segment(source, activate)
+    assert "self._analysis_theta_slice_available(self._analysis_view)" in activate_segment
+    assert "self.set_analysis_mask_layer(None, refresh=False)" in activate_segment
+    assert "self._set_theta_axis_for_current_scan()" in activate_segment
+    assert "self._sync_theta_range_context()" in activate_segment
+
+    handler = _class_method(source, "RockingCurveExplorerWindow", "_on_map_changed")
+    handler_segment = ast.get_source_segment(source, handler)
+    assert 'if value == "__theta_slice__"' in handler_segment
+    assert "self._activate_theta_slice_view()" in handler_segment
+    assert "self.refresh_map()" in handler_segment
+    assert "if self._analysis_view is not None:" in handler_segment
+
+
+def test_workflow_menu_preserves_theta_slice_selection_when_other_controls_resync():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "_sync_analysis_result_menus")
+    segment = ast.get_source_segment(source, method)
+    assert '"__theta_slice__"' in segment
+    assert "self._theta_slice_mode" in segment
+    assert "selected_map_key" in segment
+    assert "self._set_combo_grouped(" in segment
+
+
+def test_workflow_theta_slice_uses_preview_cube_not_previous_scalar_metric_semantics():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "refresh_map")
+    segment = ast.get_source_segment(source, method)
+    assert "state.data_yxt[:, :, idx]" in segment
+    assert "not self._theta_slice_mode" in segment
+    assert "is_hkl_residual" in segment
+
+
+def test_programmatic_workflow_map_change_leaves_theta_slice_mode():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "set_analysis_map_layer")
+    segment = ast.get_source_segment(source, method)
+    assert "self._deactivate_theta_slice_view()" in segment
+
+    deactivate = _class_method(source, "RockingCurveExplorerWindow", "_deactivate_theta_slice_view")
+    deactivate_segment = ast.get_source_segment(source, deactivate)
+    assert "self.map_widget.set_theta_slice_mode(False)" in deactivate_segment
+    assert "self._sync_volume_theta_context()" in deactivate_segment
+
+
+def test_workflow_theta_slice_availability_checks_cube_axis_and_optional_validity_mask():
+    from types import SimpleNamespace
+
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "_analysis_theta_slice_available")
+    standalone = copy.deepcopy(method)
+    standalone.decorator_list = []
+    module = ast.Module(body=[standalone], type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {"np": np}
+    exec(compile(module, str(_EXPLORER_SOURCE), "exec"), namespace)
+    available = namespace["_analysis_theta_slice_available"]
+
+    cube = np.zeros((4, 5, 6), dtype=np.float32)
+    valid = np.ones_like(cube, dtype=bool)
+    assert available(SimpleNamespace(data_yxt=cube, theta=np.arange(6.0), valid_mask_yxt=valid))
+    assert available(SimpleNamespace(data_yxt=cube, theta=np.arange(5.0, -1.0, -1.0), valid_mask_yxt=None))
+    assert not available(SimpleNamespace(data_yxt=cube, theta=np.arange(5.0), valid_mask_yxt=None))
+    assert not available(SimpleNamespace(data_yxt=cube, theta=np.array([0, 1, np.nan, 3, 4, 5]), valid_mask_yxt=None))
+    assert not available(SimpleNamespace(data_yxt=cube, theta=np.array([0, 2, 1, 3, 4, 5]), valid_mask_yxt=None))
+    assert not available(SimpleNamespace(data_yxt=cube, theta=np.arange(6.0), valid_mask_yxt=np.ones((4, 5), dtype=bool)))

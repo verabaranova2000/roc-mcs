@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import numpy as np
 import pandas as pd
+import pytest
 
 from roc_mcs.analysis.artifacts import ArtifactBundle, ArtifactStore
 from roc_mcs.analysis.engine import WorkflowExecutor
@@ -106,7 +107,9 @@ def test_branch_correlation_preview_resolves_scan_via_branch_ancestry(tmp_path):
     assert context["scan"].arrays["data_yxt"].shape == (1, 2, 3)
     assert context["peaks"] is not None
     assert context["fit"] is None
-    assert context["branches"].tables["branch_catalog"].equals(expected_catalog)
+    expected_preview_catalog = expected_catalog.copy()
+    expected_preview_catalog["analysis_included"] = True
+    assert context["branches"].tables["branch_catalog"].equals(expected_preview_catalog)
     assert context["branch_correlation"].tables["branch_correlation_assignments"].shape[0] == 1
 
 
@@ -125,7 +128,7 @@ def test_branch_preview_reads_artifact_subsets_without_full_bundle_materializati
         "data_yxt", "theta", "x_coords", "y_coords", "valid_mask_yxt",
     }
     assert set(context["branches"].tables["branch_catalog"].columns) == {
-        "peak_id", "branch_id", "x", "y", "theta", "theta_index",
+        "peak_id", "branch_id", "x", "y", "theta", "theta_index", "analysis_included",
     }
     assert set(context["branch_correlation"].tables) == {
         "branch_correlation_pairs", "branch_correlation_assignments",
@@ -303,3 +306,113 @@ def test_hkl_preview_model_detaches_tables_from_artifact_bundle():
     view = build_hkl_identification_preview(bundle)
     view.theoretical_reflections.loc[0, "hkl"] = "MUTATED"
     assert bundle.tables["hkl_theoretical_reflections"].loc[0, "hkl"] == "(111)"
+
+
+def test_branch_preview_restores_analysis_filter_from_compact_branch_sizes():
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+    from roc_mcs.analysis.artifacts import ArtifactBundle
+
+    bundle = ArtifactBundle(
+        tables={
+            "branch_catalog": pd.DataFrame({
+                "branch_id": [2, 2, 5, 5, 9],
+                "peak_id": [10, 11, 12, 13, 14],
+                "x": [0, 1, 2, 3, 4],
+            }),
+            "branch_sizes": pd.DataFrame({
+                "branch_id": [2, 5, 9],
+                "event_count": [2, 2, 1],
+                "analysis_included": [True, False, False],
+            }),
+        },
+        metadata={},
+    )
+    _restore_branch_analysis_inclusion(bundle)
+    catalog = bundle.tables["branch_catalog"]
+    assert catalog["analysis_included"].tolist() == [True, True, False, False, False]
+    assert catalog.groupby("branch_id")["analysis_included"].nunique().max() == 1
+
+
+def test_branch_preview_legacy_artifact_without_filter_metadata_remains_compatible():
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+    from roc_mcs.analysis.artifacts import ArtifactBundle
+
+    bundle = ArtifactBundle(
+        tables={"branch_catalog": pd.DataFrame({"branch_id": [1, 1, 2]})},
+        metadata={},
+    )
+    _restore_branch_analysis_inclusion(bundle)
+    assert bundle.tables["branch_catalog"]["analysis_included"].tolist() == [True, True, True]
+
+
+def test_branch_preview_recovers_filter_from_recorded_threshold_without_size_table():
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+    from roc_mcs.analysis.artifacts import ArtifactBundle
+
+    bundle = ArtifactBundle(
+        tables={
+            "branch_catalog": pd.DataFrame({
+                "branch_id": [4, 4, 4, 8, 8, 12],
+                "peak_id": [1, 2, 3, 4, 5, 6],
+            }),
+        },
+        metadata={"branch_selection": {"min_branch_events": 2}},
+    )
+    _restore_branch_analysis_inclusion(bundle)
+    assert bundle.tables["branch_catalog"]["analysis_included"].tolist() == [
+        True, True, True, True, True, False,
+    ]
+
+
+def test_branch_preview_rejects_modern_artifact_with_lost_filter_status():
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+    from roc_mcs.analysis.artifacts import ArtifactBundle
+
+    bundle = ArtifactBundle(
+        tables={"branch_catalog": pd.DataFrame({"branch_id": [1, 2]})},
+        metadata={"branch_selection": {"mode": "manual", "min_branch_events": None}},
+    )
+    with pytest.raises(ValueError, match="не содержит достаточных данных.*analysis_included"):
+        _restore_branch_analysis_inclusion(bundle)
+
+
+def test_branch_preview_detects_conflicting_catalogue_and_size_status():
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+    from roc_mcs.analysis.artifacts import ArtifactBundle
+
+    bundle = ArtifactBundle(
+        tables={
+            "branch_catalog": pd.DataFrame({
+                "branch_id": [1, 1, 2],
+                "analysis_included": [True, True, False],
+            }),
+            "branch_sizes": pd.DataFrame({
+                "branch_id": [1, 2],
+                "event_count": [2, 1],
+                "analysis_included": [False, False],
+            }),
+        },
+        metadata={"branch_selection": {"min_branch_events": 2}},
+    )
+    with pytest.raises(ValueError, match="analysis_included.*расходится"):
+        _restore_branch_analysis_inclusion(bundle)
+
+
+def test_branch_preview_detects_catalogue_status_inconsistent_with_recorded_threshold():
+    from types import SimpleNamespace
+    from roc_mcs.analysis.preview_context import _restore_branch_analysis_inclusion
+
+    bundle = SimpleNamespace(
+        tables={
+            "branch_catalog": pd.DataFrame({
+                "branch_id": [1, 1, 2],
+                "analysis_included": [True, True, True],
+            }),
+            "branch_sizes": pd.DataFrame({
+                "branch_id": [1, 2], "event_count": [2, 1],
+            }),
+        },
+        metadata={"branch_selection": {"min_branch_events": 2}},
+    )
+    with pytest.raises(ValueError, match="расходится с branch_sizes"):
+        _restore_branch_analysis_inclusion(bundle)

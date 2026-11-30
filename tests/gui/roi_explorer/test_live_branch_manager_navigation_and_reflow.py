@@ -52,11 +52,13 @@ def test_map_popup_font_and_row_spacing_are_compact_without_changing_header_font
         app.processEvents()
 
 
-def _branch_summary(branch_id: int) -> dict:
+def _branch_summary(
+    branch_id: int, *, event_count: int = 4, included: bool = True,
+) -> dict:
     return {
         "branch_id": branch_id,
-        "analysis_included": True,
-        "event_count": 4,
+        "analysis_included": included,
+        "event_count": event_count,
         "occupied_pixels": 3,
         "median_theta": None,
         "theta_min": None,
@@ -226,7 +228,7 @@ def _view_branch_ids(manager: BranchManagerWidget) -> tuple[int, ...]:
     )
 
 
-def test_ctrl_toggle_keeps_selection_in_one_ordered_block_and_restores_original_order():
+def test_ctrl_toggle_changes_selection_without_moving_branch_rows():
     app = _app()
     manager = BranchManagerWidget()
     try:
@@ -234,41 +236,35 @@ def test_ctrl_toggle_keeps_selection_in_one_ordered_block_and_restores_original_
         manager.resize(manager.COMPACT_WIDTH, 190)
         manager.show()
         _settle(app)
+        catalogue_order = _view_branch_ids(manager)
 
-        # Ordinary 3D double-click semantics: replace with one branch.
+        # Ordinary 3D double-click semantics replace the current selection,
+        # but the circle remains at its size-ranked catalogue position.
         assert manager.select_branch(70) is True
         assert manager.selected_branch_ids == (70,)
-        assert manager._selected_display_order == (70,)
-        assert _view_branch_ids(manager)[:4] == (70, 0, 1, 2)
+        assert _view_branch_ids(manager) == catalogue_order
 
-        # Ctrl+double-click adds the next branch directly below the first.
+        # Ctrl+double-click adds another branch without moving either row.
         assert manager.toggle_branch_selection(25) is True
         assert manager.selected_branch_ids == (25, 70)
-        assert manager._selected_display_order == (70, 25)
-        assert _view_branch_ids(manager)[:5] == (70, 25, 0, 1, 2)
+        assert _view_branch_ids(manager) == catalogue_order
 
-        # Toggling an already-selected item removes only that item. The other
-        # selected branch remains at the top and the removed row returns to
-        # its catalogue position among the unselected branches.
+        # Toggling an already-selected branch removes only its selection.
         assert manager.toggle_branch_selection(70) is True
         assert manager.selected_branch_ids == (25,)
-        assert manager._selected_display_order == (25,)
-        assert _view_branch_ids(manager)[:5] == (25, 0, 1, 2, 3)
+        assert _view_branch_ids(manager) == catalogue_order
 
-        # Removing the last selected branch restores the complete original order.
         assert manager.toggle_branch_selection(25) is True
         assert manager.selected_branch_ids == ()
-        assert manager._selected_display_order == ()
-        assert _view_branch_ids(manager) == tuple(range(100))
+        assert _view_branch_ids(manager) == catalogue_order
 
-        # A non-Ctrl selection always replaces an existing multi-selection.
+        # A non-Ctrl selection replaces an existing multi-selection in place.
         assert manager.toggle_branch_selection(60) is True
         assert manager.toggle_branch_selection(61) is True
         assert manager.selected_branch_ids == (60, 61)
         assert manager.select_branch(9) is True
         assert manager.selected_branch_ids == (9,)
-        assert _view_branch_ids(manager)[:3] == (9, 0, 1)
-
+        assert _view_branch_ids(manager) == catalogue_order
         assert manager.toggle_branch_selection(9999) is False
         assert manager.selected_branch_ids == (9,)
     finally:
@@ -364,3 +360,141 @@ def test_selection_change_does_not_repeat_expensive_display_mode_signals():
     finally:
         manager.close()
         _settle(app)
+
+
+
+def _view_branch_rows(manager: BranchManagerWidget) -> tuple[tuple[str, int | None], ...]:
+    model = manager.view.model()
+    rows = []
+    for row in range(model.rowCount()):
+        index = model.index(row, 0)
+        if bool(index.data(_BranchListModel.SectionRole)):
+            rows.append(("excluded-section", None))
+        else:
+            rows.append(("branch", int(index.data(_BranchListModel.BranchIdRole))))
+    return tuple(rows)
+
+
+def test_branch_manager_shows_accepted_size_ranked_first_and_excluded_as_in_flow_group():
+    app = _app()
+    manager = BranchManagerWidget()
+    visibility_changes = []
+    try:
+        summaries = [
+            _branch_summary(90, event_count=2, included=True),
+            _branch_summary(101, event_count=1, included=False),
+            _branch_summary(7, event_count=20, included=True),
+            _branch_summary(55, event_count=3, included=False),
+            _branch_summary(4, event_count=40, included=True),
+        ]
+        colors = {
+            90: "#FF0000", 101: "#AA1100", 7: "#00AA00",
+            55: "#BB7700", 4: "#0000FF",
+        }
+        manager.set_branches(summaries, colors)
+        manager.excluded_branches_visibility_changed.connect(visibility_changes.append)
+        manager.resize(manager.EXPANDED_WIDTH, 260)
+        manager.show()
+        manager._toggle_expanded()
+        _settle(app)
+
+        assert _view_branch_rows(manager) == (
+            ("branch", 4), ("branch", 7), ("branch", 90),
+            ("excluded-section", None),
+        )
+        assert manager.model.accepted_count == 3
+        assert manager.model.excluded_count == 2
+        assert manager.count_label.text() == "3"
+        assert "Включено в анализ: 3" in manager.count_label.toolTip()
+        assert "исключено порогом размера: 2" in manager.count_label.toolTip()
+        assert manager.excluded_branches_expanded is False
+        assert manager.excluded_colors_button.isHidden()
+        assert not manager.view.uniformItemSizes()
+        section_index = manager.view.model().index(3, 0)
+        assert section_index.data(_BranchListModel.SectionRole) is True
+        assert manager.view.model().flags(section_index) & __import__("PyQt6.QtCore", fromlist=["Qt"]).Qt.ItemFlag.ItemIsSelectable
+        assert manager.view.visualRect(section_index).height() < manager.view.visualRect(manager.view.model().index(0, 0)).height()
+        assert manager._branch_display_color(
+            manager.model._rows[manager.model._row_by_branch_id[55]]
+        ).name().upper() == "#858B95"
+
+        # The divider itself is the disclosure control: it stays directly
+        # below accepted rows and expands the excluded rows after itself.
+        manager.view.section_activated.emit()
+        _settle(app)
+        assert visibility_changes == [True]
+        assert manager.excluded_branches_expanded is True
+        assert _view_branch_rows(manager) == (
+            ("branch", 4), ("branch", 7), ("branch", 90),
+            ("excluded-section", None), ("branch", 55), ("branch", 101),
+        )
+        assert manager.excluded_colors_button.isVisible()
+
+        manager.set_excluded_colors_enabled(True)
+        excluded_55 = manager.model._rows[manager.model._row_by_branch_id[55]]
+        assert manager._branch_display_color(excluded_55).name().upper() == "#BB7700"
+        assert manager.excluded_colors_button.isChecked()
+
+        # Reinstalling the same catalogue for a downstream stage preserves
+        # the user's disclosure preference; changing the partition resets it.
+        manager.set_branches(summaries, colors, preserve_excluded_visibility=True)
+        _settle(app)
+        assert manager.excluded_branches_expanded is True
+        assert manager._excluded_colors_enabled is True
+        assert _view_branch_rows(manager)[3:] == (
+            ("excluded-section", None), ("branch", 55), ("branch", 101),
+        )
+
+        manager.set_excluded_branches_expanded(False)
+        _settle(app)
+        assert visibility_changes[-1] is False
+        assert manager.excluded_branches_expanded is False
+        assert _view_branch_rows(manager) == (
+            ("branch", 4), ("branch", 7), ("branch", 90), ("excluded-section", None),
+        )
+
+        # A direct 3D selection of an excluded branch opens its group, but the
+        # selected row remains in size order after the divider.
+        assert manager.select_branch(101) is True
+        _settle(app)
+        assert manager.selected_branch_ids == (101,)
+        assert _view_branch_rows(manager) == (
+            ("branch", 4), ("branch", 7), ("branch", 90),
+            ("excluded-section", None), ("branch", 55), ("branch", 101),
+        )
+        index = manager._view_index_for_branch_id(101)
+        assert manager.view.viewport().rect().intersects(manager.view.visualRect(index))
+
+        manager.set_branches([_branch_summary(8, event_count=8, included=True)])
+        _settle(app)
+        assert manager.selected_branch_ids == ()
+        assert manager.model.accepted_count == 1
+        assert manager.model.excluded_count == 0
+        assert _view_branch_rows(manager) == (("branch", 8),)
+    finally:
+        manager.close()
+        _settle(app)
+
+
+def test_excluded_branch_color_mode_is_independent_of_persistent_branch_color_assignments():
+    app = _app()
+    manager = BranchManagerWidget()
+    try:
+        manager.set_branches(
+            [_branch_summary(1, event_count=10), _branch_summary(2, event_count=2, included=False)],
+            {1: "#112233", 2: "#AABBCC"},
+        )
+        row = manager.model._rows[manager.model._row_by_branch_id[2]]
+        assert manager._branch_display_color(row).name().upper() == "#858B95"
+        assert manager.branch_colors()[2] == "#AABBCC"
+
+        manager._toggle_expanded()
+        manager.set_excluded_branches_expanded(True)
+        manager.set_excluded_colors_enabled(True)
+        assert manager._branch_display_color(row).name().upper() == "#AABBCC"
+        manager.set_excluded_colors_enabled(False)
+        assert manager._branch_display_color(row).name().upper() == "#858B95"
+        assert manager.branch_colors()[2] == "#AABBCC"
+    finally:
+        manager.close()
+        app.processEvents()

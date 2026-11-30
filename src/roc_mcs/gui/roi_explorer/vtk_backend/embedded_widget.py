@@ -284,14 +284,6 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self.placeholder.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.placeholder.setWordWrap(True)
         self.viewport_layout.addWidget(self.placeholder, 0, 0)
-        self.branch_legend = FloatingLegendPanel(
-            self.viewport,
-            title="BRANCH ID · ЦВЕТА",
-            default_size=QtCore.QSize(224, 248),
-            margin=8,
-        )
-        self.branch_legend.entry_toggled.connect(self._on_branch_legend_entry_toggled)
-        self.branch_legend.hide_on_canvas()
         self.branch_correlation_legend = FloatingLegendPanel(
             self.viewport,
             title="3D-КОРРЕЛЯЦИЯ · СООТВЕТСТВИЯ",
@@ -2170,78 +2162,30 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             QtWidgets.QToolTip.showText(QtGui.QCursor.pos(), html, self._qvtk)
 
     def _update_branch_legend(self) -> None:
-        """Show palette entries for the ordinary overlay or focused selection."""
-        panel = getattr(self, "branch_legend", None)
-        scene = self._scene
-        if panel is None:
-            return
-        if scene is None:
-            panel.hide_on_canvas()
-            return
-        data = scene.branch_legend_data(limit=48)
-        focus_selected = bool(data.get("focus_selected", False))
-        peaks_visible = self.tools.is_overlay_tool_checked("peaks")
-        if not peaks_visible and not focus_selected:
-            panel.hide_on_canvas()
-            return
-        entries = data.get("entries", ())
-        excluded_count = int(data.get("excluded_branches", 0))
-        color_by_branch = bool(self.peak_color_by_branch.isChecked())
-        # Explicit Branch Manager focus has its own branch palette contract;
-        # it remains visible even if the global uniform-marker preference is
-        # active, because the manager action is an explicit object selection.
-        show_palette = color_by_branch or focus_selected
-        if (not show_palette or not entries) and excluded_count <= 0:
-            panel.hide_on_canvas()
-            return
+        """Branch IDs, sizes and colors are presented by BranchManagerWidget.
 
-        legend_entries = [
-            LegendEntry(
-                label=f"branch_id {int(item['branch_id'])}",
-                color=str(item["color"]),
-                detail=(
-                    f"{int(item['event_count']):,} пиков"
-                    + (" · исключена из анализа" if not item.get("analysis_included", True) else "")
-                ),
-            )
-            for item in (entries if show_palette else ())
-        ]
-        if excluded_count and not focus_selected:
-            legend_entries.append(LegendEntry(
-                label=(
-                    f"Исключённые · {excluded_count:,} ветвей · "
-                    f"{int(data.get('excluded_events', 0)):,} пиков"
-                ),
-                color="#858B95",
-                detail="Показать или скрыть отдельным нейтральным слоем; в корреляцию не входят.",
-                action_key="show_excluded",
-                checked=bool(data.get("show_excluded", False)),
-            ))
-        if focus_selected:
-            panel.set_title(f"ВЫБРАННЫЕ ВЕТВИ · {len(entries)}")
-        elif color_by_branch:
-            suffix = f" · TOP {len(entries)} / {data['total_branches']}" if data.get("truncated") else ""
-            panel.set_title(f"ВЕТВИ · {len(entries)} ПРИНЯТЫХ{suffix}")
-        else:
-            panel.set_title("ВЕТВИ · ФИЛЬТР ОТОБРАЖЕНИЯ")
-        panel.set_entries(legend_entries)
-        panel.show_on_canvas(
-            position=QtCore.QPoint(
-                8,
-                max(8, self.viewport.height() - panel.height() - 8),
-            )
-        )
+        The floating branch palette was redundant with the adjacent manager and
+        obscured the 3D scene. Keep this inexpensive compatibility hook because
+        scene-update paths call it, but intentionally create no viewport overlay.
+        The separate branch-correlation legend remains available.
+        """
+        return
 
     def _on_branch_legend_entry_toggled(self, action_key: str, checked: bool) -> None:
-        if action_key != "show_excluded" or self._scene is None:
+        """Compatibility bridge for old callers; the current UI uses Branch Manager."""
+        if action_key == "show_excluded":
+            self.set_excluded_branches_visible(bool(checked))
+
+    def set_excluded_branches_visible(self, visible: bool) -> None:
+        """Show/hide size-excluded branch markers from the Branch Manager control."""
+        visible = bool(visible)
+        if visible == self._show_excluded_branches:
             return
-        self._show_excluded_branches = bool(checked)
-        # The excluded-marker subset is part of the pickable scene geometry.
-        # Invalidate the exact-pixel hover hit before changing that subset.
+        self._show_excluded_branches = visible
         self._invalidate_peak_pick_cache()
-        self._scene.set_excluded_branches_visible(bool(checked), render=False)
-        self._update_branch_legend()
-        self._render()
+        if self._scene is not None:
+            self._scene.set_excluded_branches_visible(visible, render=False)
+            self._render()
 
     def _sync_branch_correlation_pair_combo(self) -> None:
         """Populate the pair filter without causing intermediate scene updates."""
@@ -2754,12 +2698,11 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._peak_position_kind = "detected"
         self._branch_edges = None
         self._branch_correlation_preview = None
+        self._show_excluded_branches = False
         self.tools.set_overlay_tool_checked("peaks", False)
         self.tools.set_overlay_tool_checked("correspondences", False)
         self._branch_correspondence_overlay_preference = None
         self._sync_branch_correlation_pair_combo()
-        if self.branch_legend is not None:
-            self.branch_legend.hide_on_canvas()
         if self.branch_correlation_legend is not None:
             self.branch_correlation_legend.hide_on_canvas()
         self._rois.clear()
@@ -2844,8 +2787,6 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             self._active_worker = None
 
             self._hide_peak_tooltip()
-            if self.branch_legend is not None:
-                self.branch_legend.hide_on_canvas()
             if self.branch_correlation_legend is not None:
                 self.branch_correlation_legend.hide_on_canvas()
             if self._interactor is not None and self._peak_hover_observer_id is not None:

@@ -108,3 +108,32 @@ def test_floating_legend_drag_uses_one_absolute_global_origin():
     panel.close()
     parent.close()
     app.processEvents()
+
+
+def test_floating_legend_auto_fits_short_content_and_respects_user_resize():
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    parent.resize(700, 500)
+    panel = FloatingLegendPanel(parent, default_size=QSize(250, 210))
+    try:
+        panel.set_entries([LegendEntry("Ветвь 1", "#1f77b4")])
+        panel.show_on_canvas()
+        app.processEvents()
+        compact_height = panel.height()
+        assert compact_height < 130
+
+        # Once the user explicitly resizes the panel, changing the content
+        # must not silently override their chosen geometry.
+        panel._user_resized = True
+        panel.resize(panel.width(), compact_height + 35)
+        manual_height = panel.height()
+        panel.set_entries([
+            LegendEntry(f"Ветвь {index}", "#1f77b4", "Дополнительная информация")
+            for index in range(1, 8)
+        ])
+        app.processEvents()
+        assert panel.height() == manual_height
+    finally:
+        panel.close()
+        parent.close()
+        app.processEvents()

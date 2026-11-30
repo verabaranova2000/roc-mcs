@@ -441,3 +441,29 @@ def test_artifact_store_group_head_limit_handles_empty_table(tmp_path):
 
     assert preview.tables["ranking"].empty
     assert list(preview.tables["ranking"].columns) == ["pair_id", "rank"]
+
+
+def test_hkl_measurements_are_limited_to_pairs_from_filtered_correlation():
+    catalog, correlation_tables, _ = _catalog_for_reflection("(004)")
+    # The source branch catalogue deliberately still contains an additional
+    # size-excluded branch. HKL must not invent a pair for it: its input pair
+    # and assignment tables are the already-filtered 3D-correlation result.
+    excluded = pd.DataFrame([{
+        "peak_id": 9001, "branch_id": 30, "x": 4, "y": 2,
+        "theta": 120100.0, "theta_index": 8,
+    }])
+    catalog = pd.concat([catalog, excluded], ignore_index=True)
+    catalog["analysis_included"] = True
+    catalog.loc[catalog["branch_id"] == 30, "analysis_included"] = False
+
+    measurements, stats = identify_kalpha_hkl(
+        catalog,
+        correlation_tables,
+        branch_metadata={"theta_unit": "arcsec"},
+        config=KAlphaIdentificationConfig(),
+    )[2:4]
+    assert set(stats["pair_id"].tolist()) == {"0↔1"}
+    assert set(measurements["source_branch_id"].tolist()) == {0}
+    assert set(measurements["partner_branch_id"].tolist()) == {1}
+    assert 30 not in set(measurements["source_branch_id"].tolist())
+    assert 30 not in set(measurements["partner_branch_id"].tolist())
