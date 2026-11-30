@@ -3,7 +3,16 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from PyQt6.QtCore import QAbstractListModel, QItemSelectionModel, QModelIndex, QPoint, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import (
+    QAbstractListModel,
+    QItemSelectionModel,
+    QModelIndex,
+    QPoint,
+    QSize,
+    QSortFilterProxyModel,
+    Qt,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QColor, QBrush, QFont, QPainter, QPen, QPalette
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -34,11 +43,14 @@ class _BranchListModel(QAbstractListModel):
     BranchIdRole = int(Qt.ItemDataRole.UserRole) + 1
     ColorRole = int(Qt.ItemDataRole.UserRole) + 2
     SummaryRole = int(Qt.ItemDataRole.UserRole) + 3
+    SortOrderRole = int(Qt.ItemDataRole.UserRole) + 4
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
         self._row_by_branch_id: dict[int, int] = {}
+        self._original_row_by_branch_id: dict[int, int] = {}
+        self._selected_rank_by_branch_id: dict[int, int] = {}
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self._rows)
@@ -71,6 +83,17 @@ class _BranchListModel(QAbstractListModel):
             return str(row["color"])
         if role == self.SummaryRole:
             return dict(row)
+        if role == self.SortOrderRole:
+            branch_id = int(row["branch_id"])
+            selected_rank = self._selected_rank_by_branch_id.get(branch_id)
+            if selected_rank is not None:
+                return int(selected_rank)
+            # Selected branches occupy [0, selected_count) in the proxy view.
+            # Unselected branches retain their immutable catalogue order.
+            return int(
+                len(self._selected_rank_by_branch_id)
+                + self._original_row_by_branch_id.get(branch_id, index.row())
+            )
         return None
 
     def set_rows(self, rows: Iterable[dict[str, Any]]) -> None:
@@ -80,7 +103,21 @@ class _BranchListModel(QAbstractListModel):
             int(row["branch_id"]): row_index
             for row_index, row in enumerate(self._rows)
         }
+        self._original_row_by_branch_id = dict(self._row_by_branch_id)
+        self._selected_rank_by_branch_id = {}
         self.endResetModel()
+
+    def set_selected_order(self, branch_ids: Iterable[int]) -> None:
+        """Set selected-row chronology used only by the presentation proxy."""
+        selected_rank: dict[int, int] = {}
+        for raw_id in branch_ids:
+            try:
+                branch_id = int(raw_id)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if branch_id in self._row_by_branch_id and branch_id not in selected_rank:
+                selected_rank[branch_id] = len(selected_rank)
+        self._selected_rank_by_branch_id = selected_rank
 
     def index_for_branch_id(self, branch_id: int) -> QModelIndex:
         row = self._row_by_branch_id.get(int(branch_id))
@@ -127,6 +164,15 @@ class _BranchItemDelegate(QStyledItemDelegate):
             painter.fillRect(rect, palette.brush(QPalette.ColorRole.AlternateBase))
         elif self.owner.is_expanded and index.row() % 2:
             painter.fillRect(rect, palette.brush(QPalette.ColorRole.Base))
+
+        # A quiet separator keeps the selected-first block distinct without
+        # introducing another header or consuming additional row height.
+        selected_count = len(self.owner._selected_display_order)
+        if selected_count and index.row() == selected_count:
+            separator = palette.color(QPalette.ColorRole.Mid)
+            separator.setAlpha(150)
+            painter.setPen(QPen(separator, 1.0))
+            painter.drawLine(rect.left() + 3, rect.top(), rect.right() - 3, rect.top())
 
         color = QColor(str(row.get("color", "#4C9FD6")))
         if not color.isValid():
@@ -210,6 +256,10 @@ class BranchManagerWidget(QWidget):
         self.setFixedWidth(self.COMPACT_WIDTH)
         self._expanded = False
         self._selected_ids: tuple[int, ...] = ()
+        # Display order is intentionally separate from selected_branch_ids:
+        # downstream consumers retain a stable sorted tuple, while the list
+        # groups selected branches by selection chronology.
+        self._selected_display_order: tuple[int, ...] = ()
         self._parameter_fields: list[dict[str, str]] = []
         self._footprints_enabled = False
         self._focus_3d_enabled = False
@@ -256,7 +306,14 @@ class BranchManagerWidget(QWidget):
         self.view.setAlternatingRowColors(False)
         self.view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.model = _BranchListModel(self)
-        self.view.setModel(self.model)
+        self._sort_model = QSortFilterProxyModel(self)
+        self._sort_model.setSourceModel(self.model)
+        self._sort_model.setSortRole(_BranchListModel.SortOrderRole)
+        # Sort only after explicit selection/catalogue changes, not for every
+        # unrelated source-role update such as changing a branch colour.
+        self._sort_model.setDynamicSortFilter(False)
+        self._sort_model.sort(0, Qt.SortOrder.AscendingOrder)
+        self.view.setModel(self._sort_model)
         self.view.setItemDelegate(_BranchItemDelegate(self))
         self.view.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -418,6 +475,8 @@ class BranchManagerWidget(QWidget):
             selection_model.clearSelection()
             self.view.setCurrentIndex(QModelIndex())
             self.model.set_rows(rows)
+            self._selected_display_order = ()
+            self._sort_model.sort(0, Qt.SortOrder.AscendingOrder)
         finally:
             selection_model.blockSignals(selection_blocker)
             self.view.blockSignals(view_blocker)
@@ -486,8 +545,21 @@ class BranchManagerWidget(QWidget):
             for row in self.model._rows
         }
 
+    def _view_index_for_branch_id(self, branch_id: int) -> QModelIndex:
+        source_index = self.model.index_for_branch_id(int(branch_id))
+        if not source_index.isValid():
+            return QModelIndex()
+        return self._sort_model.mapFromSource(source_index)
+
+    def _reveal_branch(self, branch_id: int) -> None:
+        """Reveal a branch after the proxy has applied its new row order."""
+        index = self._view_index_for_branch_id(branch_id)
+        if index.isValid():
+            self.view.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+            self.view.viewport().update()
+
     def select_branch(self, branch_id: int) -> bool:
-        """Select one branch and reveal its row without expanding the manager.
+        """Replace the selection with one branch and reveal its row.
 
         The model's ID index avoids scanning large branch catalogs on a double
         click. Selection is routed through the existing Qt selection model so
@@ -497,7 +569,7 @@ class BranchManagerWidget(QWidget):
             branch_id = int(branch_id)
         except (TypeError, ValueError, OverflowError):
             return False
-        index = self.model.index_for_branch_id(branch_id)
+        index = self._view_index_for_branch_id(branch_id)
         if not index.isValid():
             return False
         selection_model = self.view.selectionModel()
@@ -506,8 +578,36 @@ class BranchManagerWidget(QWidget):
             QItemSelectionModel.SelectionFlag.ClearAndSelect
             | QItemSelectionModel.SelectionFlag.Rows,
         )
-        self.view.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
-        self.view.viewport().update()
+        # selectionChanged updates the selected-first sort role synchronously.
+        # Resolve the index again because the proxy may have moved this row.
+        self._reveal_branch(branch_id)
+        return True
+
+    def toggle_branch_selection(self, branch_id: int) -> bool:
+        """Toggle one branch while preserving the other selected branches.
+
+        This is the Ctrl+double-click action from the 3D view. Adding a branch
+        appends it to the selected block and reveals it. Removing a branch does
+        not scroll the list, so the remaining block stays visually stable.
+        """
+        try:
+            branch_id = int(branch_id)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        index = self._view_index_for_branch_id(branch_id)
+        if not index.isValid():
+            return False
+
+        was_selected = branch_id in self._selected_ids
+        self.view.selectionModel().setCurrentIndex(
+            index,
+            QItemSelectionModel.SelectionFlag.Toggle
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        if not was_selected:
+            self._reveal_branch(branch_id)
+        else:
+            self.view.viewport().update()
         return True
 
     def clear_selection(self) -> None:
@@ -542,21 +642,48 @@ class BranchManagerWidget(QWidget):
         return tuple(sorted(set(values)))
 
     def _on_selection_changed(self, *_args) -> None:
-        self._selected_ids = self._selected_branch_from_indexes()
+        selected_ids = self._selected_branch_from_indexes()
+        selected_set = set(selected_ids)
+        previous_order = self._selected_display_order
+        previous_set = set(previous_order)
+        # Keep the existing order of surviving selections. When Qt adds several
+        # rows at once (e.g. Shift+click), append new ones in catalogue order.
+        next_order = [value for value in previous_order if value in selected_set]
+        additions = selected_set.difference(previous_set)
+        next_order.extend(
+            sorted(
+                additions,
+                key=lambda value: self.model._original_row_by_branch_id.get(value, value),
+            )
+        )
+        self._selected_ids = selected_ids
+        self._selected_display_order = tuple(next_order)
+        expected_ranks = {
+            branch_id: rank
+            for rank, branch_id in enumerate(self._selected_display_order)
+        }
+        if self.model._selected_rank_by_branch_id != expected_ranks:
+            self.model.set_selected_order(self._selected_display_order)
+            self._sort_model.sort(0, Qt.SortOrder.AscendingOrder)
         self._sync_enabled_actions()
+        # A display mode is bound to the current selection, but repeatedly
+        # emitting its signals here would synchronously rebuild the map/VTK
+        # scene before Qt can paint the newly selected circle. The Explorer's
+        # coalesced selection handler applies the new IDs once after this event
+        # returns. Only normalize the local toggle state when selection becomes
+        # empty; explicit user clicks still emit their normal signals.
+        if not self._selected_ids:
+            if self._footprints_enabled:
+                self._footprints_enabled = False
+                self.footprints_button.blockSignals(True)
+                self.footprints_button.setChecked(False)
+                self.footprints_button.blockSignals(False)
+            if self._focus_3d_enabled:
+                self._focus_3d_enabled = False
+                self.focus_3d_button.blockSignals(True)
+                self.focus_3d_button.setChecked(False)
+                self.focus_3d_button.blockSignals(False)
         self.selection_changed.emit(self._selected_ids)
-        # A checked display action follows the current multi-selection; it must
-        # never remain bound to the branch IDs selected before the last click.
-        if self._footprints_enabled:
-            if self._selected_ids:
-                self.footprints_toggled.emit(True)
-            else:
-                self._set_footprints(False)
-        if self._focus_3d_enabled:
-            if self._selected_ids:
-                self.focus_3d_toggled.emit(True)
-            else:
-                self._set_focus_3d(False)
         self.view.viewport().update()
 
     def _sync_enabled_actions(self) -> None:
@@ -643,13 +770,15 @@ class BranchManagerWidget(QWidget):
         branch_id = int(index.data(_BranchListModel.BranchIdRole))
         selected = self._selected_branch_from_indexes()
         if branch_id not in selected:
-            self.view.selectionModel().clearSelection()
-            self.view.selectionModel().select(
+            self.view.selectionModel().setCurrentIndex(
                 index,
                 QItemSelectionModel.SelectionFlag.ClearAndSelect
                 | QItemSelectionModel.SelectionFlag.Rows,
             )
             selected = (branch_id,)
+            # The selection may have moved this row into the selected block.
+            # Do not keep using the pre-sort QModelIndex afterwards.
+            index = self._view_index_for_branch_id(branch_id)
         summary = index.data(_BranchListModel.SummaryRole) or {}
         menu = QMenu(self)
         apply_popup_theme(menu, resolve_theme(self))

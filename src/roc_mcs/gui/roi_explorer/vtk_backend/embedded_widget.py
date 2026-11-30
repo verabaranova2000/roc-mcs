@@ -108,6 +108,10 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
     # Emitted only when a visible peak marker with a valid branch_id is
     # double-clicked in the native VTK viewport.
     branch_double_clicked = QtCore.pyqtSignal(int)
+    # Ctrl+double-click has toggle semantics and must not replace the current
+    # multi-selection. A separate signal keeps the existing public signal
+    # contract intact for integrations that consume branch_double_clicked.
+    branch_ctrl_double_clicked = QtCore.pyqtSignal(int)
 
     # Choose one of the four supplied scientific source symbols (1..4).
     # 1 is the default nested-volume/cube glyph.
@@ -138,6 +142,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._peak_double_click_observer_id = None
         self._last_hover_peak_key = None
         self._last_hover_pick_time = 0.0
+        self._last_hover_pick_position = None
+        self._last_hover_pick_info = None
+        self._last_hover_pick_completed_at = 0.0
         self._payload = None
         self._peak_catalog = None
         self._peak_position_kind = "detected"
@@ -688,17 +695,32 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
                 continue
             colors[branch_id] = color
         selected = tuple(sorted({int(value) for value in selected_branch_ids if int(value) >= 0}))
+        focus_enabled = bool(focus_selected and selected)
+        colors_changed = colors != self._branch_display_colors
+        selection_changed = selected != self._branch_display_selected_ids
+        focus_changed = focus_enabled != self._branch_display_focus_selected
         self._branch_display_colors = colors
         self._branch_display_selected_ids = selected
-        self._branch_display_focus_selected = bool(focus_selected and selected)
-        if self._scene is not None:
+        self._branch_display_focus_selected = focus_enabled
+        # A normal Branch Manager selection is a 2D/list state. When 3D focus
+        # is off, selection does not alter marker or edge visibility, colours,
+        # or geometry. Rebuilding both VTK polydata objects here used to make
+        # every double-click scale with the full peak/edge catalogue. Defer
+        # the scene update until a visual input actually changes.
+        scene_update_required = bool(
+            colors_changed
+            or focus_changed
+            or (self._branch_display_focus_selected and selection_changed)
+        )
+        if self._scene is not None and scene_update_required:
+            self._invalidate_peak_pick_cache()
             self._scene.set_branch_display_style(
                 self._branch_display_colors,
                 self._branch_display_selected_ids,
                 focus_selected=self._branch_display_focus_selected,
                 render=True,
             )
-        self._update_branch_legend()
+            self._update_branch_legend()
 
     def _scene_call(self, method, *args):
         scene = self._scene
@@ -904,6 +926,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             )
 
     def _on_vtk_interaction_finished(self, *_args) -> None:
+        # A camera transform changes the screen-space location represented by
+        # the last hover-pick cache. Never reuse that hit after interaction.
+        self._invalidate_peak_pick_cache()
         self._schedule_view_state_save()
 
     def update_saved_rois(self, saved_rois) -> None:
@@ -1994,8 +2019,37 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             self._scene.set_theta_slice_strength(float(value), render=False)
             self._render()
 
+    def _invalidate_peak_pick_cache(self) -> None:
+        self._last_hover_pick_position = None
+        self._last_hover_pick_info = None
+        self._last_hover_pick_completed_at = 0.0
+
+    def _cached_hover_peak_pick(self, position) -> dict | None:
+        """Return a recent hit only for the exact same display pixel.
+
+        Hover already performs the same restricted actor pick. Reusing that
+        result avoids a second synchronous vtkPointPicker call on the common
+        path where the user double-clicks the marker currently under the cursor.
+        Exact pixel matching plus explicit invalidation on scene/camera changes
+        prevents a nearby or stale marker from being selected accidentally.
+        """
+        cached_position = self._last_hover_pick_position
+        cached_info = self._last_hover_pick_info
+        if cached_position is None or cached_info is None:
+            return None
+        try:
+            current = (int(position[0]), int(position[1]))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+        if current != cached_position:
+            return None
+        if time.monotonic() - float(self._last_hover_pick_completed_at) > 1.0:
+            return None
+        return dict(cached_info)
+
     def _hide_peak_tooltip(self) -> None:
         self._last_hover_peak_key = None
+        self._invalidate_peak_pick_cache()
         QtWidgets.QToolTip.hideText()
 
     def _peak_pick_tolerance(self) -> float:
@@ -2010,7 +2064,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         )
 
     def _on_peak_double_click(self, _caller=None, _event=None) -> None:
-        """Select the branch under a QVTK double-click without consuming it."""
+        """Select/toggle a branch under a QVTK double-click without consuming it."""
         scene = self._scene
         interactor = self._interactor
         marker_actor = getattr(scene, "_peak_marker_actor", None) if scene is not None else None
@@ -2026,13 +2080,26 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             if int(interactor.GetRepeatCount()) != 1:
                 return
             position = interactor.GetEventPosition()
-            info = scene.pick_peak_at_display(
-                float(position[0]), float(position[1]),
-                tolerance=self._peak_pick_tolerance(),
-            )
+            # The hover observer normally picked this exact pixel immediately
+            # before the second press. Reuse its hit; only perform a fresh VTK
+            # pick when the pointer moved or the cache was invalidated.
+            info = self._cached_hover_peak_pick(position)
+            if info is None:
+                info = scene.pick_peak_at_display(
+                    float(position[0]), float(position[1]),
+                    tolerance=self._peak_pick_tolerance(),
+                )
+                if info is not None:
+                    self._last_hover_pick_position = (int(position[0]), int(position[1]))
+                    self._last_hover_pick_info = dict(info)
+                    self._last_hover_pick_completed_at = time.monotonic()
             if info is None or info.get("branch_id") is None:
                 return
-            self.branch_double_clicked.emit(int(info["branch_id"]))
+            branch_id = int(info["branch_id"])
+            if bool(interactor.GetControlKey()):
+                self.branch_ctrl_double_clicked.emit(branch_id)
+            else:
+                self.branch_double_clicked.emit(branch_id)
         except Exception:
             # Picking is an optional UI gesture; never interrupt VTK camera input.
             logger.debug("Не удалось выбрать ветвь двойным щелчком в 3D", exc_info=True)
@@ -2063,6 +2130,12 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         if info is None:
             self._hide_peak_tooltip()
             return
+
+        # Keep the actual hit and its pixel even when the visible tooltip key
+        # is unchanged. The double-click callback can then reuse this result.
+        self._last_hover_pick_position = (int(position[0]), int(position[1]))
+        self._last_hover_pick_info = dict(info)
+        self._last_hover_pick_completed_at = time.monotonic()
 
         key = (info.get("peak_id"), info.get("branch_id"))
         if key == self._last_hover_peak_key:
@@ -2163,6 +2236,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         if action_key != "show_excluded" or self._scene is None:
             return
         self._show_excluded_branches = bool(checked)
+        # The excluded-marker subset is part of the pickable scene geometry.
+        # Invalidate the exact-pixel hover hit before changing that subset.
+        self._invalidate_peak_pick_cache()
         self._scene.set_excluded_branches_visible(bool(checked), render=False)
         self._update_branch_legend()
         self._render()
@@ -2412,6 +2488,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
 
     def _apply_peak_marker_settings(self, *_args):
         if self._scene is not None:
+            self._invalidate_peak_pick_cache()
             self._scene.set_peak_marker_settings(
                 point_size=float(self.peak_marker_size.value()),
                 opacity=float(self.peak_marker_opacity.value()),
@@ -2422,6 +2499,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
     def _apply_peak_marker_coloring(self, *_args):
         if self._scene is None or self._payload is None or self._dataset_request is None:
             return
+        self._invalidate_peak_pick_cache()
         request = self._dataset_request
         marker_count = self._scene.set_peak_markers(
             self._peak_catalog,
@@ -2473,6 +2551,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
     def _set_peak_marker_color(self, color):
         if self._scene is None or self._payload is None or self._dataset_request is None:
             return
+        self._invalidate_peak_pick_cache()
         request = self._dataset_request
         self._scene.set_peak_markers(
             self._peak_catalog,
@@ -2534,6 +2613,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
 
     def _camera_axis(self, axis, polarity):
         if self._scene is not None:
+            self._invalidate_peak_pick_cache()
             self._scene.reset_camera_axis(str(axis), polarity=int(polarity))
             self.tools.set_perspective_enabled(self._scene.perspective_enabled)
             self._render()
@@ -2541,6 +2621,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
 
     def _perspective_view(self):
         if self._scene is not None:
+            self._invalidate_peak_pick_cache()
             self._scene.set_perspective_view()
             self.tools.set_perspective_enabled(self._scene.perspective_enabled)
             self._render()
@@ -2548,12 +2629,14 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
 
     def _reset_camera(self):
         if self._scene is not None:
+            self._invalidate_peak_pick_cache()
             self._scene.reset_camera_fit_preserve_direction()
             self._render()
             self._schedule_view_state_save()
 
     def _set_axis_scales(self, x, y, theta):
         if self._scene is not None:
+            self._invalidate_peak_pick_cache()
             self._scene.set_axis_scales(float(x), float(y), float(theta), render=False)
             self.tools.set_axis_scales(float(x), float(y), float(theta))
             self._render()
@@ -2658,6 +2741,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
                 break
 
     def clear_dataset(self, message="Выберите HDF5 и скан для построения 3D"):
+        self._hide_peak_tooltip()
         self._roi_preview_timer.stop()
         self._generation += 1
         self._init_pending = False

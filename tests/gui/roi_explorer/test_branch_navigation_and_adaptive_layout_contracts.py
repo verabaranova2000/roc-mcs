@@ -84,13 +84,91 @@ def test_branch_lookup_is_constant_time_and_selection_uses_qt_scroll_to():
     model_init = _source(_method(BRANCH_MANAGER, "_BranchListModel", "__init__"))
     set_rows = _source(_method(BRANCH_MANAGER, "_BranchListModel", "set_rows"))
     lookup = _source(_method(BRANCH_MANAGER, "_BranchListModel", "index_for_branch_id"))
+    reveal = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "_reveal_branch"))
     select = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "select_branch"))
+    toggle = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "toggle_branch_selection"))
     assert "_row_by_branch_id" in model_init
     assert "enumerate(self._rows)" in set_rows
     assert "_row_by_branch_id.get(int(branch_id))" in lookup
     assert "ClearAndSelect" in select and "SelectionFlag.Rows" in select
-    assert "ScrollHint.EnsureVisible" in select
+    assert "ScrollHint.EnsureVisible" in reveal
     assert "setFocus" not in select  # selecting from 3D must not steal 3D keyboard focus
+    assert "SelectionFlag.Toggle" in toggle and "SelectionFlag.Rows" in toggle
+    assert "if not was_selected" in toggle  # deselection never jumps the viewport
+
+
+def test_branch_list_groups_selected_rows_by_selection_chronology_and_restores_catalogue_order():
+    model_data = _source(_method(BRANCH_MANAGER, "_BranchListModel", "data"))
+    set_selected_order = _source(_method(BRANCH_MANAGER, "_BranchListModel", "set_selected_order"))
+    on_selection_changed = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "_on_selection_changed"))
+    assert "SortOrderRole" in model_data
+    assert "_selected_rank_by_branch_id" in set_selected_order
+    assert "previous_order" in on_selection_changed
+    assert "additions" in on_selection_changed
+    assert "_sort_model.sort" in on_selection_changed
+    assert "_original_row_by_branch_id" in model_data
+
+
+def test_ctrl_double_click_is_a_distinct_toggle_route_and_preserves_legacy_signal():
+    class_source = EMBEDDED_VTK.read_text(encoding="utf-8")
+    double_click = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_peak_double_click"))
+    connections = EXPLORER.read_text(encoding="utf-8")
+    assert "branch_double_clicked = QtCore.pyqtSignal(int)" in class_source
+    assert "branch_ctrl_double_clicked = QtCore.pyqtSignal(int)" in class_source
+    assert "GetControlKey()" in double_click
+    assert "branch_ctrl_double_clicked.emit(branch_id)" in double_click
+    assert "branch_double_clicked.emit(branch_id)" in double_click
+    assert "branch_ctrl_double_clicked.connect" in connections
+    assert "branch_manager.toggle_branch_selection" in connections
+
+
+def test_vtk_selection_fast_path_does_not_rebuild_scene_when_focus_is_off():
+    update = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "set_branch_display_state"))
+    assert "colors_changed" in update
+    assert "focus_changed" in update
+    assert "self._branch_display_focus_selected and selection_changed" in update
+    assert "scene_update_required" in update
+    assert "if self._scene is not None and scene_update_required" in update
+
+
+def test_double_click_reuses_exact_pixel_hover_hit_and_invalidates_it_on_scene_changes():
+    cached = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_cached_hover_peak_pick"))
+    double_click = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_peak_double_click"))
+    invalidate = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_invalidate_peak_pick_cache"))
+    interaction = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_vtk_interaction_finished"))
+    assert "current != cached_position" in cached
+    assert "time.monotonic()" in cached
+    assert "_cached_hover_peak_pick(position)" in double_click
+    assert "if info is None" in double_click
+    assert "_last_hover_pick_info = None" in invalidate
+    assert "_last_hover_pick_info = dict(info)" in _source(
+        _method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_peak_hover")
+    )
+    assert "_invalidate_peak_pick_cache" in interaction
+
+
+def test_branch_selection_downstream_work_is_coalesced_after_the_list_paints():
+    init = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "__init__"))
+    handler = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "_on_branch_selection_changed"))
+    flush = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "_flush_pending_branch_selection_changed"))
+    parameter_cache = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "_branch_parameter_fields_for"))
+    clear_context = _source(_method(EXPLORER, "RockingCurveExplorerWindow", "_clear_branch_context"))
+    manager_selection = _source(_method(BRANCH_MANAGER, "BranchManagerWidget", "_on_selection_changed"))
+    assert "_branch_selection_update_timer.setSingleShot(True)" in init
+    assert "_branch_selection_update_timer.setInterval(16)" in init
+    assert "self._branch_selection_update_timer.start()" in handler
+    assert "_apply_branch_selection_changed(selected)" in flush
+    assert "_branch_parameter_fields_cache" in parameter_cache
+    assert "self._branch_parameter_fields_cache.clear()" in clear_context
+    # Selection itself must not synchronously rebuild footprints/3D focus.
+    assert "footprints_toggled.emit" not in manager_selection
+    assert "focus_3d_toggled.emit" not in manager_selection
+    assert "self.selection_changed.emit(self._selected_ids)" in manager_selection
+
+
+def test_excluded_branch_visibility_invalidates_cached_hover_hit_before_scene_update():
+    handler = _source(_method(EMBEDDED_VTK, "EmbeddedVTKVolumeWidget", "_on_branch_legend_entry_toggled"))
+    assert handler.index("_invalidate_peak_pick_cache()") < handler.index("set_excluded_branches_visible")
 
 
 def test_vtk_double_click_uses_qvtk_repeat_flag_and_existing_scientific_picker():

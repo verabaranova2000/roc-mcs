@@ -173,6 +173,19 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._branch_parameter_view_enabled = False
         self._branch_parameter_return_map_key: str | None = None
         self._branch_parameter_current_parameter: str | None = None
+        # Branch selection updates the list immediately, but the dependent
+        # scientific views (parameter menu/map, footprints and 3D focus) are
+        # coalesced into one short UI-frame update. This lets Qt paint the new
+        # selection before any catalogue-dependent work starts.
+        self._pending_branch_selection_ids: tuple[int, ...] | None = None
+        self._branch_parameter_fields_cache: dict[int, tuple[dict[str, str], ...]] = {}
+
+        self._branch_selection_update_timer = QTimer(self)
+        self._branch_selection_update_timer.setSingleShot(True)
+        self._branch_selection_update_timer.setInterval(16)
+        self._branch_selection_update_timer.timeout.connect(
+            self._flush_pending_branch_selection_changed
+        )
 
         self._theta_render_timer = QTimer(self); self._theta_render_timer.setSingleShot(True); self._theta_render_timer.setInterval(35); self._theta_render_timer.timeout.connect(self.refresh_map)
         self._theta_range_preview_timer = QTimer(self)
@@ -489,6 +502,9 @@ class RockingCurveExplorerWindow(QMainWindow):
         # not connected because the workspace now has four conceptual regions.
         self.branch_manager.selection_changed.connect(self._on_branch_selection_changed)
         self.volume_widget.branch_double_clicked.connect(self.branch_manager.select_branch)
+        self.volume_widget.branch_ctrl_double_clicked.connect(
+            self.branch_manager.toggle_branch_selection
+        )
         self.branch_manager.color_changed.connect(self._on_branch_color_changed)
         self.branch_manager.footprints_toggled.connect(self._on_branch_footprints_toggled)
         self.branch_manager.focus_3d_toggled.connect(self._on_branch_focus_3d_toggled)
@@ -2134,6 +2150,9 @@ class RockingCurveExplorerWindow(QMainWindow):
 
     def _clear_branch_context(self) -> None:
         """Clear transient branch selections and overlays when leaving a preview."""
+        self._branch_selection_update_timer.stop()
+        self._pending_branch_selection_ids = None
+        self._branch_parameter_fields_cache.clear()
         self._branch_catalog = None
         self._branch_fingerprint = None
         self._branch_display_colors = {}
@@ -2182,6 +2201,11 @@ class RockingCurveExplorerWindow(QMainWindow):
             self._clear_branch_context()
             self.status.showMessage(f"Менеджер ветвей недоступен: {exc}", 10000)
             return
+        # A workflow node installs a new immutable catalogue. Do not retain
+        # branch-specific parameter metadata across that identity boundary.
+        self._branch_selection_update_timer.stop()
+        self._pending_branch_selection_ids = None
+        self._branch_parameter_fields_cache.clear()
         self._branch_catalog = catalog
         self._branch_fingerprint = fingerprint
         self._branch_display_colors = colors
@@ -2209,9 +2233,37 @@ class RockingCurveExplorerWindow(QMainWindow):
         )
 
     def _on_branch_selection_changed(self, branch_ids) -> None:
+        """Queue dependent view work after the branch list paints its selection."""
+        try:
+            selected = tuple(sorted({int(value) for value in (branch_ids or ())}))
+        except (TypeError, ValueError, OverflowError):
+            selected = ()
+        self._pending_branch_selection_ids = selected
+        # Restarting a single-shot timer collapses rapid toggles to the newest
+        # complete selection state instead of rendering intermediate states.
+        self._branch_selection_update_timer.start()
+
+    def _flush_pending_branch_selection_changed(self) -> None:
+        selected = self._pending_branch_selection_ids
+        self._pending_branch_selection_ids = None
+        if selected is None or self._branch_catalog is None:
+            return
+        self._apply_branch_selection_changed(selected)
+
+    def _branch_parameter_fields_for(self, branch_id: int) -> list[dict[str, str]]:
+        """Return branch-specific parameter metadata cached for this catalogue."""
+        key = int(branch_id)
+        cached = self._branch_parameter_fields_cache.get(key)
+        if cached is None:
+            values = available_branch_parameters(self._branch_catalog, branch_id=key)
+            cached = tuple(dict(item) for item in values)
+            self._branch_parameter_fields_cache[key] = cached
+        return [dict(item) for item in cached]
+
+    def _apply_branch_selection_changed(self, branch_ids) -> None:
         selected = tuple(sorted({int(value) for value in (branch_ids or ())}))
         if len(selected) == 1 and self._branch_catalog is not None:
-            fields = available_branch_parameters(self._branch_catalog, branch_id=selected[0])
+            fields = self._branch_parameter_fields_for(selected[0])
             self.branch_manager.set_parameter_fields(fields)
         else:
             fields = []
@@ -2270,7 +2322,10 @@ class RockingCurveExplorerWindow(QMainWindow):
 
         self._sync_branch_display_to_volume()
         # Rebuild the grouped Map list because branch-parameter choices are
-        # available only for exactly one currently selected branch.
+        # available only for exactly one currently selected branch. Footprints
+        # are refreshed here as part of the same coalesced selection update;
+        # BranchManagerWidget deliberately does not emit a second synchronous
+        # footprints_toggled signal for every selection change.
         if self._analysis_view is not None:
             if self._analysis_mask_key == "branches.footprints" and not selected:
                 # Footprints have no display meaning without a selected branch.
@@ -2278,7 +2333,7 @@ class RockingCurveExplorerWindow(QMainWindow):
                 self.set_analysis_mask_layer(None)
             else:
                 self._sync_analysis_result_menus(self._analysis_view)
-                if self._analysis_mask_key == "branches.footprints":
+                if self.branch_manager.footprints_enabled:
                     self.refresh_map()
 
     def _on_branch_color_changed(self, branch_id: int, color: str) -> None:
