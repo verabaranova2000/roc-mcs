@@ -114,7 +114,10 @@ class MapToolsWidget(QWidget):
         self.results_btn.setMenu(self.results_menu)
         self.results_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.results_btn.setEnabled(False)
-        layout.addWidget(self.results_btn)
+        # Analysis-map selection now lives in the Map field of MapPlotWidget's
+        # header. Keep the legacy QAction menu object for compatibility, but
+        # do not expose a second, competing control in this toolbar.
+        self.results_btn.hide()
         layout.addStretch(1)
         # Контраст вынесен из узкой панели в отдельный немодальный диалог.
         self.contrast_dialog = QDialog(top_level_window_owner(self), Qt.WindowType.Tool)

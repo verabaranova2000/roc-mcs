@@ -276,6 +276,7 @@ def _branch_preview_context(node: Any, history: Any, executor: Any) -> dict[str,
         arrays=(
             "data_yxt", "theta", "x_coords", "y_coords",
             "valid_mask_yxt", "analysis_valid_mask_yx",
+            "detector_bad_pixel_mask_yx",
         ),
     )
 

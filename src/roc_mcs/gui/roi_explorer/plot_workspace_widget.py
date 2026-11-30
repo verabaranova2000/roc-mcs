@@ -544,6 +544,9 @@ class PlotWorkspaceWidget(QSplitter):
         self.branch_manager.setFixedWidth(0)
         self.map_widget=MapPlotWidget()
         self.curve_widget=CurvePlotWidget()
+        # Move the original ROI reduction selector; do not duplicate state or
+        # reconnect a second control with subtly different signal semantics.
+        self.curve_widget.set_roi_reduction_control(self.map_widget.reduction_combo)
         self.volume_widget=EmbeddedVTKVolumeWidget()
         self._map_ratio=.53
         self._manager_layout_guard=False

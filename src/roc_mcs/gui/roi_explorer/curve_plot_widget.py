@@ -40,13 +40,22 @@ class CurvePlotWidget(QWidget):
         layout.addWidget(self.toolbar)
         self.header_widget = QWidget(self)
         self.header_widget.setFixedHeight(24)
-        header_layout = QHBoxLayout(self.header_widget)
-        header_layout.setContentsMargins(10, 0, 10, 0)
-        header_layout.setSpacing(0)
+        self.header_layout = QHBoxLayout(self.header_widget)
+        self.header_layout.setContentsMargins(10, 0, 10, 0)
+        self.header_layout.setSpacing(0)
+        self.roi_reduction_label = QLabel("ROI", self.header_widget)
+        self.roi_reduction_label.setObjectName("CurveHeaderFieldLabel")
+        self.roi_reduction_combo = None
+        self.header_separator = QLabel("|", self.header_widget)
+        self.header_separator.setObjectName("CurveHeaderSeparator")
+        self.header_layout.addWidget(self.roi_reduction_label)
+        self.header_layout.addWidget(self.header_separator)
         self.header_label = QLabel("Rocking curves", self.header_widget)
-        self.header_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.header_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.header_label.setStyleSheet("QLabel { color: palette(window-text); font-size: 10px; font-weight: 600; background: transparent; }")
-        header_layout.addWidget(self.header_label)
+        self.header_layout.addWidget(self.header_label, 1)
+        self.roi_reduction_label.hide()
+        self.header_separator.hide()
         layout.addWidget(self.header_widget)
 
         self._theme = "light"
@@ -86,6 +95,30 @@ class CurvePlotWidget(QWidget):
         self.apply_display_settings(self._display_settings)
         QTimer.singleShot(0, self._sync_axes_top)
 
+    def set_roi_reduction_control(self, combo) -> None:
+        """Place the existing ROI mean/sum control over the ROC canvas."""
+        if combo is self.roi_reduction_combo:
+            return
+        if self.roi_reduction_combo is not None:
+            self.header_layout.removeWidget(self.roi_reduction_combo)
+            self.roi_reduction_combo.setParent(None)
+        self.roi_reduction_combo = combo
+        if combo is None:
+            self.roi_reduction_label.hide()
+            self.header_separator.hide()
+            return
+        combo.setParent(self.header_widget)
+        combo.setMinimumWidth(44)
+        combo.setMaximumWidth(62)
+        combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        combo.setToolTip("Как агрегировать интенсивность пикселей выбранного ROI в ROC-профиль: mean или sum")
+        self.header_layout.insertWidget(1, combo)
+        # The visible pattern is ROI [mean/sum] | ROC title, matching the
+        # compact Scan | Map | Mask row above the detector image.
+        self.roi_reduction_label.show()
+        self.header_separator.show()
+        combo.show()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if not self._axes_sync_pending:
@@ -112,6 +145,30 @@ class CurvePlotWidget(QWidget):
         apply_widget_palette(self, self._theme)
         c = theme_colors(self._theme); self.figure.set_facecolor(c["canvas"]); self.ax.set_facecolor(c["axes"])
         self.header_label.setStyleSheet(f"QLabel {{ color:{c['text']}; font-size:10px; font-weight:600; background:transparent; }}")
+        self.roi_reduction_label.setStyleSheet(f"QLabel {{ color:{c['muted']}; font-size:9px; background:transparent; }}")
+        self.header_separator.setStyleSheet(f"QLabel {{ color:{c['muted']}; font-size:10px; background:transparent; padding:0 3px; }}")
+        if self.roi_reduction_combo is not None:
+            combo = self.roi_reduction_combo
+            combo.setPalette(self.palette())
+            combo.setStyleSheet(
+                f"QComboBox {{ border:none; background:transparent; font-size:10px; font-weight:bold; padding:2px; color:{c['text']}; }} "
+                f"QComboBox::drop-down {{ border:none; width:0px; }} "
+                f"QComboBox:hover {{ color:{c['highlight']}; }} "
+                f"QComboBox QAbstractItemView {{ background:{c['base']}; color:{c['text']}; border:1px solid {c['border']}; "
+                f"selection-background-color:{c['highlight']}; selection-color:{c['highlight_text']}; }}"
+            )
+            view = combo.view()
+            view.setPalette(combo.palette())
+            view.setAutoFillBackground(True)
+            view.setStyleSheet(
+                f"QListView, QAbstractItemView {{ background:{c['base']}; color:{c['text']}; "
+                f"border:1px solid {c['border']}; outline:0; }} "
+                f"QListView::item, QAbstractItemView::item {{ color:{c['text']}; padding:3px 5px; }} "
+                f"QListView::item:selected, QAbstractItemView::item:selected {{ "
+                f"background:{c['highlight']}; color:{c['highlight_text']}; }}"
+            )
+            view.viewport().setPalette(combo.palette())
+            view.viewport().setAutoFillBackground(True)
         self.coord_label.setStyleSheet(f"QLabel#MapCoordLabel {{ font-family:monospace; font-size:10px; font-weight:600; color:{c['muted']}; padding:2px 5px; background:transparent; }}")
         self._style_axes(); self.toolbar.apply_theme(self._theme)
         if self._preview_artist is not None: self._preview_artist.set_color(c["text"])

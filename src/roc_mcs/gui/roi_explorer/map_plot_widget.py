@@ -52,7 +52,7 @@ MAP_HEADER_HEIGHT = 24
 THETA_ROW_HEIGHT = 10
 THETA_VALUE_LABEL_WIDTH = 54
 MAP_AXES_TOP_GAP_PX = THETA_ROW_HEIGHT
-MAP_HEADER_COMBO_WIDTHS = ((48, 118), (45, 110), (40, 62))
+MAP_HEADER_COMBO_WIDTHS = ((42, 105), (38, 118), (42, 105))
 COLORBAR_WIDTH_FRACTION = 0.014
 COLORBAR_WIDTH_INCH = 0.025
 COLORBAR_GAP_FRACTION = 0.018
@@ -183,6 +183,7 @@ class MapPlotWidget(QWidget):
     # --- Сигналы наружу (чтобы Главное окно знало об изменениях) ---
     scan_changed = pyqtSignal(str)
     map_changed =  pyqtSignal(str)
+    mask_changed = pyqtSignal(str)
     reduction_changed =  pyqtSignal(str)
     pool_changed = pyqtSignal(object)      # Новый PoolSpec выбран пользователем
     pixel_clicked = pyqtSignal(int, int)   # Индексы пикселя в текущем view: x, y
@@ -272,8 +273,9 @@ class MapPlotWidget(QWidget):
         self._branch_footprint_legend_panel.hide_on_canvas()
         self._branch_footprint_legend = None  # retained as a compatibility alias; no Matplotlib legend is created
         self._branch_footprint_note = None
-        self._branch_footprint_provenance_note = None
-        # Scalar source for hover readout; peak-count rendering itself is RGBA.
+        self._branch_footprint_provenance_note = None  # compatibility alias; no inline annotation is rendered
+        self._mask_overlay_image = None
+        # Scalar source for hover readout; categorical masks remain display-only.
         self._cursor_intensity_map = None
         self.roi_right_click_callback = None
         self.cax = None
@@ -336,14 +338,16 @@ class MapPlotWidget(QWidget):
 
         self.scan_combo = QComboBox()
         self.map_combo = QComboBox()
+        self.mask_combo = QComboBox()
         self.reduction_combo = QComboBox()
         self.reduction_combo.addItems(["mean", "sum"])
         # Подсказки к полям заголовка
         self.scan_combo.setToolTip("Выбор набора данных (скана) из HDF5 архива.")
         self.map_combo.setToolTip("Выбор типа 2D карты (распределение интенсивности, ширины пика, положения и др.).")
+        self.mask_combo.setToolTip("Категориальная или бинарная маска поверх выбранной пространственной карты.")
         self.reduction_combo.setToolTip("Режим агрегации пикселей (mean/sum) при проецировании ROI в 1D профиль.")
         
-        for combo, (minimum, maximum) in zip((self.scan_combo, self.map_combo, self.reduction_combo), MAP_HEADER_COMBO_WIDTHS):
+        for combo, (minimum, maximum) in zip((self.scan_combo, self.map_combo, self.mask_combo), MAP_HEADER_COMBO_WIDTHS):
             combo.setStyleSheet(STYLE_FLAT_COMBOBOX); combo.setMinimumWidth(minimum); combo.setMaximumWidth(maximum)
             combo.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Fixed); combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); combo.setMinimumContentsLength(3)
         
@@ -362,8 +366,8 @@ class MapPlotWidget(QWidget):
         self.header_layout.addWidget(QLabel("Map", self.header_widget))
         self.header_layout.addWidget(self.map_combo)
         self.header_layout.addWidget(create_separator())
-        self.header_layout.addWidget(QLabel("ROI", self.header_widget))
-        self.header_layout.addWidget(self.reduction_combo)
+        self.header_layout.addWidget(QLabel("Mask", self.header_widget))
+        self.header_layout.addWidget(self.mask_combo)
         self.header_layout.addStretch(1)
 
         # θ-рейка — overlay поверх canvas, как контрастная рейка.
@@ -451,6 +455,7 @@ class MapPlotWidget(QWidget):
         # Подключаем комбобоксы к сигналам виджета
         self.scan_combo.currentTextChanged.connect(self.scan_changed.emit)
         self.map_combo.currentTextChanged.connect(self.map_changed.emit)
+        self.mask_combo.currentTextChanged.connect(self.mask_changed.emit)
         self.reduction_combo.currentTextChanged.connect(self.reduction_changed.emit)
         self._map_geometry_sync_pending = False
         self.apply_display_settings(self._display_settings)
@@ -607,7 +612,7 @@ class MapPlotWidget(QWidget):
             QComboBox:hover {{ color:{c['highlight']}; }}
             QComboBox QAbstractItemView {{ border:1px solid {c['border']}; background:{c['base']}; color:{c['text']}; selection-background-color:{c['highlight']}; selection-color:{c['highlight_text']}; min-width:250px; }}
         """
-        for combo in (self.scan_combo, self.map_combo, self.reduction_combo):
+        for combo in (self.scan_combo, self.map_combo, self.mask_combo):
             combo.setPalette(self.palette()); combo.setStyleSheet(combo_style)
             view = combo.view()
             view.setPalette(combo.palette())
@@ -627,7 +632,8 @@ class MapPlotWidget(QWidget):
     def apply_display_settings(self, settings: dict | None = None) -> None:
         if settings is not None:
             self._display_settings = dict(settings)
-        if self.map_image is not None and not self._peak_map_active:
+        image_visible = bool(self.map_image is not None and self.map_image.get_visible())
+        if image_visible and not self._peak_map_active:
             show_cbar = bool(self._display_settings.get("show_colorbar", True))
             if show_cbar and self.cbar is None:
                 self.figure.subplots_adjust(right=0.76)
@@ -641,7 +647,10 @@ class MapPlotWidget(QWidget):
             elif show_cbar:
                 self.figure.subplots_adjust(right=0.76)
             self._configure_colorbar()
-        elif self._peak_map_active:
+        elif self._peak_map_active or self.map_image is not None:
+            # Peak-composite and mask-only modes do not expose scalar contrast
+            # controls. The latter keeps an invisible detector-grid image only
+            # for geometry, selectors and scalebar placement.
             self.range_slider.hide()
             self.contrast_popup_btn.hide()
         self._apply_axes_theme()
@@ -893,6 +902,7 @@ class MapPlotWidget(QWidget):
         ordinary scalar map.
         """
         self.clear_branch_footprints(draw=False)
+        self.clear_mask_overlay(hide_legend=False, draw=False)
         counts = np.asarray(peak_count_map, dtype=float)
         intensity = np.asarray(intensity_map, dtype=float)
         if counts.ndim != 2 or intensity.shape != counts.shape:
@@ -963,12 +973,201 @@ class MapPlotWidget(QWidget):
         self.peak_count_legend.show_on_canvas()
         self.canvas.draw_idle()
 
+    def clear_mask_overlay(self, *, hide_legend: bool = True, draw: bool = False) -> None:
+        """Remove only the categorical mask artist; scalar image and geometry survive."""
+        changed = False
+        artist = self._mask_overlay_image
+        self._mask_overlay_image = None
+        if artist is not None:
+            try:
+                artist.remove()
+                changed = True
+            except (ValueError, AttributeError, RuntimeError):
+                pass
+        if hide_legend and not self.peak_count_legend.isHidden():
+            self.peak_count_legend.hide_on_canvas()
+            changed = True
+        if draw and changed:
+            self.canvas.draw_idle()
+
+    def draw_mask_only_background(
+        self, shape_yx, title: str, *, x_coords=None, y_coords=None,
+    ) -> None:
+        """Prepare detector axes with no scalar layer (for mask-only display).
+
+        A hidden image artist retains the established detector-grid geometry so
+        ROI selectors, scalebar placement and later in-place map updates remain
+        compatible with the standard map renderer.
+        """
+        shape = tuple(map(int, shape_yx))
+        if len(shape) != 2 or min(shape) < 1:
+            raise ValueError(f"Ожидалась положительная 2D-форма детектора, получено {shape}")
+        x_centers, _ = self._axis_centers(x_coords, shape[1], "x_coords")
+        y_centers, _ = self._axis_centers(y_coords, shape[0], "y_coords")
+        same_grid = bool(
+            self.map_image is not None
+            and np.shape(self.map_image.get_array()) == shape
+            and self._x_coords is not None and self._y_coords is not None
+            and np.array_equal(np.asarray(self._x_coords), x_centers)
+            and np.array_equal(np.asarray(self._y_coords), y_centers)
+        )
+        if not same_grid:
+            self.draw_map(
+                np.zeros(shape, dtype=np.float32), str(title), "gray", 0.0, 1.0,
+                x_coords=x_centers, y_coords=y_centers, colorbar_mode="continuous",
+            )
+        else:
+            # Keep the user's pan/zoom and the detector Axes geometry when only
+            # the scalar layer is hidden. Reusing the existing AxesImage avoids
+            # a needless autoscale/layout pass on every Map → — transition.
+            self.clear_branch_footprints(draw=False)
+            self.clear_mask_overlay(hide_legend=True, draw=False)
+            self.map_image.set_data(np.zeros(shape, dtype=np.float32))
+            self.map_image.set_clim(0.0, 1.0)
+            self.map_image.set_visible(False)
+            self._cursor_intensity_map = None
+            self.map_title_label.setText(str(title))
+        self.map_image.set_visible(False)
+        self._cursor_intensity_map = None
+        self._peak_map_active = False
+        if self.cbar is not None:
+            self.cbar.remove()
+            self.cbar = None
+            self.cax = None
+            self._cbar_multiplier = None
+            self._divider = None
+            self.figure.subplots_adjust(right=0.91)
+        self.range_slider.hide()
+        self.contrast_popup_btn.hide()
+        self.ax.set_facecolor("#000000" if self._theme == "dark" else "#ffffff")
+        self.map_title_label.setText(str(title))
+        self._apply_axes_theme()
+        self._update_scalebar()
+
+    def draw_categorical_mask(
+        self, mask_yx, title: str, *, x_coords=None, y_coords=None,
+        strength_map=None, valid_mask_yx=None, labels=None,
+        colors=None, strength_label: str = "", binary: bool = False,
+    ) -> None:
+        """Overlay categorical pixels without changing source arrays or axes limits.
+
+        The category determines hue. When a scalar Map is selected, its values
+        determine opacity using the established 5th/99th-percentile, 0.6-power
+        law shared with the historical peak-count renderer. Zero-category
+        pixels remain transparent, leaving the full scalar map visible below.
+        """
+        from matplotlib.colors import to_rgba
+        from roc_mcs.visualization.peak_count_map import PEAK_COUNT_COLORS
+
+        values = np.asarray(mask_yx)
+        if values.ndim != 2:
+            raise ValueError(f"Mask должна быть 2D-картой, получено {values.shape}")
+        height, width = values.shape
+        if self.map_image is None:
+            self.draw_mask_only_background(values.shape, title, x_coords=x_coords, y_coords=y_coords)
+        elif self._x_coords is None or self._y_coords is None:
+            self._x_coords, _ = self._axis_centers(x_coords, width, "x_coords")
+            self._y_coords, _ = self._axis_centers(y_coords, height, "y_coords")
+
+        if self._mask_overlay_image is not None:
+            self.clear_mask_overlay(hide_legend=False, draw=False)
+
+        scalar = None if strength_map is None else np.asarray(strength_map, dtype=np.float64)
+        if scalar is not None and scalar.shape != values.shape:
+            raise ValueError(f"Map {scalar.shape} и Mask {values.shape} имеют разные detector-grid формы")
+        valid = np.isfinite(values.astype(float, copy=False))
+        if valid_mask_yx is not None:
+            mask_valid = np.asarray(valid_mask_yx, dtype=bool)
+            if mask_valid.shape != values.shape:
+                raise ValueError("valid_mask_yx должна совпадать с формой Mask")
+            valid &= mask_valid
+
+        if binary:
+            category_indices = np.where(np.asarray(values, dtype=bool), 1, 0)
+            palette = [str((colors or {}).get(1, "#E69F00"))]
+            legend_labels = [str((labels or {}).get(1, "Пиксели маски"))]
+        else:
+            numeric = np.asarray(values, dtype=np.float64)
+            category_indices = np.where(valid & (numeric > 0), np.clip(np.rint(numeric), 1, 5), 0).astype(np.int16)
+            palette = [str((colors or {}).get(i, PEAK_COUNT_COLORS[i - 1])) for i in range(1, 6)]
+            legend_labels = [str((labels or {}).get(i, str(i) if i < 5 else "5+")) for i in range(1, 6)]
+
+        if scalar is None:
+            alpha = np.ones(values.shape, dtype=np.float64)
+            scalar_range = None
+        else:
+            scalar_valid = np.isfinite(scalar) & valid
+            finite_strength = scalar[scalar_valid]
+            if finite_strength.size:
+                low, high = (float(item) for item in np.percentile(finite_strength, [5.0, 99.0]))
+            else:
+                low, high = 0.0, 1.0
+            if not np.isfinite(low) or not np.isfinite(high) or high <= low:
+                alpha = np.ones(values.shape, dtype=np.float64)
+            else:
+                alpha = np.clip((scalar - low) / (high - low), 0.0, 1.0) ** 0.6
+            # A mask pixel must remain inspectable when its base-map value is
+            # NaN (notably detector bad-pixel exclusions). Finite scalar values
+            # control opacity; missing scalar values use full mask opacity.
+            alpha = np.where(scalar_valid, alpha, 1.0)
+            scalar_range = (low, high)
+
+        rgba = np.zeros((height, width, 4), dtype=np.float32)
+        for category, color in enumerate(palette, start=1):
+            try:
+                rgb = to_rgba(color)[:3]
+            except (TypeError, ValueError):
+                rgb = to_rgba(PEAK_COUNT_COLORS[min(category - 1, 4)])[:3]
+            selected = (category_indices == category) & valid
+            rgba[selected, :3] = rgb
+            rgba[selected, 3] = alpha[selected]
+
+        _, x_edges = self._axis_centers(self._x_coords if x_coords is None else x_coords, width, "x_coords")
+        _, y_edges = self._axis_centers(self._y_coords if y_coords is None else y_coords, height, "y_coords")
+        extent = (x_edges[0], x_edges[1], y_edges[0], y_edges[1])
+        axes_state = {
+            "xlim": self.ax.get_xlim(), "ylim": self.ax.get_ylim(),
+            "aspect": self.ax.get_aspect(), "adjustable": self.ax.get_adjustable(),
+            "anchor": self.ax.get_anchor(),
+            "autoscalex": self.ax.get_autoscalex_on(), "autoscaley": self.ax.get_autoscaley_on(),
+        }
+        self._mask_overlay_image = self.ax.imshow(
+            rgba, origin="lower", extent=extent, interpolation="nearest",
+            zorder=5, aspect=axes_state["aspect"],
+        )
+        self.ax.set_aspect(axes_state["aspect"], adjustable=axes_state["adjustable"], anchor=axes_state["anchor"])
+        self.ax.set_xlim(axes_state["xlim"]); self.ax.set_ylim(axes_state["ylim"])
+        self.ax.set_autoscalex_on(axes_state["autoscalex"]); self.ax.set_autoscaley_on(axes_state["autoscaley"])
+        self.map_title_label.setText(str(title))
+
+        if binary:
+            entries = [LegendEntry(legend_labels[0], palette[0])]
+            self.peak_count_legend.set_entries(entries)
+        else:
+            present = sorted(int(value) for value in np.unique(category_indices) if int(value) > 0)
+            entries = [LegendEntry(legend_labels[value - 1], palette[value - 1]) for value in present]
+            if scalar_range is not None and entries:
+                label = str(strength_label or "Выбранная Map")
+                self.peak_count_legend.set_alpha_gradient_rows(
+                    entries, axis_label=f"{label} · низкая → высокая"
+                )
+            else:
+                self.peak_count_legend.set_entries(entries)
+        self.peak_count_legend.set_panel_palette(self.canvas.palette())
+        self.peak_count_legend.show_on_canvas()
+        self._apply_axes_theme()
+        if self.map_image is not None and not self.map_image.get_visible():
+            self.ax.set_facecolor("#000000" if self._theme == "dark" else "#ffffff")
+        self._update_scalebar()
+        self.canvas.draw_idle()
+
     def draw_map(
         self, img, title: str, cmap: str, vmin: float, vmax: float, *,
         x_coords=None, y_coords=None, colorbar_mode: str = "continuous",
     ) -> None:
         """Обновляет карту detector-grid без наследования старой нормировки."""
         self.clear_branch_footprints(draw=False)
+        self.clear_mask_overlay(hide_legend=False, draw=False)
         self._peak_map_active = False
         mode = str(colorbar_mode).lower()
         if mode not in {"continuous", "quantitative"}:
@@ -1007,6 +1206,7 @@ class MapPlotWidget(QWidget):
             self.map_image.set_extent(extent)
             self.map_image.set_cmap(mpl_colormap(cmap))
             self.map_image.set_norm(norm)
+            self.map_image.set_visible(True)
             if vmin is None or vmax is None:
                 self.map_image.autoscale()
             self.ax.set_xlabel("Detector X (source pixels)")
@@ -1157,7 +1357,13 @@ class MapPlotWidget(QWidget):
         source branch catalogue and quantitative map are never modified.
         """
         self.clear_branch_footprints(draw=False)
-        if self.map_image is None or self._cursor_intensity_map is None:
+        if self.map_image is None:
+            return 0
+        if self._cursor_intensity_map is not None:
+            height, width = np.asarray(self._cursor_intensity_map).shape
+        elif self._x_coords is not None and self._y_coords is not None:
+            height, width = len(self._y_coords), len(self._x_coords)
+        else:
             return 0
         try:
             opacity = float(alpha)
@@ -1169,7 +1375,6 @@ class MapPlotWidget(QWidget):
         if not np.isfinite(level) or not 0.0 < level < 1.0:
             return 0
 
-        height, width = np.asarray(self._cursor_intensity_map).shape
         x_centers, x_edges = self._axis_centers(self._x_coords, width, "x_coords")
         y_centers, y_edges = self._axis_centers(self._y_coords, height, "y_coords")
         extent = (x_edges[0], x_edges[1], y_edges[0], y_edges[1])
@@ -1277,19 +1482,9 @@ class MapPlotWidget(QWidget):
         self._branch_footprint_legend_panel.set_panel_palette(self.canvas.palette())
         self._branch_footprint_legend_panel.show_on_canvas(position=QPoint(10, 10))
 
-        # Resolve colours from the widget's active theme at draw time.  The
-        # map widget owns the theme state; no module/global ``theme`` variable
-        # exists, and the same palette is used for both dark and light mode.
-        annotation_theme = theme_colors(self._theme)
-        note = self.ax.text(
-            0.01, 0.012,
-            "XY-проекция занятых пикселей · сглаживание только для отображения",
-            transform=self.ax.transAxes, ha="left", va="bottom",
-            fontsize=6.8, color=annotation_theme["text"], alpha=0.82, zorder=15,
-            bbox={"boxstyle": "round,pad=0.22", "facecolor": annotation_theme["base"],
-                  "edgecolor": annotation_theme["border"], "alpha": 0.78},
-        )
-        self._branch_footprint_provenance_note = note
+        # Geometry and legend carry the required context; no inline caption is
+        # added to the axes so the detector field remains visually unobstructed.
+        self._branch_footprint_provenance_note = None
         self.canvas.draw_idle()
         return len(rendered)
 
@@ -1447,10 +1642,11 @@ class MapPlotWidget(QWidget):
         # 1. ЛОГИКА ТЕКСТА КООРДИНАТ (работает всегда) (X, Y и интенсивность Z под курсором)
         x, y = event.xdata, event.ydata   
         z_str = ""
-        if self.map_image is not None:
-            # Peak-count maps are displayed as RGBA pixels. The hover readout
-            # must use the original scalar intensity layer, never the 4-channel
-            # rendered color at that pixel.
+        if self.map_image is not None and self.map_image.get_visible():
+            # Peak-count masks and other overlays are not scalar intensity.
+            # In mask-only mode map_image is deliberately hidden and retained
+            # solely to preserve detector geometry; never report its zero-filled
+            # backing array as a measured value.
             arr = self._cursor_intensity_map
             if arr is None:
                 arr = self.map_image.get_array()

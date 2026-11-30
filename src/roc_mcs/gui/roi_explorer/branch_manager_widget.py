@@ -272,7 +272,9 @@ class BranchManagerWidget(QWidget):
             "применяется только для отображения; цвета соответствуют кружкам менеджера."
         )
         self.footprints_button.toggled.connect(self._set_footprints)
-        buttons.addWidget(self.footprints_button, 1)
+        # Footprint visibility is owned by the shared 2D Mask selector. Keep
+        # this legacy button object hidden for API compatibility only.
+        self.footprints_button.hide()
         self.focus_3d_button = QToolButton(self.actions_widget)
         self.focus_3d_button.setObjectName("branchFocus3DButton")
         self.focus_3d_button.setText("3D")
@@ -292,7 +294,9 @@ class BranchManagerWidget(QWidget):
         self.parameter_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.parameter_menu = QMenu(self.parameter_button)
         self.parameter_button.setMenu(self.parameter_menu)
-        actions.addWidget(self.parameter_button)
+        # Branch parameter maps are selected from the shared 2D Map selector.
+        # The old menu remains available to legacy integrations, not to users.
+        self.parameter_button.hide()
 
         self.clear_button = QToolButton(self.actions_widget)
         self.clear_button.setObjectName("branchClearSelectionButton")
@@ -559,6 +563,16 @@ class BranchManagerWidget(QWidget):
             return
         self.parameter_map_requested.emit(int(self._selected_ids[0]), str(parameter))
 
+    def set_footprints_enabled(self, enabled: bool, *, emit: bool = False) -> None:
+        """Synchronize the legacy state flag with the central 2D Mask selector."""
+        enabled = bool(enabled and self._selected_ids)
+        self._footprints_enabled = enabled
+        self.footprints_button.blockSignals(True)
+        self.footprints_button.setChecked(enabled)
+        self.footprints_button.blockSignals(False)
+        if emit:
+            self.footprints_toggled.emit(enabled)
+
     def _set_footprints(self, enabled: bool) -> None:
         enabled = bool(enabled)
         self._footprints_enabled = enabled
@@ -606,21 +620,12 @@ class BranchManagerWidget(QWidget):
         summary = index.data(_BranchListModel.SummaryRole) or {}
         menu = QMenu(self)
         apply_popup_theme(menu, resolve_theme(self))
-        footprints_action = menu.addAction("Показать XY-footprints на 2D карте")
-        footprints_action.setCheckable(True)
-        footprints_action.setChecked(self._footprints_enabled)
+        # 2D footprints and branch-parameter maps are now controlled only by
+        # the shared Scan | Map | Mask header. Keep this branch context menu
+        # focused on branch-local actions and the independent 3D focus mode.
         focus_action = menu.addAction("Фокус на маркерах и рёбрах выбранных ветвей в 3D")
         focus_action.setCheckable(True)
         focus_action.setChecked(self._focus_3d_enabled)
-        parameter_menu = menu.addMenu("Карта параметра выбранной ветви")
-        parameter_menu.setEnabled(len(selected) == 1 and bool(self._parameter_fields))
-        parameter_actions = {}
-        for field in self._parameter_fields:
-            key = str(field.get("key", ""))
-            label = str(field.get("label", key))
-            unit = str(field.get("unit", ""))
-            action = parameter_menu.addAction(f"{label} [{unit}]" if unit else label)
-            parameter_actions[action] = key
         menu.addSeparator()
         color_action = menu.addAction(
             f"Изменить цвет ветви {branch_id}…" if len(selected) == 1
@@ -628,12 +633,8 @@ class BranchManagerWidget(QWidget):
         )
         clear_action = menu.addAction("Снять выделение")
         action = menu.exec(self.view.viewport().mapToGlobal(position))
-        if action == footprints_action:
-            self._set_footprints(footprints_action.isChecked())
-        elif action == focus_action:
+        if action == focus_action:
             self._set_focus_3d(focus_action.isChecked())
-        elif action in parameter_actions:
-            self._request_parameter_map(parameter_actions[action])
         elif action == color_action:
             self._choose_color(branch_id, index)
         elif action == clear_action:

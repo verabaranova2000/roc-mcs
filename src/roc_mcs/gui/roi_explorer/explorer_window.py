@@ -29,6 +29,8 @@ import matplotlib.pyplot as plt
 
 _logger = logging.getLogger(__name__)
 
+_CATEGORICAL_MAP_KEYS = frozenset({"spikes.count", "peaks.count", "branches.count"})
+
 Qt = QtCore.Qt
 QTimer = QtCore.QTimer
 QAction = QtGui.QAction
@@ -89,7 +91,6 @@ from roc_mcs.gui.roi_explorer.plot_display_settings import PlotDisplaySettingsDi
 from roc_mcs.roi.roi_types import ROI, SavedROI
 from roc_mcs.roi.extraction import extract_from_roi
 from roc_mcs.gui.processing_workbench.roi_workflow_panel import ProcessingStepsPanel
-from roc_mcs.visualization.peak_count_map import integrated_intensity_map
 from roc_mcs.gui.roi_explorer.theta_range_preview import (
     infer_theta_projection_kind,
     normalize_theta_axis,
@@ -148,6 +149,8 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._analysis_previous_pool = None
         self._analysis_curve_cache = {}
         self._analysis_map_key = None
+        self._analysis_mask_key = None
+        self._analysis_mask_previous_cmap: str | None = None
         self._analysis_curve_key = None
         self._analysis_display_identity = None
         self._analysis_display_preferences = {}
@@ -417,6 +420,7 @@ class RockingCurveExplorerWindow(QMainWindow):
         """ 'Провода', которые соединяют кнопки с функциями """
         self.map_widget.scan_combo.currentIndexChanged.connect(self._on_scan_changed)
         self.map_widget.map_combo.currentIndexChanged.connect(self._on_map_changed)
+        self.map_widget.mask_combo.currentIndexChanged.connect(self._on_mask_changed)
         self.map_widget.reduction_combo.currentIndexChanged.connect(self._on_reduction_changed)
         self.map_widget.pool_changed.connect(self._on_pool_changed)
         self.map_widget.theta_index_changed.connect(self._on_theta_index_changed)
@@ -908,20 +912,43 @@ class RockingCurveExplorerWindow(QMainWindow):
 
 
     def _populate_map_combo(self) -> None:
-        if self.repo is None or self.selected_scan is None: return
-        combo = self.map_widget.map_combo; combo.blockSignals(True); combo.clear()
+        """Populate source-HDF5 map choices; workflow layers use a grouped catalog."""
+        if self.repo is None or self.selected_scan is None:
+            return
+        combo = self.map_widget.map_combo
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("—", "__none__")
+        combo.setItemData(0, "Не показывать пространственную карту", Qt.ItemDataRole.ToolTipRole)
         maps = list(self.repo.available_maps(self.selected_scan))
         for map_name in maps:
-            combo.addItem(str(map_name), str(map_name)); combo.setItemData(combo.count()-1, str(map_name), Qt.ItemDataRole.ToolTipRole)
+            combo.addItem(str(map_name), str(map_name))
+            combo.setItemData(combo.count() - 1, str(map_name), Qt.ItemDataRole.ToolTipRole)
         combo.addItem("Срез по θ", "__theta_slice__")
-        combo.setItemData(combo.count()-1, "Показать интенсивность для одного угла θ; ползунок управляет углом", Qt.ItemDataRole.ToolTipRole)
-        if self.selected_map not in maps: self.selected_map = maps[0] if maps else None
-        idx = combo.findData("__theta_slice__") if self._theta_slice_mode else combo.findData(self.selected_map)
-        combo.setCurrentIndex(max(0, idx) if idx >= 0 else 0); combo.blockSignals(False)
+        combo.setItemData(
+            combo.count() - 1,
+            "Показать интенсивность для одного угла θ; ползунок управляет углом",
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        if self.selected_map not in maps:
+            self.selected_map = maps[0] if maps else None
+        selected_data = "__theta_slice__" if self._theta_slice_mode else (self.selected_map or "__none__")
+        idx = combo.findData(selected_data)
+        combo.setCurrentIndex(max(0, idx))
+        combo.blockSignals(False)
+
+        mask_combo = self.map_widget.mask_combo
+        mask_combo.blockSignals(True)
+        mask_combo.clear()
+        mask_combo.addItem("—", "__none__")
+        mask_combo.setItemData(0, "Без маски", Qt.ItemDataRole.ToolTipRole)
+        mask_combo.setCurrentIndex(0)
+        mask_combo.blockSignals(False)
         self._set_theta_axis_for_current_scan()
         self.map_widget.set_theta_slice_mode(self._theta_slice_mode)
         self._sync_theta_range_context()
-        self.refresh_map(); self.refresh_curves()
+        self.refresh_map()
+        self.refresh_curves()
 
     @staticmethod
     def _scan_field(scan, key, default=None):
@@ -1397,24 +1424,60 @@ class RockingCurveExplorerWindow(QMainWindow):
 
     def _on_map_changed(self, *args) -> None:
         combo = self.map_widget.map_combo
-        if combo.currentData() == "__theta_slice__":
+        value = combo.currentData()
+        if self._analysis_view is not None:
+            if value in (None, "__none__"):
+                self._theta_slice_mode = False
+                self.map_widget.set_theta_slice_mode(False)
+                self.set_analysis_map_layer(None)
+                return
+            if isinstance(value, str) and value.startswith("branch.parameter."):
+                parts = value.split(".", 3)
+                if len(parts) == 4:
+                    try:
+                        self._activate_branch_parameter_layer(
+                            int(parts[2]), parts[3], remember_return_map=True,
+                    )
+                    except (ValueError, TypeError, KeyError, IndexError) as exc:
+                        self.status.showMessage(f"Не удалось построить карту параметра ветви: {exc}", 10000)
+                return
+            if value == "__theta_slice__":
+                return
+            self._theta_slice_mode = False
+            self.map_widget.set_theta_slice_mode(False)
+            self._sync_volume_theta_context()
+            if self._show_theta_guide:
+                self.curve_widget.set_theta_guide(None)
+            self.set_analysis_map_layer(str(value))
+            return
+
+        if value == "__theta_slice__":
             self._theta_slice_mode = True
             self._set_analysis_contrast_mode(None)
-            self._set_theta_axis_for_current_scan(); self.map_widget.set_theta_slice_mode(True)
+            self._set_theta_axis_for_current_scan()
+            self.map_widget.set_theta_slice_mode(True)
             self._sync_theta_range_context()
             self.refresh_map()
-            if self._show_theta_guide: self.curve_widget.set_theta_guide(self._current_theta_value())
+            if self._show_theta_guide:
+                self.curve_widget.set_theta_guide(self._current_theta_value())
             return
         self._theta_slice_mode = False
-        self._set_analysis_contrast_mode(self._analysis_map_key if self._analysis_view is not None else None)
+        self._set_analysis_contrast_mode(None)
         self.map_widget.set_theta_slice_mode(False)
         self._sync_volume_theta_context()
-        if self._show_theta_guide: self.curve_widget.set_theta_guide(None)
-        value = combo.currentData() or combo.currentText()
-        if value:
-            self.selected_map = str(value)
-            self._sync_theta_range_context()
-            self.refresh_map(); self.refresh_curves(update_volume=False)
+        if self._show_theta_guide:
+            self.curve_widget.set_theta_guide(None)
+        self.selected_map = None if value in (None, "__none__") else str(value)
+        self._sync_theta_range_context()
+        self.refresh_map()
+        self.refresh_curves(update_volume=False)
+
+    def _on_mask_changed(self, *args) -> None:
+        if self._analysis_view is None:
+            return
+        value = self.map_widget.mask_combo.currentData()
+        key = None if value in (None, "__none__") else str(value)
+        self.set_analysis_mask_layer(key)
 
     def _invalidate_curve_cache(self) -> None:
         """Очищает производные профили, зависящие от view или режима редукции."""
@@ -1478,6 +1541,8 @@ class RockingCurveExplorerWindow(QMainWindow):
         """Restore the palette that was active before entering a result preview."""
         previous = self._analysis_previous_cmap
         self._analysis_previous_cmap = None
+        self._analysis_mask_previous_cmap = None
+        self._analysis_mask_key = None
         if previous is None:
             return
         set_colormap = getattr(self.map_widget, "set_colormap", None)
@@ -1506,15 +1571,15 @@ class RockingCurveExplorerWindow(QMainWindow):
         if is_transient_branch_map:
             map_key = self._branch_parameter_return_map_key
         self._analysis_display_preferences[identity] = (
-            map_key, self._analysis_curve_key,
+            map_key, self._analysis_curve_key, self._analysis_mask_key,
         )
-        if map_key and not is_transient_branch_map:
+        if map_key and not is_transient_branch_map and self._analysis_mask_key is None:
             self._analysis_layer_cmap_preferences[(identity, str(map_key))] = str(
                 self.map_widget.current_cmap
             )
 
     def _apply_analysis_layer_colormap(self, identity, map_key: str | None, *, default_hkl: bool) -> None:
-        if not map_key:
+        if not map_key or self._analysis_mask_key is not None:
             return
         saved = self._analysis_layer_cmap_preferences.get((identity, str(map_key)))
         if saved:
@@ -1528,6 +1593,30 @@ class RockingCurveExplorerWindow(QMainWindow):
             cmap_name = self._analysis_previous_cmap or self.map_widget.current_cmap
         self.map_widget.current_cmap = cmap_name
         self.map_widget.tools.set_current_cmap(cmap_name)
+
+    @staticmethod
+    def _analysis_map_keys(state) -> set[str]:
+        """Return keys that are genuinely selectable as continuous Map layers."""
+        return {
+            str(layer.key)
+            for layer in getattr(state, "map_layers", ())
+            if str(layer.key) not in _CATEGORICAL_MAP_KEYS
+        }
+
+    @staticmethod
+    def _preferred_analysis_map_key(state, available_keys: set[str] | None = None) -> str | None:
+        """Choose a visible fallback Map without ever selecting a Mask-only metric."""
+        available = (
+            RockingCurveExplorerWindow._analysis_map_keys(state)
+            if available_keys is None else set(available_keys)
+        )
+        for candidate in ("scan.intensity_sum", "scan.intensity_mean"):
+            if candidate in available:
+                return candidate
+        return next(
+            (str(layer.key) for layer in getattr(state, "map_layers", ()) if str(layer.key) in available),
+            None,
+        )
 
     def _analysis_menu_items(self, state, attribute: str):
         items = tuple(getattr(state, attribute, ()) or ()) if state is not None else ()
@@ -1579,36 +1668,130 @@ class RockingCurveExplorerWindow(QMainWindow):
                     action.setChecked(str(action.data()) == str(selected_key))
         update(menu)
 
+    @staticmethod
+    def _set_combo_grouped(combo, groups, selected_key, *, none_label="—", none_tip="Не показывать слой") -> None:
+        """Fill a QComboBox with disabled group headings and stable item keys."""
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(none_label, "__none__")
+        combo.setItemData(0, none_tip, Qt.ItemDataRole.ToolTipRole)
+        for group_name, entries in groups:
+            if not entries:
+                continue
+            combo.addItem(f"{group_name}", None)
+            heading_index = combo.count() - 1
+            try:
+                model_item = combo.model().item(heading_index)
+                if model_item is not None:
+                    model_item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    model_item.setToolTip(group_name)
+            except AttributeError:
+                combo.setItemData(heading_index, "group", Qt.ItemDataRole.UserRole + 1)
+            for key, label, tooltip in entries:
+                combo.addItem(str(label), str(key))
+                combo.setItemData(combo.count() - 1, str(tooltip or label), Qt.ItemDataRole.ToolTipRole)
+        data = "__none__" if selected_key is None else str(selected_key)
+        index = combo.findData(data)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _analysis_map_groups(self, state):
+        layers = list(self._analysis_menu_items(state, "map_layers"))
+        entries = []
+        for layer in layers:
+            key = str(layer.key)
+            if key in _CATEGORICAL_MAP_KEYS:
+                # Event/occupancy counts are categorical layers. Their stable
+                # display role is Mask; putting them in Map as well would offer
+                # two conflicting representations of the same quantity.
+                continue
+            if key.startswith("scan."):
+                group = "Проекции"
+            elif key.startswith("hkl.") or key.startswith("branch.parameter."):
+                group = "RCI-параметры"
+            elif key.startswith(("peaks.", "branches.")):
+                group = "Карты параметров"
+            else:
+                group = "Качество и метрики"
+            if key == "spikes.count" or key.startswith("fit.") or key == "scan.valid_fraction":
+                group = "Качество и метрики"
+            entries.append((group, key, str(layer.label), str(getattr(layer, "description", ""))))
+
+        selected = tuple(self.branch_manager.selected_branch_ids) if hasattr(self, "branch_manager") else ()
+        if self._branch_catalog is not None and len(selected) == 1:
+            branch_id = int(selected[0])
+            try:
+                for field in available_branch_parameters(self._branch_catalog, branch_id=branch_id):
+                    parameter = str(field.get("key", ""))
+                    if not parameter:
+                        continue
+                    key = f"branch.parameter.{branch_id}.{parameter}"
+                    if self._branch_parameter_layer is not None and key == str(self._branch_parameter_layer.key):
+                        label = str(self._branch_parameter_layer.label)
+                        tooltip = str(self._branch_parameter_layer.description)
+                    else:
+                        unit = str(field.get("unit", ""))
+                        name = str(field.get("label", parameter))
+                        label = f"Ветвь {branch_id} · {name}" + (f" [{unit}]" if unit else "")
+                        tooltip = f"Построить пространственную карту параметра {name} для единственной выбранной ветви {branch_id}."
+                    entries.append(("RCI-параметры", key, label, tooltip))
+            except (ValueError, TypeError, KeyError):
+                pass
+
+        order = ("Проекции", "Карты параметров", "Качество и метрики", "RCI-параметры")
+        grouped = []
+        for group in order:
+            values = [(key, label, tip) for actual, key, label, tip in entries if actual == group]
+            if values:
+                grouped.append((group, values))
+        return grouped
+
     def _sync_analysis_result_menus(self, state) -> None:
-        map_items = self._analysis_menu_items(state, "map_layers")
         curve_items = self._analysis_menu_items(state, "curve_sources")
-        map_button = self.map_widget.tools.results_btn
         curve_button = self.curve_widget.toolbar.results_btn
-        self._build_analysis_result_menu(
-            self.map_widget.tools.results_menu, map_items, self._analysis_map_key,
-            self.set_analysis_map_layer,
-        )
+        if state is None:
+            self._set_combo_grouped(self.map_widget.map_combo, (), None)
+            self._set_combo_grouped(self.map_widget.mask_combo, (), None)
+            self.map_widget.tools.results_menu.clear()
+            curve_items = ()
+            curve_button.setToolTip("Нет активного предпросмотра workflow")
+        else:
+            self._set_combo_grouped(
+                self.map_widget.map_combo, self._analysis_map_groups(state),
+                self._analysis_map_key, none_tip="Показывать только маску или оставить холст без карты",
+            )
+            mask_groups = []
+            for group_name in ("Контроль качества", "Поиск пиков", "Дифракционные ветви"):
+                values = [
+                    (str(layer.key), str(layer.label), str(getattr(layer, "description", "")))
+                    for layer in getattr(state, "mask_layers", ())
+                    if str(getattr(layer, "group", "")) == group_name
+                ]
+                if values:
+                    mask_groups.append((group_name, values))
+            if self._branch_catalog is not None and self.branch_manager.selected_branch_ids:
+                mask_groups.append(("Ветви", [("branches.footprints", "Footprints выбранных ветвей",
+                    "Полупрозрачные XY-footprints выбранных ветвей; цвет соответствует ветви в менеджере.")]))
+            self._set_combo_grouped(
+                self.map_widget.mask_combo, mask_groups, self._analysis_mask_key,
+                none_tip="Не накладывать маску",
+            )
+            curve_button.setToolTip("Выбрать θ-зависимый ROC-источник текущего узла workflow")
+
         self._build_analysis_result_menu(
             self.curve_widget.toolbar.results_menu, curve_items, self._analysis_curve_key,
             self.set_analysis_curve_source,
         )
         active_theme = resolve_theme(self)
-        apply_popup_theme(self.map_widget.tools.results_menu, active_theme)
         apply_popup_theme(self.curve_widget.toolbar.results_menu, active_theme)
-        map_button.setEnabled(bool(state is not None and map_items and not self._theta_slice_mode))
         curve_button.setEnabled(bool(state is not None and curve_items))
-        if state is None:
-            map_button.setToolTip("Нет активного предпросмотра workflow")
-            curve_button.setToolTip("Нет активного предпросмотра workflow")
-        else:
-            map_button.setToolTip("Выбрать пространственную карту текущего узла workflow")
-            curve_button.setToolTip("Выбрать θ-зависимый сигнал текущего узла workflow")
+        self.map_widget.tools.results_btn.setEnabled(False)
 
     @staticmethod
     def _is_quantitative_analysis_map(key: str | None) -> bool:
         """Numerical workflow result maps, excluding source intensities and the bespoke peak map."""
         value = str(key or "")
-        return bool(value and not value.startswith("scan.") and value != "peaks.count")
+        return bool(value and not value.startswith("scan."))
 
     def _set_contrast_percentiles(self, low: float, high: float) -> None:
         """Update both spin boxes and the range rail without triggering duplicate redraws."""
@@ -1627,8 +1810,8 @@ class RockingCurveExplorerWindow(QMainWindow):
         """Temporarily use full linear percentiles for workflow result metrics.
 
         The user's previous source-map percentiles are captured once on entry
-        and restored when leaving numerical results.  peaks.count remains on
-        its dedicated hue/alpha renderer and is intentionally excluded.
+        and restored when leaving numerical results. Categorical views are
+        rendered as a separate Mask layer; scalar Map contrast remains independent.
         """
         quantitative = bool(
             self._analysis_view is not None
@@ -1647,19 +1830,23 @@ class RockingCurveExplorerWindow(QMainWindow):
             self._analysis_contrast_snapshot = None
         self._analysis_quantitative_contrast = quantitative
 
-    def set_analysis_map_layer(self, key: str) -> None:
+    def set_analysis_map_layer(self, key: str | None) -> None:
         state = self._analysis_view
         if state is None or not hasattr(state, "map_layers"):
             return
-        key = str(key)
+        key = None if key in (None, "__none__", "") else str(key)
         available_layers = self._analysis_menu_items(state, "map_layers")
-        if not any(layer.key == key for layer in available_layers):
+        available_map_keys = self._analysis_map_keys(state)
+        is_current_branch_layer = bool(
+            self._branch_parameter_layer is not None and key == str(self._branch_parameter_layer.key)
+        )
+        if is_current_branch_layer:
+            available_map_keys.add(str(self._branch_parameter_layer.key))
+        if key is not None and key not in available_map_keys:
+            return
+        if key is not None and not any(str(layer.key) == key for layer in available_layers):
             return
 
-        is_current_branch_layer = bool(
-            self._branch_parameter_layer is not None
-            and key == str(self._branch_parameter_layer.key)
-        )
         if is_current_branch_layer:
             branch_id = self._branch_parameter_branch_id
             parameter = self._branch_parameter_current_parameter
@@ -1667,11 +1854,8 @@ class RockingCurveExplorerWindow(QMainWindow):
                 self._branch_parameter_view_enabled = True
                 self._branch_parameter_choices.remember(int(branch_id), str(parameter))
         else:
-            # Explicitly choosing a normal workflow map leaves branch-map
-            # mode. Do not store the transient branch.parameter.* key as a
-            # normal per-node display preference.
-            if self._branch_parameter_layer is None:
-                self._remember_analysis_display_preferences()
+            if self._branch_parameter_layer is not None and self._analysis_map_key == self._branch_parameter_layer.key:
+                self._leave_branch_parameter_layer(restore=False, keep_mode=False)
             self._branch_parameter_view_enabled = False
             self._branch_parameter_return_map_key = None
             self._branch_parameter_layer = None
@@ -1679,16 +1863,51 @@ class RockingCurveExplorerWindow(QMainWindow):
             self._branch_parameter_current_parameter = None
 
         self._analysis_map_key = key
-        self._apply_analysis_layer_colormap(
-            self._analysis_display_identity, self._analysis_map_key, default_hkl=True,
-        )
+        if key is not None and self._analysis_mask_key is None:
+            self._apply_analysis_layer_colormap(
+                self._analysis_display_identity, self._analysis_map_key, default_hkl=True,
+            )
         self._set_analysis_contrast_mode(self._analysis_map_key)
-        if not is_current_branch_layer:
-            self._remember_analysis_display_preferences()
-        self._set_result_menu_checked(self.map_widget.tools.results_menu, self._analysis_map_key)
+        self._remember_analysis_display_preferences()
         self._sync_analysis_result_menus(state)
         self._sync_theta_range_context()
         self.refresh_map()
+        self._update_inspector()
+
+    def set_analysis_mask_layer(self, key: str | None, *, refresh: bool = True) -> None:
+        """Select one categorical/binary overlay and manage its automatic palette."""
+        state = self._analysis_view
+        key = None if key in (None, "__none__", "") else str(key)
+        if state is None:
+            return
+        if key == "branches.footprints":
+            if self._branch_catalog is None:
+                return
+        elif key is not None and not any(
+            str(getattr(layer, "key", "")) == key
+            for layer in getattr(state, "mask_layers", ())
+        ):
+            return
+
+        previous_key = self._analysis_mask_key
+        if previous_key is None and key is not None:
+            # Snapshot exactly once. Manual cmap changes during mask display are
+            # allowed but do not alter the palette restored when Mask is cleared.
+            self._analysis_mask_previous_cmap = str(self.map_widget.current_cmap)
+            self.map_widget.set_colormap("gray", redraw=False)
+        elif previous_key is not None and key is None:
+            restore_cmap = self._analysis_mask_previous_cmap
+            self._analysis_mask_previous_cmap = None
+            if restore_cmap:
+                self.map_widget.set_colormap(str(restore_cmap), redraw=False)
+
+        self._analysis_mask_key = key
+        if hasattr(self, "branch_manager"):
+            self.branch_manager.set_footprints_enabled(key == "branches.footprints")
+        self._remember_analysis_display_preferences()
+        self._sync_analysis_result_menus(state)
+        if refresh:
+            self.refresh_map()
         self._update_inspector()
 
     def set_analysis_curve_source(self, key: str) -> None:
@@ -1756,6 +1975,12 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._remember_analysis_display_preferences()
         if self._analysis_view is None and self._analysis_previous_cmap is None:
             self._analysis_previous_cmap = str(self.map_widget.current_cmap)
+        # A new node starts with no active Mask. Restore the source palette
+        # first if the previous node had activated automatic grayscale.
+        if self._analysis_mask_previous_cmap is not None:
+            self.map_widget.set_colormap(self._analysis_mask_previous_cmap, redraw=False)
+        self._analysis_mask_previous_cmap = None
+        self._analysis_mask_key = None
         identity = self._analysis_display_key(state)
         if self._analysis_previous_pool is None:
             self._analysis_previous_pool = self.repo.pool
@@ -1767,14 +1992,35 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._analysis_view = state
         self._analysis_display_identity = identity
         self._install_branch_context(state)
-        saved = self._analysis_display_preferences.get(identity, (None, None))
-        map_keys = {layer.key for layer in getattr(state, "map_layers", ())}
-        curve_keys = {source.key for source in getattr(state, "curve_sources", ())}
-        self._analysis_map_key = saved[0] if saved[0] in map_keys else getattr(state, "default_map_key", None)
+        saved = self._analysis_display_preferences.get(identity, (None, None, None))
+        if len(saved) < 3:
+            saved = (*saved, None)
+        # Categorical count maps belong to Mask. Keep them out of Map choices
+        # while preserving WorkflowPreviewState.default_map_key for API/tests.
+        map_keys = self._analysis_map_keys(state)
+        curve_keys = {str(source.key) for source in getattr(state, "curve_sources", ())}
+        mask_keys = {str(layer.key) for layer in getattr(state, "mask_layers", ())}
+        default_map = getattr(state, "default_map_key", None)
+        if default_map not in map_keys:
+            default_map = self._preferred_analysis_map_key(state, map_keys)
+        requested_map = saved[0] if saved[0] in map_keys else default_map
+        self._analysis_map_key = requested_map if requested_map in map_keys else (
+            self._preferred_analysis_map_key(state, map_keys)
+        )
         self._analysis_curve_key = saved[1] if saved[1] in curve_keys else getattr(state, "default_curve_key", None)
+        initial_mask = saved[2] if (
+            saved[2] in mask_keys
+            or saved[2] == "branches.footprints"
+            and self._branch_catalog is not None
+            and bool(self.branch_manager.selected_branch_ids)
+        ) else getattr(state, "default_mask_key", None)
+        if initial_mask not in mask_keys and initial_mask != "branches.footprints":
+            initial_mask = None
         self._apply_analysis_layer_colormap(identity, self._analysis_map_key, default_hkl=True)
         self._set_analysis_contrast_mode(self._analysis_map_key)
         self._sync_analysis_result_menus(state)
+        if initial_mask is not None:
+            self.set_analysis_mask_layer(str(initial_mask), refresh=False)
         self._analysis_curve_cache.clear()
         self.selected_pixel = None
         self._theta_scan_cache_key = None; self._theta_scan_cache = None
@@ -1813,6 +2059,8 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._branch_parameter_view_enabled = False
         self._branch_parameter_return_map_key = None
         self._branch_parameter_current_parameter = None
+        if self._analysis_mask_key == "branches.footprints":
+            self._analysis_mask_key = None
         manager = getattr(self, "branch_manager", None)
         workspace = getattr(self, "plot_workspace", None)
         if manager is not None:
@@ -1936,9 +2184,17 @@ class RockingCurveExplorerWindow(QMainWindow):
             self._leave_branch_parameter_layer(restore=True, keep_mode=False)
 
         self._sync_branch_display_to_volume()
-        # BranchManagerWidget emits footprints_toggled(True) after a selection
-        # change when the overlay is enabled. That signal owns the one redraw;
-        # doing it here as well would render the same detector map twice.
+        # Rebuild the grouped Map list because branch-parameter choices are
+        # available only for exactly one currently selected branch.
+        if self._analysis_view is not None:
+            if self._analysis_mask_key == "branches.footprints" and not selected:
+                # Footprints have no display meaning without a selected branch.
+                # Clear the layer rather than leave an apparently active but empty mask.
+                self.set_analysis_mask_layer(None)
+            else:
+                self._sync_analysis_result_menus(self._analysis_view)
+                if self._analysis_mask_key == "branches.footprints":
+                    self.refresh_map()
 
     def _on_branch_color_changed(self, branch_id: int, color: str) -> None:
         try:
@@ -2038,10 +2294,14 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._branch_parameter_view_enabled = bool(keep_mode)
         if restore and was_active:
             state = self._analysis_view
-            map_keys = {str(item.key) for item in getattr(state, "map_layers", ())}
+            map_keys = self._analysis_map_keys(state)
             fallback = self._branch_parameter_return_map_key
             if fallback not in map_keys:
-                fallback = getattr(state, "default_map_key", None)
+                requested_default = getattr(state, "default_map_key", None)
+                fallback = (
+                    requested_default if requested_default in map_keys
+                    else self._preferred_analysis_map_key(state, map_keys)
+                )
             self._analysis_map_key = str(fallback) if fallback is not None else None
             self._apply_analysis_layer_colormap(
                 self._analysis_display_identity, self._analysis_map_key, default_hkl=True,
@@ -2106,7 +2366,7 @@ class RockingCurveExplorerWindow(QMainWindow):
     def _draw_branch_footprints_overlay(self) -> None:
         if (
             self._analysis_view is None or self._branch_catalog is None
-            or not self.branch_manager.footprints_enabled
+            or self._analysis_mask_key != "branches.footprints"
         ):
             self.map_widget.clear_branch_footprints(draw=False)
             return
@@ -2583,132 +2843,130 @@ class RockingCurveExplorerWindow(QMainWindow):
         self._theta_range_finalize_pending = False
         if self._analysis_view is not None:
             state = self._analysis_view
+            shape_yx = tuple(map(int, np.shape(state.data_yxt)[:2]))
+            x_coords = state.x_coords
+            y_coords = state.y_coords
+            mask_key = None if self._theta_slice_mode else self._analysis_mask_key
+            mask_layer = None
+            if mask_key not in (None, "branches.footprints"):
+                mask_layer = next(
+                    (item for item in getattr(state, "mask_layers", ()) if str(item.key) == str(mask_key)),
+                    None,
+                )
+
+            branch_parameter_active = bool(
+                self._branch_parameter_layer is not None
+                and self._analysis_map_key == self._branch_parameter_layer.key
+            )
+            layer = None
             if self._theta_slice_mode:
                 idx = max(0, min(int(self.map_widget.theta_slider.value()), state.theta.size - 1))
                 img = np.asarray(state.data_yxt[:, :, idx], dtype=float).copy()
                 if state.valid_mask_yxt is not None:
                     img[~np.asarray(state.valid_mask_yxt[:, :, idx], dtype=bool)] = np.nan
                 title = f"{state.label} · θ={state.theta[idx]:.6g}"
-                self.map_widget.tools.results_btn.setEnabled(False)
+                if mask_key is not None:
+                    self.set_analysis_mask_layer(None, refresh=False)
+                    mask_layer = None
+                    mask_key = None
+            elif self._analysis_map_key is None:
+                img = None
+                title = f"{state.label} · без скалярной карты"
+            elif branch_parameter_active:
+                layer = self._branch_parameter_layer
+                img = layer.data_yx
+                title = f"{state.label} · {layer.label}"
             else:
-                if (
-                    self._branch_parameter_layer is not None
-                    and self._analysis_map_key == self._branch_parameter_layer.key
-                ):
-                    layer = self._branch_parameter_layer
-                    img = layer.data_yx
-                    title = f"{state.label} · {layer.label}"
-                elif hasattr(state, "map_layer"):
-                    layer = state.map_layer(self._analysis_map_key)
-                    img = layer.data_yx
-                    title = f"{state.label} · {layer.label}"
+                layer = next(
+                    (item for item in getattr(state, "map_layers", ()) if str(item.key) == str(self._analysis_map_key)),
+                    None,
+                )
+                if layer is None:
+                    img = None
+                    title = f"{state.label} · карта недоступна"
                 else:
-                    layer = None
-                    img = state.map_data
-                    title = f"{state.label} · {state.map_title}"
-                self.map_widget.tools.results_btn.setEnabled(bool(self._analysis_menu_items(state, "map_layers")))
-            if not self._theta_slice_mode and self._analysis_map_key == "peaks.count":
-                # Match the display intensity to the signal actually consumed
-                # by peaks.detect: measured counts or upstream interpolation.
-                peak_input = state.data_yxt
-                peak_valid = state.valid_mask_yxt
-                if bool(state.metadata.get("peaks_used_interpolated_data", False)):
-                    interpolated = next(
-                        (source for source in state.curve_sources if source.key == "spikes.interpolated"),
-                        None,
-                    )
-                    if interpolated is not None:
-                        peak_input = interpolated.data_yxt
-                        peak_valid = interpolated.valid_mask_yxt
-                intensity, valid_yx = integrated_intensity_map(
-                    peak_input,
-                    state.theta,
-                    valid_mask_yxt=peak_valid,
-                    analysis_valid_mask_yx=getattr(state, "analysis_valid_mask_yx", None),
-                )
-                counts = np.asarray(img, dtype=float)
-                if counts.shape != intensity.shape:
-                    raise ValueError(
-                        f"peak_count_map имеет форму {counts.shape}, ожидалась {intensity.shape}"
-                    )
-                counts = np.where(valid_yx, counts, np.nan)
-                self.map_widget.draw_peak_count_map(
-                    counts,
-                    intensity,
-                    title,
-                    x_coords=state.x_coords,
-                    y_coords=state.y_coords,
-                    valid_mask_yx=valid_yx,
-                )
-                self._draw_branch_footprints_overlay()
-                self._draw_pinned_rois(); self.map_widget.canvas.draw_idle()
-                return
+                    img = np.asarray(layer.data_yx)
+                    title = f"{state.label} · {layer.label}"
 
-            branch_parameter_active = bool(
-                self._branch_parameter_layer is not None
-                and self._analysis_map_key == self._branch_parameter_layer.key
-            )
-            if not branch_parameter_active:
+            if img is not None and not self._theta_slice_mode and not branch_parameter_active:
                 try:
                     img, title = self._apply_theta_projection_range(img, title)
                 except (ValueError, TypeError, IndexError) as exc:
-                    self.status.showMessage(
-                        f"Предпросмотр диапазона θ не применён: {exc}", 8000
-                    )
+                    self.status.showMessage(f"Предпросмотр диапазона θ не применён: {exc}", 8000)
 
-            quantitative = self._is_quantitative_analysis_map(self._analysis_map_key)
-            p_lo = float(self.map_widget.low_pct.value())
-            p_hi = float(self.map_widget.high_pct.value())
-            display_cmap = self.map_widget.current_cmap
-            try:
-                finite = np.asarray(img, dtype=float)
-                finite = finite[np.isfinite(finite)]
-                is_hkl_residual = str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
-                if is_hkl_residual:
-                    # Δθ residuals are signed deviations around a physical zero.
-                    # Keep zero exactly at the neutral midpoint and use one
-                    # symmetric range for both signs; the high percentile is
-                    # the only contrast control applied to the absolute values.
-                    absolute = np.abs(finite)
-                    limit = float(np.percentile(absolute, np.clip(p_hi, 0.0, 100.0))) if absolute.size else 1.0
-                    if not np.isfinite(limit) or limit <= 0.0:
-                        limit = max(float(np.max(absolute)) if absolute.size else 0.0, 1e-12)
-                    vmin, vmax = -limit, limit
-                else:
-                    vmin, vmax = np.percentile(finite, [p_lo, p_hi]) if finite.size else (None, None)
-                if quantitative and self._analysis_map_key in {
-                    "spikes.count", "branches.count", "fit.n_detected", "fit.n_fitted", "fit.n_fitted_map",
-                }:
-                    # Count maps have a real zero baseline. Do not let an
-                    # automatic percentile shift black to the value 1 or higher.
-                    vmin = 0.0
-                    if vmax is None or not np.isfinite(vmax) or vmax <= 0.0:
-                        vmax = 1.0
-                if vmin is not None and vmax is not None and vmin >= vmax:
-                    vmax = vmin + max(abs(float(vmin)) * 1e-9, 1e-12)
-            except Exception:
-                vmin = vmax = None
-            self.map_widget.draw_map(
-                img, title, display_cmap, vmin, vmax,
-                x_coords=state.x_coords, y_coords=state.y_coords,
-                colorbar_mode="quantitative" if quantitative else "continuous",
-            )
-            if self.map_widget.cbar is not None:
-                if branch_parameter_active and self._branch_parameter_layer is not None:
-                    colorbar_unit = str(self._branch_parameter_layer.unit or "")
-                else:
-                    colorbar_unit = (
-                        "Δθ, ″"
-                        if str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
-                        else ""
-                    )
-                self.map_widget.cbar.set_label(colorbar_unit, labelpad=3)
-            self._draw_branch_footprints_overlay()
-            self._draw_pinned_rois(); self.map_widget.canvas.draw_idle()
+            if img is None:
+                self.map_widget.draw_mask_only_background(shape_yx, title, x_coords=x_coords, y_coords=y_coords)
+            else:
+                quantitative = self._is_quantitative_analysis_map(self._analysis_map_key)
+                p_lo = float(self.map_widget.low_pct.value())
+                p_hi = float(self.map_widget.high_pct.value())
+                display_cmap = self.map_widget.current_cmap
+                try:
+                    finite = np.asarray(img, dtype=float)
+                    finite = finite[np.isfinite(finite)]
+                    is_hkl_residual = str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
+                    if is_hkl_residual:
+                        absolute = np.abs(finite)
+                        limit = float(np.percentile(absolute, np.clip(p_hi, 0.0, 100.0))) if absolute.size else 1.0
+                        if not np.isfinite(limit) or limit <= 0.0:
+                            limit = max(float(np.max(absolute)) if absolute.size else 0.0, 1e-12)
+                        vmin, vmax = -limit, limit
+                    else:
+                        vmin, vmax = np.percentile(finite, [p_lo, p_hi]) if finite.size else (None, None)
+                    if quantitative and self._analysis_map_key in {
+                        "spikes.count", "branches.count", "fit.n_detected", "fit.n_fitted", "fit.n_fitted_map",
+                    }:
+                        vmin = 0.0
+                        if vmax is None or not np.isfinite(vmax) or vmax <= 0.0:
+                            vmax = 1.0
+                    if vmin is not None and vmax is not None and vmin >= vmax:
+                        vmax = vmin + max(abs(float(vmin)) * 1e-9, 1e-12)
+                except Exception:
+                    vmin = vmax = None
+                self.map_widget.draw_map(
+                    img, title, display_cmap, vmin, vmax,
+                    x_coords=x_coords, y_coords=y_coords,
+                    colorbar_mode="quantitative" if quantitative else "continuous",
+                )
+                if self.map_widget.cbar is not None:
+                    if branch_parameter_active and self._branch_parameter_layer is not None:
+                        colorbar_unit = str(self._branch_parameter_layer.unit or "")
+                    elif layer is not None:
+                        colorbar_unit = str(getattr(layer, "unit", "") or (
+                            "Δθ, ″" if str(self._analysis_map_key or "").startswith("hkl.delta_theta.") else ""
+                        ))
+                    else:
+                        colorbar_unit = ""
+                    self.map_widget.cbar.set_label(colorbar_unit, labelpad=3)
+
+            if mask_layer is not None:
+                mask_values = np.asarray(mask_layer.data_yx)
+                is_binary_mask = str(getattr(mask_layer, "kind", "categorical")) == "binary"
+                # Exclusion masks intentionally mark pixels outside the analysis
+                # domain. Applying analysis_valid_mask here would hide the very
+                # pixels the user selected this mask to inspect.
+                valid_yx = None if is_binary_mask else getattr(state, "analysis_valid_mask_yx", None)
+                self.map_widget.draw_categorical_mask(
+                    mask_values, f"{title} · {mask_layer.label}",
+                    x_coords=x_coords, y_coords=y_coords,
+                    strength_map=img, valid_mask_yx=valid_yx,
+                    binary=is_binary_mask,
+                    strength_label=(str(getattr(layer, "label", "Map")) if layer is not None else ""),
+                    labels={1: "1", 2: "2", 3: "3", 4: "4", 5: "5+"},
+                )
+            elif mask_key == "branches.footprints":
+                self._draw_branch_footprints_overlay()
+            else:
+                self.map_widget.clear_branch_footprints(draw=False)
+                self.map_widget.clear_mask_overlay(draw=False)
+
+            self.map_widget.tools.results_btn.setEnabled(False)
+            self._draw_pinned_rois()
+            self.map_widget.canvas.draw_idle()
             return
         if self.repo is None or self.selected_scan is None or (self.selected_map is None and not self._theta_slice_mode):
             self.map_widget.ax.clear()
-            self.map_widget.ax.text(0.5, 0.5, "Open an HDF5 file", ha="center", va="center", transform=self.map_widget.ax.transAxes)
+            self.map_widget.ax.text(0.5, 0.5, "Выберите карту в поле Map", ha="center", va="center", transform=self.map_widget.ax.transAxes)
             self.map_widget.canvas.draw_idle(); return
         x_coords, y_coords = self.repo.centers_xy(self.selected_scan)
         if self._theta_slice_mode:

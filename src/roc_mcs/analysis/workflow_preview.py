@@ -23,6 +23,18 @@ class PreviewMapLayer:
 
 
 @dataclass(frozen=True, slots=True)
+class PreviewMaskLayer:
+    """Categorical or binary detector-grid overlay, separate from scalar maps."""
+
+    key: str
+    label: str
+    data_yx: np.ndarray
+    group: str = "Маски"
+    kind: str = "categorical"
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class PreviewCurveSource:
     key: str
     label: str
@@ -59,6 +71,8 @@ class WorkflowPreviewState:
     # separate from peak_points because the latter can also exist before a
     # branch assignment has been computed.
     branch_catalog: Any | None = None
+    mask_layers: tuple[PreviewMaskLayer, ...] = ()
+    default_mask_key: str | None = None
 
     def map_layer(self, key: str | None = None) -> PreviewMapLayer:
         selected = str(key or self.default_map_key)
@@ -83,6 +97,13 @@ class WorkflowPreviewState:
         if self.curve_sources:
             return self.curve_sources[0]
         raise KeyError("В узле отсутствуют ROC-источники для отображения")
+
+    def mask_layer(self, key: str | None = None) -> PreviewMaskLayer | None:
+        """Return a compatible mask layer without silently substituting another mask."""
+        selected = self.default_mask_key if key is None else str(key)
+        if selected is None:
+            return None
+        return next((layer for layer in self.mask_layers if layer.key == selected), None)
 
     @property
     def map_data(self) -> np.ndarray:
@@ -149,6 +170,36 @@ def _add_map(
     layers.append(PreviewMapLayer(
         key=key, label=label, data_yx=np.asarray(array, dtype=np.float64),
         group=group, unit=unit, description=description,
+    ))
+
+
+def _add_mask(
+    layers: list[PreviewMaskLayer], *, key: str, label: str, value: Any,
+    shape_yx: tuple[int, int], group: str = "Маски", kind: str = "categorical",
+    description: str = "",
+) -> None:
+    """Register a display-only mask after strict detector-grid validation."""
+    if value is None:
+        return
+    array = np.asarray(value)
+    if array.shape != shape_yx:
+        return
+    if kind == "binary":
+        mask = np.asarray(array, dtype=bool)
+        if not np.any(mask):
+            return
+        display = mask
+    else:
+        try:
+            display = np.asarray(array, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return
+        finite = display[np.isfinite(display)]
+        if finite.size == 0 or not np.any(finite > 0):
+            return
+    layers.append(PreviewMaskLayer(
+        key=str(key), label=str(label), data_yx=display, group=str(group),
+        kind=str(kind), description=str(description),
     ))
 
 
@@ -485,6 +536,15 @@ def build_workflow_preview_state(
 
     signal_qualifier = " очищенного сигнала" if display_is_interpolated else " измеренного сигнала"
     layers: list[PreviewMapLayer] = []
+    mask_layers: list[PreviewMaskLayer] = []
+    # Detector exclusions are a first-class display mask, not a scalar metric.
+    # The source artifact is read-only and the original measured values remain intact.
+    _add_mask(
+        mask_layers, key="detector.bad_pixels", label="Битые пиксели",
+        value=arrays.get("detector_bad_pixel_mask_yx"), shape_yx=(ny, nx),
+        group="Контроль качества", kind="binary",
+        description="Пиксели, исключённые этапом preprocess.detector_bad_pixels.",
+    )
     summed, mean = _sum_and_mean_maps(display_data, display_valid)
     _add_map(layers, key="scan.intensity_sum", label=f"Суммарная интенсивность{signal_qualifier} по θ", value=summed,
              shape_yx=(ny, nx), group="Основные данные", unit="counts",
@@ -519,12 +579,24 @@ def build_workflow_preview_state(
         _add_map(layers, key="spikes.count", label="Число обнаруженных спайков", value=spike_arrays.get("spike_count_map"),
                  shape_yx=(ny, nx), group="Контроль качества", unit="событий",
                  description="Число точек, отмеченных алгоритмом Spike detection.")
+        _add_mask(
+            mask_layers, key="spikes.mask", label="Маска спайков",
+            value=spike_arrays.get("spike_count_map"), shape_yx=(ny, nx),
+            group="Контроль качества", kind="categorical",
+            description="Пиксели с одним или несколькими обнаруженными спайками.",
+        )
 
     if peaks is not None:
         peak_arrays = getattr(peaks, "arrays", {})
         _add_map(layers, key="peaks.count", label="Число обнаруженных пиков", value=peak_arrays.get("peak_count_map"),
                  shape_yx=(ny, nx), group="Поиск пиков", unit="пиков",
                  description="Число обнаруженных пиков в пикселе по результату peaks.detect.")
+        _add_mask(
+            mask_layers, key="peaks.count", label="Маска числа пиков",
+            value=peak_arrays.get("peak_count_map"), shape_yx=(ny, nx),
+            group="Поиск пиков", kind="categorical",
+            description="Категории задаются количеством пиков в detector-пикселе.",
+        )
 
     if fit is not None:
         fit_arrays = getattr(fit, "arrays", {})
@@ -564,10 +636,16 @@ def build_workflow_preview_state(
         peak_catalog = _table(fit, "peak_catalog")
     if peaks is not None or peak_catalog is not None:
         if not any(layer.key == "peaks.count" for layer in layers):
+            catalog_peak_counts = _peak_catalog_map(peak_catalog, "peak_id", (ny, nx), aggregate="count")
             _add_map(layers, key="peaks.count", label="Число обнаруженных пиков",
-                     value=_peak_catalog_map(peak_catalog, "peak_id", (ny, nx), aggregate="count"),
-                     shape_yx=(ny, nx), group="Поиск пиков", unit="пиков",
+                     value=catalog_peak_counts, shape_yx=(ny, nx), group="Поиск пиков", unit="пиков",
                      description="Число строк peak_catalog на пространственный пиксель.")
+            _add_mask(
+                mask_layers, key="peaks.count", label="Маска числа пиков",
+                value=catalog_peak_counts, shape_yx=(ny, nx), group="Поиск пиков",
+                kind="categorical",
+                description="Категории задаются количеством строк peak_catalog в detector-пикселе.",
+            )
         for key, label, column, aggregate, unit in (
             ("peaks.max_height", "Максимальная высота пика", "height", "max", "counts"),
             ("peaks.max_prominence", "Максимальная prominence", "prominence", "max", "counts"),
@@ -613,6 +691,15 @@ def build_workflow_preview_state(
                 unit="ветвей", description=(
                     "Число различных branch_id, включённых в дальнейший анализ, "
                     "среди пиков данного пикселя. Исключённые по порогу ветви сохранены в каталоге."
+                ),
+            )
+            _add_mask(
+                mask_layers, key="branches.count", label="Маска числа ветвей",
+                value=branch_counts, shape_yx=(ny, nx), group="Дифракционные ветви",
+                kind="categorical",
+                description=(
+                    "Категории задаются количеством включённых branch_id в detector-пикселе; "
+                    "пиксели вне analysis_valid_mask не отображаются."
                 ),
             )
 
@@ -782,6 +869,19 @@ def build_workflow_preview_state(
         if bool(peak_meta.get("used_interpolated_data")) and any(source.key == "spikes.interpolated" for source in curve_sources):
             default_curve = "spikes.interpolated"
 
+    default_mask = None
+    available_mask_keys = {item.key for item in mask_layers}
+    if node.operation_id == "preprocess.detector_bad_pixels" and "detector.bad_pixels" in available_mask_keys:
+        default_mask = "detector.bad_pixels"
+    elif node.operation_id == "preprocess.spikes" and "spikes.mask" in available_mask_keys:
+        default_mask = "spikes.mask"
+    elif node.operation_id == "peaks.detect" and "peaks.count" in available_mask_keys:
+        default_mask = "peaks.count"
+    elif node.operation_id in {"peaks.branches", "peaks.branch_correlation"} and "branches.count" in available_mask_keys:
+        default_mask = "branches.count"
+    elif node.operation_id == "theory.identify_hkl" and "branches.count" in available_mask_keys:
+        default_mask = "branches.count"
+
     return WorkflowPreviewState(
         node_id=str(node.id), operation_id=str(node.operation_id), label=str(node.label),
         data_yxt=display_data, theta=theta, x_coords=x_coords, y_coords=y_coords,
@@ -796,4 +896,6 @@ def build_workflow_preview_state(
         branch_correlation_preview=branch_correlation_preview,
         hkl_identification_preview=hkl_identification_preview,
         branch_catalog=branch_catalog,
+        mask_layers=tuple(mask_layers),
+        default_mask_key=default_mask,
     )
