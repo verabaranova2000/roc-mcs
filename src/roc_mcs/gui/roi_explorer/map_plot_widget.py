@@ -350,10 +350,20 @@ class MapPlotWidget(QWidget):
         self.scan_combo = QComboBox()
         self.map_combo = QComboBox()
         self.mask_combo = QComboBox()
-        # Group headings are rendered by a delegate; the selected value and
-        # ordinary popup interaction remain those of a standard QComboBox.
-        configure_grouped_combo(self.map_combo)
-        configure_grouped_combo(self.mask_combo)
+        self.map_combo.setObjectName("mapLayerCombo")
+        self.mask_combo.setObjectName("maskLayerCombo")
+        # The popup uses the regular QComboBox model and stable userData keys.
+        # Only the Map metrics section starts collapsed; Mask sections remain
+        # expanded until the user chooses otherwise.
+        configure_grouped_combo(
+            self.map_combo,
+            popup_object_name="mapLayerPopupView",
+            default_collapsed_groups=("Качество и метрики",),
+        )
+        configure_grouped_combo(
+            self.mask_combo,
+            popup_object_name="maskLayerPopupView",
+        )
         self.reduction_combo = QComboBox()
         self.reduction_combo.addItems(["mean", "sum"])
         # Подсказки к полям заголовка

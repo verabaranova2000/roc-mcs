@@ -201,6 +201,7 @@ def fit_lmfit(
     noise_sigma=None,
     progress=True,
     valid_mask=None,
+    progress_callback=None,
 ):
     """Multi-peak LMFit для всех pixels с detected peaks."""
     data_yxt = np.asarray(data_yxt, dtype=float)
@@ -237,6 +238,7 @@ def fit_lmfit(
         detected_mask[peak_catalog["y"].to_numpy(dtype=int), peak_catalog["x"].to_numpy(dtype=int)] = True
     
     iterator = tqdm(total=total_pixels, desc="LMFit fitting", unit="pixel", disable=not progress)
+    processed_pixels = 0
     try:
         for K in sorted(prepared_fit.groups):
             group = prepared_fit.groups[K]
@@ -279,6 +281,16 @@ def fit_lmfit(
                     })
                 finally:
                     iterator.update(1)
+                    processed_pixels += 1
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(
+                                "LMFit · подгонка пикселей",
+                                processed_pixels,
+                                total_pixels,
+                            )
+                        except Exception:
+                            pass
     finally:
         iterator.close()
 

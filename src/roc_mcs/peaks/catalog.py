@@ -200,6 +200,8 @@ def build_peak_catalog(
     peak_detection_config=PIXEL_PEAK_CONFIG,
     background_stats=None,
     pixel_valid=None,
+    *,
+    progress_callback=None,
 ):
     """Build a local-ROC peak catalogue with optional detector validity mask.
 
@@ -246,12 +248,23 @@ def build_peak_catalog(
     if not np.any(valid_yx):
         raise ValueError("Нет валидных пикселей для построения каталога пиков")
 
+    def report_progress(label, current=None, total=None) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(label, current, total)
+        except Exception:
+            # UI progress must not change peak-detection results.
+            pass
+
     # A bad detector pixel is missing, not a zero-count measurement. NaN is
     # used only inside this temporary analysis view so neither background
     # quantiles nor neighbourhood means can be contaminated by that trace.
     work_yxt = np.array(data_yxt, dtype=float, copy=True)
     work_yxt[~valid_yx, :] = np.nan
     work_tyx = np.moveaxis(work_yxt, -1, 0)
+    if background_stats is None:
+        report_progress("Оценка фона и шума", None, None)
     background = (
         estimate_background_stats(work_tyx)
         if background_stats is None
@@ -273,6 +286,7 @@ def build_peak_catalog(
     if int(window_size) < 1 or int(window_size) % 2 == 0:
         raise ValueError("window_size должен быть положительным нечётным числом")
     peak_id = 0
+    report_progress("Поиск пиков по строкам детектора", 0, ny)
     for y in tqdm(range(ny), desc="Building peak catalogue", unit="row"):
         for x in range(nx):
             if not valid_yx[y, x] or not np.isfinite(max_map[y, x]):
@@ -311,6 +325,7 @@ def build_peak_catalog(
                     "height": float(smooth[peak_index]),
                 })
                 peak_id += 1
+        report_progress("Поиск пиков по строкам детектора", y + 1, ny)
 
     return pd.DataFrame(records), background.sigma, background.threshold
 

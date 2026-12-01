@@ -26,9 +26,10 @@ class OperationSpec:
     label: str
     description: str
     output_ports: tuple[str, ...]
-    execute: Callable[[Mapping[str, ArtifactBundle], Mapping[str, Any]], OperationResult]
+    execute: Callable[..., OperationResult]
     validate: Callable[[Mapping[str, Any]], dict[str, Any]]
     parameter_schema_version: int = 1
+    reports_progress: bool = False
 
 
 
@@ -69,10 +70,24 @@ class OperationRegistry:
         operation_id: str,
         inputs: Mapping[str, ArtifactBundle],
         parameters: Mapping[str, Any],
+        *,
+        progress_callback: Callable[[str, int | None, int | None], None] | None = None,
     ) -> OperationResult:
         spec = self.get(operation_id)
         normalized = spec.validate(parameters)
-        result = spec.execute(inputs, normalized)
+        if progress_callback is not None:
+            # Operations without an explicit work counter remain indeterminate,
+            # but still expose the real stage name instead of a generic spinner.
+            try:
+                progress_callback(spec.label, None, None)
+            except Exception:
+                pass
+        if progress_callback is not None and spec.reports_progress:
+            result = spec.execute(
+                inputs, normalized, progress_callback=progress_callback
+            )
+        else:
+            result = spec.execute(inputs, normalized)
         if result.output_ports != spec.output_ports:
             raise RuntimeError(
                 f"{operation_id}: фактические output_ports {result.output_ports} "
@@ -387,8 +402,22 @@ def _validate_spikes(parameters: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run_spikes(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, Any]) -> OperationResult:
+def _run_spikes(
+    inputs: Mapping[str, ArtifactBundle],
+    parameters: Mapping[str, Any],
+    *,
+    progress_callback: Callable[[str, int | None, int | None], None] | None = None,
+) -> OperationResult:
     from roc_mcs.processing.spikes import refine_spike_mask
+
+    def report_progress(label, current=None, total=None) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(label, current, total)
+        except Exception:
+            # UI telemetry must never interrupt scientific validation/calculation.
+            pass
 
     scan = inputs["scan"]
     raw_yxt = np.asarray(scan.arrays["data_yxt"])
@@ -404,13 +433,15 @@ def _run_spikes(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, A
     # не создавая дополнительную bool-копию всего тома.
     finite_traces = np.empty(data_yxt.shape[:2], dtype=bool)
     has_finite = False
-    for y0 in range(0, data_yxt.shape[0], 32):
+    validation_blocks = (data_yxt.shape[0] + 31) // 32
+    for block_index, y0 in enumerate(range(0, data_yxt.shape[0], 32), start=1):
         block = data_yxt[y0:y0 + 32]
         finite = np.isfinite(block)
         has_finite |= bool(finite.any())
         if np.any(block[finite] < 0):
             raise ValueError("Spike detection основан на модели счётных данных и требует неотрицательные raw counts")
         finite_traces[y0:y0 + 32] = np.all(finite, axis=-1)
+        report_progress("Проверка данных детектора", block_index, validation_blocks)
     if not has_finite:
         raise ValueError("Spike detection требует хотя бы один конечный отсчёт")
     theta_step = np.diff(theta)
@@ -458,6 +489,7 @@ def _run_spikes(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, A
             tol=parameters["tol"],
             verbose=False,
             collect_kappa_fits=parameters["collect_kappa_fits"],
+            progress_callback=report_progress,
         )
         mask_tyx = np.asarray(result.spike_mask, dtype=bool)
         clean_tyx = np.asarray(result.clean_data, dtype=float)
@@ -471,6 +503,7 @@ def _run_spikes(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, A
             tol=parameters["tol"],
             verbose=False,
             collect_kappa_fits=parameters["collect_kappa_fits"],
+            progress_callback=report_progress,
         )
         mask_flat = np.zeros(flat.shape, dtype=bool)
         clean_flat = flat.copy()
@@ -655,7 +688,12 @@ def _theta_axis_sampling_metadata(theta_values: Any) -> dict[str, Any]:
     }
 
 
-def _run_peaks(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, Any]) -> OperationResult:
+def _run_peaks(
+    inputs: Mapping[str, ArtifactBundle],
+    parameters: Mapping[str, Any],
+    *,
+    progress_callback: Callable[[str, int | None, int | None], None] | None = None,
+) -> OperationResult:
     import pandas as pd
     from roc_mcs.peaks.catalog import build_peak_catalog
     from roc_mcs.peaks.detection import PeakDetectionConfig
@@ -731,6 +769,7 @@ def _run_peaks(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, An
         window_size=parameters["window_size"],
         peak_detection_config=config,
         pixel_valid=pixel_valid,
+        progress_callback=progress_callback,
     )
     if not isinstance(catalog, pd.DataFrame):
         catalog = pd.DataFrame(catalog)
@@ -873,7 +912,12 @@ def _validate_fit(parameters: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run_fit(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, Any]) -> OperationResult:
+def _run_fit(
+    inputs: Mapping[str, ArtifactBundle],
+    parameters: Mapping[str, Any],
+    *,
+    progress_callback: Callable[[str, int | None, int | None], None] | None = None,
+) -> OperationResult:
     from roc_mcs.fitting.pipeline import fit_scan
     from roc_mcs.fitting.registry import MODEL_SPECS
 
@@ -932,6 +976,7 @@ def _run_fit(inputs: Mapping[str, ArtifactBundle], parameters: Mapping[str, Any]
         ),
         progress=False,
         metadata={"workflow_operation": "fit.scan", "grid_id": scan.metadata["grid_id"]},
+        progress_callback=progress_callback,
     )
 
     arrays: dict[str, np.ndarray] = {
@@ -1520,6 +1565,7 @@ def default_registry() -> OperationRegistry:
         output_ports=("spikes",),
         execute=_run_spikes,
         validate=_validate_spikes,
+        reports_progress=True,
     ))
     registry.register(OperationSpec(
         operation_id="peaks.detect",
@@ -1528,6 +1574,7 @@ def default_registry() -> OperationRegistry:
         output_ports=("peaks",),
         execute=_run_peaks,
         validate=_validate_peaks,
+        reports_progress=True,
     ))
     registry.register(OperationSpec(
         operation_id="fit.scan",
@@ -1536,6 +1583,7 @@ def default_registry() -> OperationRegistry:
         output_ports=("fit",),
         execute=_run_fit,
         validate=_validate_fit,
+        reports_progress=True,
     ))
     registry.register(OperationSpec(
         operation_id="peaks.branches",

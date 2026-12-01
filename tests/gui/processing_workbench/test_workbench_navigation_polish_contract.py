@@ -66,7 +66,7 @@ def test_spatial_pooling_form_is_compact_icon_only_and_restores_canonical_layout
     assert "elif isinstance(field, QSpinBox) and not is_pooling_stage:" in popup
     assert "compact_pool_form = is_pooling_stage" in popup
     assert "page_layout.setVerticalSpacing(0 if compact_pool_form" in popup
-    assert "if (is_hkl_stage or is_pooling_stage or is_detector_bad_pixel_stage) and page_layout is not None" in popup
+    assert "if (is_hkl_stage or is_pooling_stage) and page_layout is not None" in popup
     assert "page_layout.setHorizontalSpacing(horizontal)" in popup
 
 
@@ -90,6 +90,8 @@ def test_scrollbars_are_scoped_theme_aware_and_have_documented_style_variants():
     assert 'if variant_name == "native":' in source
     assert "QScrollArea#leftSidebarScroll QScrollBar:vertical" in source
     assert "QGraphicsView#processingGraphView QScrollBar:vertical" in source
+    assert "QListView#mapLayerPopupView QScrollBar:vertical" in source
+    assert "QListView#maskLayerPopupView QScrollBar:vertical" in source
     assert "background:{idle}" in source
     assert "background:{hover}" in source
     assert "background:{pressed}" in source
@@ -113,10 +115,7 @@ def test_hkl_information_is_visible_and_close_control_has_no_external_asset_depe
     assert "SP_MessageBoxInformation" in popup
     assert "QMessageBox(popup)" in popup
     assert "help_dialog.exec()" in popup
-    assert 'info_button.setFixedSize(18, 18)' in popup
-    assert 'info_button.setIconSize(QSize(13, 13))' in popup
-    assert 'QPalette.ColorRole.PlaceholderText' in popup
-    assert 'info_button.setAutoRaise(True)' in popup
+    assert 'info_button.setFixedSize(24, 24)' in popup
     assert "title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)" in popup
     assert 'close_button.style().standardIcon(' in popup
     assert "QStyle.StandardPixmap.SP_TitleBarCloseButton" in popup
@@ -130,3 +129,18 @@ def test_hkl_information_is_visible_and_close_control_has_no_external_asset_depe
     assert "self.method_note" not in panel_source
     assert "hklMethodNote" not in panel_source
     assert "QLabel#hklControlLabel" in panel_source
+
+
+def test_embedded_processing_header_uses_plot_toolbar_style_without_duplicate_labels():
+    source = WORKBENCH.read_text(encoding="utf-8")
+    toolbar = (GUI / "roi_explorer" / "plot_toolbar_style.py").read_text(encoding="utf-8")
+    panel = (GUI / "processing_workbench" / "roi_workflow_panel.py").read_text(encoding="utf-8")
+    assert 'setObjectName("ProcessingGraphToolBar")' in source
+    assert "setStyleSheet(COMPACT_PLOT_TOOLBAR_STYLE)" in source
+    assert 'self.source_label.hide()' in source
+    assert 'self.graph_header_label.hide()' in source
+    assert 'self.project_label.hide()' in panel
+    assert "QWidget#ProcessingGraphToolBar QToolButton" in toolbar
+    assert '"Вписать" if self.embedded' in source
+    assert 'tooltip = "Вернуть" if self.embedded' in source
+    assert 'tooltip = "Развернуть" if self.embedded' in source

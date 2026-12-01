@@ -616,8 +616,18 @@ def refine_spike_mask(
     tol: float = 1e-3,
     verbose: bool = False,
     collect_kappa_fits: bool = False,
+    progress_callback=None,
 ) -> SpikeMaskResult:
     """Итеративно уточняет оценку фона и kappa до сходимости."""
+    def report_progress(label, current=None, total=None) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(label, current, total)
+        except Exception:
+            # Progress is UI telemetry and must never affect the scientific fit.
+            pass
+
     raw = np.asarray(data_3d, dtype=float)
     if raw.ndim != 3:
         raise ValueError(f"data_3d должен быть 3D, получено ndim={raw.ndim}")
@@ -626,6 +636,7 @@ def refine_spike_mask(
     if tol <= 0:
         raise ValueError("tol должен быть > 0.")
 
+    report_progress("Оценка фона для spike-маски", None, None)
     background = estimate_background_stats(raw)
     history = []
     kappa_fits = [] if collect_kappa_fits else None
@@ -661,6 +672,7 @@ def refine_spike_mask(
             "kappa_rel_change": kappa_rel_change,
         })
         background = new_background
+        report_progress("Уточнение spike-маски · итерации", iteration + 1, max_iter)
         if prev_kappa is not None and sigma_rel_change < tol and kappa_rel_change < tol:
             converged = True
             break

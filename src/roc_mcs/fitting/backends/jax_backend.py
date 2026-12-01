@@ -360,6 +360,7 @@ def fit_jax(
     add_background=True,
     progress=False,
     prepared_fit=None,
+    progress_callback=None,
 ):
     """Выполняет JAX batch fitting; возвращает прежний список batch-результатов."""
     if solver_config is None:
@@ -383,15 +384,15 @@ def fit_jax(
         valid_mask=valid_mask,  # <--- 4. ПРОКИНУЛИ В ГЕНЕРАТОР БАТЧЕЙ 
         max_batch_pixels=B
     )
+    total_pixels = sum(len(group.pixel_id) for group in prepared.groups.values())
     if progress:
         from tqdm.auto import tqdm
-
-        total_pixels = sum(len(group.pixel_id) for group in prepared.groups.values())
         pbar = tqdm(total=total_pixels, desc="JAX fitting", unit="pixel", mininterval=0.5)
     else:
         pbar = None
         
     results = []
+    processed_pixels = 0
     try:
         for batch in batches:
             K = int(batch.K)
@@ -439,6 +440,16 @@ def fit_jax(
             })
             if pbar is not None:
                 pbar.update(n_actual)
+            processed_pixels += int(n_actual)
+            if progress_callback is not None:
+                try:
+                    progress_callback(
+                        "JAX · подгонка пикселей",
+                        processed_pixels,
+                        total_pixels,
+                    )
+                except Exception:
+                    pass
 
     finally:
         if pbar is not None:

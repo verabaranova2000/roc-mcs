@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import traceback
 from html import escape as html_escape
 from pathlib import Path
@@ -40,7 +41,7 @@ from .branch_size_histogram import BranchSizeHistogram
 from .theta_gate_sensitivity import ThetaGateSensitivityPlot
 from roc_mcs.visualization.peak_count_map import integrated_intensity_map, peak_count_rgba
 from roc_mcs.gui.components.icon_provider import svg_icon
-from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
+from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR, COMPACT_PLOT_TOOLBAR_STYLE
 from roc_mcs.gui.roi_explorer.map_tools_widget import pooling_preview_pixmap
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, apply_popup_theme, resolve_theme, theme_colors
 from roc_mcs.gui.roi_explorer.hkl_results_panel import HklResultsPanel
@@ -161,6 +162,7 @@ class _StageConfigurationPopup(QFrame):
 class _WorkerSignals(QObject):
     succeeded = pyqtSignal(str, object)
     failed = pyqtSignal(str, str)
+    progress = pyqtSignal(str, str, int, int)
 
 
 class _RunNodeTask(QRunnable):
@@ -178,7 +180,42 @@ class _RunNodeTask(QRunnable):
                 ArtifactStore(self.artifact_directory),
                 default_registry(),
             )
-            outcome = executor.execute_node(self.node_id)
+            last_label = None
+            last_percent = None
+            last_emit_at = 0.0
+
+            def report_progress(label, current=None, total=None) -> None:
+                nonlocal last_label, last_percent, last_emit_at
+                text = str(label or "Выполнение этапа")
+                try:
+                    current_value = int(current) if current is not None else 0
+                    total_value = int(total) if total is not None else 0
+                except (TypeError, ValueError, OverflowError):
+                    current_value = total_value = 0
+                if total_value <= 0:
+                    current_value = total_value = 0
+                    percent = None
+                else:
+                    current_value = max(0, min(current_value, total_value))
+                    percent = int(round(100.0 * current_value / total_value))
+
+                now = time.monotonic()
+                label_changed = text != last_label
+                completed = percent == 100
+                interval_elapsed = (now - last_emit_at) >= 0.08
+                progress_changed = percent != last_percent
+                if not (label_changed or completed or (interval_elapsed and progress_changed)):
+                    return
+                self.signals.progress.emit(
+                    self.node_id, text, current_value, total_value
+                )
+                last_label = text
+                last_percent = percent
+                last_emit_at = now
+
+            outcome = executor.execute_node(
+                self.node_id, progress_callback=report_progress
+            )
             self.signals.succeeded.emit(self.node_id, outcome)
         except Exception:
             self.signals.failed.emit(self.node_id, traceback.format_exc())
@@ -548,6 +585,8 @@ class ProcessingWorkbenchWidget(QWidget):
         outer.setSpacing(7)
 
         header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(0)
         source = self.project.source_metadata or {}
         self.source_label = QLabel(
             f"<b>Скан:</b> {source.get('scan_key', 'не выбран')} "
@@ -578,12 +617,20 @@ class ProcessingWorkbenchWidget(QWidget):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 4, 0)
         left_layout.setSpacing(3)
-        graph_header = QHBoxLayout()
-        graph_header.addWidget(QLabel("<b>Пайплайн обработки</b>"), 1)
+        self.graph_header_widget = QWidget(left)
+        self.graph_header_widget.setObjectName("ProcessingGraphToolBar")
+        self.graph_header_widget.setStyleSheet(COMPACT_PLOT_TOOLBAR_STYLE)
+        graph_header = QHBoxLayout(self.graph_header_widget)
+        graph_header.setContentsMargins(0, 0, 0, 0)
+        graph_header.setSpacing(4)
+        self.graph_header_label = QLabel("<b>Пайплайн обработки</b>", self.graph_header_widget)
+        graph_header.addWidget(self.graph_header_label, 1)
         self.fit_graph_button = QToolButton(self)
         self.fit_graph_button.setObjectName("processingGraphFitButton")
         self.fit_graph_button.setAutoRaise(True)
-        self.fit_graph_button.setToolTip("Вписать дерево обработки в область просмотра")
+        self.fit_graph_button.setToolTip(
+            "Вписать" if self.embedded else "Вписать дерево обработки в область просмотра"
+        )
         self.fit_graph_button.setAccessibleName("Вписать дерево обработки")
         graph_header.addWidget(self.fit_graph_button)
         self.graph_scroll_button = QToolButton(self)
@@ -594,9 +641,7 @@ class ProcessingWorkbenchWidget(QWidget):
             # at the current zoom, or restore the safe compact viewport.  It is
             # intentionally not a checkable proxy for scrollbar visibility.
             self.graph_scroll_button.setCheckable(False)
-            self.graph_scroll_button.setToolTip(
-                "Развернуть область дерева до высоты всей последовательности при текущем масштабе."
-            )
+            self.graph_scroll_button.setToolTip("Развернуть")
             self.graph_scroll_button.setAccessibleName("Развернуть дерево целиком")
         else:
             self.graph_scroll_button.setCheckable(True)
@@ -606,7 +651,7 @@ class ProcessingWorkbenchWidget(QWidget):
             )
             self.graph_scroll_button.setAccessibleName("Переключить вертикальную прокрутку дерева")
         graph_header.addWidget(self.graph_scroll_button)
-        left_layout.addLayout(graph_header)
+        left_layout.addWidget(self.graph_header_widget)
         self._left_graph_layout = left_layout
 
         self.graph = ProcessingGraphView(left)
@@ -765,7 +810,17 @@ class ProcessingWorkbenchWidget(QWidget):
         self.status_label = QLabel("Готово к работе")
         log_layout.addWidget(self.status_label)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 1)
+        self.progress.setObjectName("workflowProgressBar")
+        self.progress.setStyleSheet("""
+            QProgressBar#workflowProgressBar {
+                border: 0; border-radius: 2px; padding: 0px;
+                background: palette(mid); text-align: center;
+            }
+            QProgressBar#workflowProgressBar::chunk {
+                border: 0; border-radius: 2px; background: palette(highlight);
+            }
+        """)
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setTextVisible(False)
         log_layout.addWidget(self.progress)
@@ -784,6 +839,8 @@ class ProcessingWorkbenchWidget(QWidget):
             # operation forms remain alive for the graph's contextual + popup.
             self.theme_button.hide()
             self.save_button.hide()
+            self.source_label.hide()
+            self.graph_header_label.hide()
             self.branch_hint.hide()
             right.hide()
             self.tabs.hide()
@@ -821,6 +878,7 @@ class ProcessingWorkbenchWidget(QWidget):
             self.status_label.setWordWrap(True)
             self.status_label.setMaximumHeight(44)
             self.progress.setMaximumHeight(5)
+            self.progress.setMinimumHeight(5)
             self._left_graph_layout.addWidget(self.status_label)
             self._left_graph_layout.addWidget(self.progress)
 
@@ -990,17 +1048,17 @@ class ProcessingWorkbenchWidget(QWidget):
             colors = theme_colors(self._theme)
             if is_expanded:
                 icon_name = "workflow_panel_full_height.svg"
-                tooltip = "Вернуть компактную высоту дерева и внутреннюю прокрутку."
+                tooltip = "Вернуть" if self.embedded else "Вернуть компактную высоту дерева и внутреннюю прокрутку."
                 accessible = "Вернуть компактную область дерева"
                 enabled = True
             elif full_height <= compact_height + 3:
                 icon_name = "workflow_panel_full_height.svg"
-                tooltip = "Всё дерево уже помещается при текущем масштабе."
+                tooltip = "Всё дерево видно" if self.embedded else "Всё дерево уже помещается при текущем масштабе."
                 accessible = "Всё дерево уже помещается"
                 enabled = False
             else:
                 icon_name = "workflow_expand_vertical.svg"
-                tooltip = (
+                tooltip = "Развернуть" if self.embedded else (
                     "Развернуть область дерева ровно до высоты всей последовательности "
                     "при текущем масштабе."
                 )
@@ -1174,24 +1232,18 @@ class ProcessingWorkbenchWidget(QWidget):
             "Список первоначально загружается из настроек приложения."
         )
         layout.addRow("Битые пиксели (x,y):", pixels)
-        information_text = (
-            "ЗАДАНИЕ ИСКЛЮЧАЕМЫХ ПИКСЕЛЕЙ\n\n"
-            "Укажите координаты исходной detector-grid в формате x,y; x,y. "
-            "Нумерация начинается с нуля. Список первоначально загружается "
-            "из настроек приложения.\n\n"
-            "КАК ОБРАБАТЫВАЮТСЯ ЭТИ ПИКСЕЛИ\n\n"
-            "Исходные counts и ROC сохраняются без изменения. Заданные пиксели "
-            "получают valid=False и отображаются как «нет данных», а не как нулевая "
-            "линия. Исключённые значения не участвуют в pooling-вкладе, "
-            "spike-background, соседних peak-оценках и Fit.\n\n"
-            "ПОРЯДОК ЭТАПОВ\n\n"
-            "Этап выполняется на исходной detector-grid до pooling и должен быть "
-            "первым в каждой ветви обработки. Пустой список явно фиксирует, что "
-            "для данного скана исключения не применяются."
+        hint = QLabel(
+            "Исходные counts и ROC сохраняются без изменения; заданные пиксели "
+            "получают valid=False и отображаются как ‘нет данных’, а не как нулевая линия. "
+            "Исключённые значения не участвуют в pooling-вкладе, spike-background, "
+            "соседних peak-оценках и Fit. Этап обязателен первым в каждой ветви "
+            "и выполняется на исходной detector-grid "
+            "до pooling. Если список пуст, это явно фиксирует, что для данного скана "
+            "исключения не применяются."
         )
-        self._forms["preprocess.detector_bad_pixels"].update(
-            pixels=pixels, information_text=information_text,
-        )
+        hint.setWordWrap(True)
+        layout.addRow("", hint)
+        self._forms["preprocess.detector_bad_pixels"].update(pixels=pixels)
 
     def _build_pool_form(self) -> None:
         """Build the compact stage form while keeping one canonical parameter set."""
@@ -2898,8 +2950,6 @@ class ProcessingWorkbenchWidget(QWidget):
         spec = self.registry.get(operation_id)
         page = form_info["page"]
         is_hkl_stage = operation_id == "theory.identify_hkl"
-        is_detector_bad_pixel_stage = operation_id == "preprocess.detector_bad_pixels"
-        has_stage_info = is_hkl_stage or is_detector_bad_pixel_stage
         is_pooling_stage = operation_id == "preprocess.pool"
         popup = _StageConfigurationPopup(self)
         popup.setObjectName("processingStagePopup")
@@ -2933,21 +2983,16 @@ class ProcessingWorkbenchWidget(QWidget):
             "Перетащите за эту строку, чтобы переместить окно"
         )
         header.addWidget(title, 1)
-        info_button = None
-        if has_stage_info:
+        if is_hkl_stage:
             info_button = QToolButton(popup)
             info_button.setObjectName("processingStageInfoButton")
-            info_button.setAutoRaise(True)
+            info_button.setAutoRaise(False)
             info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            info_button.setFixedSize(18, 18)
-            info_button.setIconSize(QSize(13, 13))
+            info_button.setFixedSize(24, 24)
+            info_button.setIconSize(QSize(16, 16))
             info_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            if is_hkl_stage:
-                info_button.setToolTip("Методика и интерпретация результатов HKL")
-                info_button.setAccessibleName("Справка по теоретической идентификации HKL")
-            else:
-                info_button.setToolTip("Справка об исключении битых пикселей")
-                info_button.setAccessibleName("Справка по исключению битых пикселей")
+            info_button.setToolTip("Методика HKL, смысл ранжирования и доступность библиотек")
+            info_button.setAccessibleName("Справка по теоретической идентификации HKL")
             header.addWidget(info_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         close_button = QToolButton(popup)
@@ -2982,7 +3027,7 @@ class ProcessingWorkbenchWidget(QWidget):
         page.setEnabled(existing_node_id is None)
         original_control_metrics = []
         original_layout_metrics = None
-        if is_hkl_stage or is_detector_bad_pixel_stage:
+        if is_hkl_stage:
             for control_type in (QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit):
                 for control in page.findChildren(control_type):
                     symbols = (
@@ -2993,7 +3038,7 @@ class ProcessingWorkbenchWidget(QWidget):
                         control, control.minimumHeight(), control.maximumHeight(),
                         control.minimumWidth(), symbols,
                     ))
-        if is_hkl_stage or is_pooling_stage or is_detector_bad_pixel_stage:
+        if is_hkl_stage or is_pooling_stage:
             original_layout = form_info.get("layout")
             if original_layout is not None:
                 margins = original_layout.contentsMargins()
@@ -3041,14 +3086,8 @@ class ProcessingWorkbenchWidget(QWidget):
                     and isinstance(field, QAbstractSpinBox)
                 )
                 compact_hkl_control = is_hkl_stage
-                compact_bad_pixel_control = (
-                    is_detector_bad_pixel_stage and isinstance(field, QLineEdit)
-                )
-                compact_control = (
-                    compact_peak_control or compact_hkl_control or compact_bad_pixel_control
-                )
-                field.setMinimumHeight(18 if compact_control else 21)
-                field.setMaximumHeight(21 if compact_control else 25)
+                field.setMinimumHeight(18 if compact_peak_control or compact_hkl_control else 21)
+                field.setMaximumHeight(21 if compact_peak_control or compact_hkl_control else 25)
                 if (
                     (compact_peak_control or compact_hkl_control)
                     and isinstance(field, QAbstractSpinBox)
@@ -3064,15 +3103,11 @@ class ProcessingWorkbenchWidget(QWidget):
         if page_layout is not None:
             compact_peak_form = operation_id == "peaks.detect"
             compact_hkl_form = is_hkl_stage
-            compact_bad_pixel_form = is_detector_bad_pixel_stage
             compact_pool_form = is_pooling_stage
-            is_compact_stage_form = (
-                compact_peak_form or compact_hkl_form or compact_bad_pixel_form or compact_pool_form
-            )
-            margin = 2 if is_compact_stage_form else 4
+            margin = 2 if (compact_peak_form or compact_hkl_form or compact_pool_form) else 4
             page_layout.setContentsMargins(margin, margin, margin, margin)
-            page_layout.setVerticalSpacing(0 if compact_pool_form else (2 if compact_hkl_form or compact_bad_pixel_form else (3 if compact_peak_form else 5)))
-            page_layout.setHorizontalSpacing(0 if compact_pool_form else (6 if compact_hkl_form or compact_bad_pixel_form else (7 if compact_peak_form else 8)))
+            page_layout.setVerticalSpacing(0 if compact_pool_form else (2 if compact_hkl_form else (3 if compact_peak_form else 5)))
+            page_layout.setHorizontalSpacing(0 if compact_pool_form else (6 if compact_hkl_form else (7 if compact_peak_form else 8)))
         root.addWidget(scroll, 1)
 
         footer = QHBoxLayout()
@@ -3114,10 +3149,7 @@ class ProcessingWorkbenchWidget(QWidget):
 
         apply_popup_theme(popup, self._theme)
         apply_widget_palette(popup, self._theme)
-        compact_form = operation_id in {
-            "peaks.detect", "theory.identify_hkl", "preprocess.pool",
-            "preprocess.detector_bad_pixels",
-        }
+        compact_form = operation_id in {"peaks.detect", "theory.identify_hkl", "preprocess.pool"}
         spin_min_height = 18 if compact_form else 21
         spin_max_height = 21 if compact_form else 25
         popup_colors = theme_colors(self._theme)
@@ -3141,24 +3173,24 @@ class ProcessingWorkbenchWidget(QWidget):
             "min-width:22px; max-width:30px; min-height:22px; max-height:30px; "
             "padding:0; margin:0; border:1px solid transparent; border-radius:3px; "
             "background:transparent; }"
-            "QToolButton#processingStageInfoButton { min-width:18px; max-width:18px; "
-            "min-height:18px; max-height:18px; padding:0; margin:0; "
-            "border:0; border-radius:3px; background:transparent; }"
+            "QToolButton#processingStageInfoButton { min-width:24px; max-width:24px; "
+            "min-height:24px; max-height:24px; padding:0; margin:0; "
+            "border:1px solid palette(mid); border-radius:3px; background:palette(button); }"
             "QToolButton#processingStageCloseButton:hover, QToolButton#processingStageInfoButton:hover, "
             "QToolButton#processingStageRunButton:hover { background:palette(midlight); border-color:palette(mid); }"
             "QWidget#compactSpatialPoolingForm QLabel { font-size:9px; }"
             "QLabel#poolingCompactNote { color:palette(placeholderText); font-size:8px; }"
         )
-        if has_stage_info and info_button is not None:
-            # Both stage dialogs use the same restrained project info icon.
-            # If SVG loading fails, keep the information action available with
-            # Qt's native information glyph instead of blocking the dialog.
+        if is_hkl_stage:
+            # The supplied project already contains info_circle_icon.svg.  Use
+            # its theme-recoloured form and retain a Qt-native fallback so an
+            # optional/missing SVG can never prevent the stage dialog opening.
             try:
                 info_icon = svg_icon(
                     ICON_DIR / "info_circle_icon.svg",
                     widget=info_button,
-                    size=13,
-                    color=info_button.palette().color(QPalette.ColorRole.PlaceholderText),
+                    size=16,
+                    color=info_button.palette().color(QPalette.ColorRole.WindowText),
                 )
             except (OSError, ValueError):
                 info_icon = info_button.style().standardIcon(
@@ -3169,21 +3201,16 @@ class ProcessingWorkbenchWidget(QWidget):
                 info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             else:
                 info_button.setIcon(info_icon)
-            info_button.setIconSize(QSize(13, 13))
+            info_button.setIconSize(QSize(16, 16))
 
-            help_title = (
-                "Справка · теоретическая идентификация HKL"
-                if is_hkl_stage else "Справка · исключение битых пикселей"
-            )
-
-            def show_stage_help(_checked: bool = False) -> None:
+            def show_hkl_help(_checked: bool = False) -> None:
                 help_dialog = QMessageBox(popup)
-                help_dialog.setWindowTitle(help_title)
+                help_dialog.setWindowTitle("Справка · теоретическая идентификация HKL")
                 help_dialog.setIcon(QMessageBox.Icon.Information)
                 help_dialog.setTextFormat(Qt.TextFormat.PlainText)
                 help_dialog.setText(
                     str(form_info.get("information_text", "")).strip()
-                    or "Справочная информация для этого этапа не задана."
+                    or "Справочная информация для этапа HKL не задана."
                 )
                 help_dialog.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
@@ -3193,7 +3220,7 @@ class ProcessingWorkbenchWidget(QWidget):
                 apply_widget_palette(help_dialog, self._theme)
                 help_dialog.exec()
 
-            info_button.clicked.connect(show_stage_help)
+            info_button.clicked.connect(show_hkl_help)
 
         # A standard Qt title-bar close glyph is independent of optional SVG
         # files and is centered by QToolButton using the active platform style.
@@ -3221,8 +3248,6 @@ class ProcessingWorkbenchWidget(QWidget):
             popup_width = min(640, max(320, available.width() - 16))
         elif is_pooling_stage:
             popup_width = min(310, max(240, available.width() - 16))
-        elif is_detector_bad_pixel_stage:
-            popup_width = min(380, max(320, available.width() - 16))
         else:
             popup_width = max(340, min(440, available.width() - 16))
         popup.setFixedWidth(popup_width)
@@ -3230,9 +3255,6 @@ class ProcessingWorkbenchWidget(QWidget):
             # This form is a single compact parameter strip; do not reserve a
             # generic dialog-sized viewport around it.
             content_height = max(66, int(page.sizeHint().height()) + 6)
-        elif is_detector_bad_pixel_stage:
-            # One coordinate line only; explanatory material lives behind Info.
-            content_height = max(42, int(page.sizeHint().height()) + 6)
         else:
             content_height = max(140, (stage_content.sizeHint().height() if stage_content is not None else page.sizeHint().height()) + 8)
         max_popup_height = max(190, int(available.height() * (0.89 if is_hkl_stage else 0.82)))
@@ -3242,15 +3264,13 @@ class ProcessingWorkbenchWidget(QWidget):
             # panel a materially taller vertical viewport.
             desired_height = max(min(390, max_popup_height), desired_height)
         popup.setMaximumHeight(max_popup_height)
-        minimum_scroll_height = content_height if (is_pooling_stage or is_detector_bad_pixel_stage) else 115
+        minimum_scroll_height = content_height if is_pooling_stage else 115
         scroll.setMinimumHeight(
             min(max(minimum_scroll_height, content_height), max(minimum_scroll_height, desired_height - 82))
         )
-        if is_pooling_stage or is_detector_bad_pixel_stage:
+        if is_pooling_stage:
             scroll.setMaximumHeight(content_height)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        if is_detector_bad_pixel_stage:
-            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         popup.resize(popup_width, desired_height)
         popup.adjustSize()
         x = min(max(cursor_pos.x(), available.left() + 4), available.right() - popup.width() + 1)
@@ -3290,14 +3310,13 @@ class ProcessingWorkbenchWidget(QWidget):
                 if temporary_model_index is not None:
                     form_info["crystal_model_id"].removeItem(temporary_model_index)
                     popup._stage_temporary_model_item_index = None
-            if is_hkl_stage or is_detector_bad_pixel_stage:
                 for control, minimum_height, maximum_height, minimum_width, symbols in original_control_metrics:
                     control.setMinimumHeight(minimum_height)
                     control.setMaximumHeight(maximum_height)
                     control.setMinimumWidth(minimum_width)
                     if symbols is not None:
                         control.setButtonSymbols(symbols)
-            if (is_hkl_stage or is_pooling_stage or is_detector_bad_pixel_stage) and page_layout is not None and original_layout_metrics is not None:
+            if (is_hkl_stage or is_pooling_stage) and page_layout is not None and original_layout_metrics is not None:
                 left, top, right, bottom, vertical, horizontal = original_layout_metrics
                 page_layout.setContentsMargins(left, top, right, bottom)
                 page_layout.setVerticalSpacing(vertical)
@@ -3829,9 +3848,11 @@ class ProcessingWorkbenchWidget(QWidget):
             )
             task.signals.succeeded.connect(self._on_run_succeeded)
             task.signals.failed.connect(self._on_run_failed)
+            task.signals.progress.connect(self._on_run_progress)
             self._active_task = task
             self.progress.setRange(0, 0)
-            self.status_label.setText(f"Выполняется: {node.label}")
+            self.progress.setToolTip(node.label)
+            self.status_label.setText(f"Подготовка: {node.label}")
             self.tabs.setCurrentIndex(2)
             self._rebuild_graph(select_id=node_id)
             self.thread_pool.start(task)
@@ -3840,10 +3861,37 @@ class ProcessingWorkbenchWidget(QWidget):
                 self.project.history.transition(node_id, NodeStatus.FAILED, error=str(exc))
                 self.project.save()
             self._active_task = None
-            self.progress.setRange(0, 1)
+            self.progress.setRange(0, 100)
             self.progress.setValue(0)
             QMessageBox.critical(self, "Ошибка запуска", str(exc))
             self._rebuild_graph(select_id=node_id)
+
+    def _on_run_progress(
+        self, node_id: str, label: str, current: int, total: int
+    ) -> None:
+        """Apply worker telemetry on the GUI thread without touching analysis data."""
+        task = self._active_task
+        if task is None or str(node_id) != str(task.node_id):
+            return
+        text = str(label or "Выполнение этапа")
+        if int(total) > 0:
+            total_value = max(1, int(total))
+            current_value = max(0, min(int(current), total_value))
+            percent = int(round(100.0 * current_value / total_value))
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+            self.progress.setToolTip(
+                f"{text}\n{current_value:,} / {total_value:,}"
+            )
+            self.status_label.setText(
+                f"{text} · {percent}% ({current_value:,}/{total_value:,})"
+            )
+        else:
+            # Unknown total stays indeterminate. Never manufacture a percentage
+            # for a phase whose amount of work is not exposed by the algorithm.
+            self.progress.setRange(0, 0)
+            self.progress.setToolTip(text)
+            self.status_label.setText(text)
 
     def _on_run_succeeded(self, node_id: str, outcome: Any) -> None:
         persistence_error = None
@@ -3864,8 +3912,8 @@ class ProcessingWorkbenchWidget(QWidget):
             self.status_label.setText("Результат вычислен, но историю не удалось сохранить")
         finally:
             self._active_task = None
-            self.progress.setRange(0, 1)
-            self.progress.setValue(1 if persistence_error is None else 0)
+            self.progress.setRange(0, 100)
+            self.progress.setValue(100 if persistence_error is None else 0)
             self._rebuild_graph(select_id=node_id)
             self._update_controls()
         if persistence_error is not None:
@@ -3899,7 +3947,7 @@ class ProcessingWorkbenchWidget(QWidget):
             self._log(persistence_error)
         finally:
             self._active_task = None
-            self.progress.setRange(0, 1)
+            self.progress.setRange(0, 100)
             self.progress.setValue(0)
             self.status_label.setText("Этап завершился с ошибкой — подробности сохранены")
             self._log(error)

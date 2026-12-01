@@ -71,7 +71,7 @@ from PyQt6.QtCore import Qt, QSize
 
 from roc_mcs.roi.h5_scan_repository import H5ScanRepository, BUILTIN_MAPS
 from roc_mcs.gui.components.grouped_combo import (
-    GROUP_HEADER_ROLE, GROUP_ID_ROLE, fit_grouped_combo_popup,
+    GROUP_HEADER_ROLE, GROUP_ID_ROLE, GROUP_NAME_ROLE, fit_grouped_combo_popup,
 )
 from roc_mcs.roi.spatial_pooling import PoolSpec, pooled_shape
 from roc_mcs.gui.roi_explorer.roi_manager_widget import _pane_toggle_icon
@@ -1796,7 +1796,12 @@ class RockingCurveExplorerWindow(QMainWindow):
                 combo.addItem(str(group_name), None)
                 heading_index = combo.count() - 1
                 combo.setItemData(heading_index, True, GROUP_HEADER_ROLE)
-                combo.setItemData(heading_index, str(group_name), Qt.ItemDataRole.ToolTipRole)
+                combo.setItemData(heading_index, str(group_name), GROUP_NAME_ROLE)
+                combo.setItemData(
+                    heading_index,
+                    f"Нажмите, чтобы свернуть или развернуть раздел «{group_name}»",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
                 try:
                     model_item = combo.model().item(heading_index)
                     if model_item is not None:
@@ -1807,6 +1812,7 @@ class RockingCurveExplorerWindow(QMainWindow):
                     combo.addItem(str(label), str(key))
                     item_index = combo.count() - 1
                     combo.setItemData(item_index, group_index, GROUP_ID_ROLE)
+                    combo.setItemData(item_index, str(group_name), GROUP_NAME_ROLE)
                     combo.setItemData(item_index, str(tooltip or label), Qt.ItemDataRole.ToolTipRole)
             data = "__none__" if selected_key is None else str(selected_key)
             index = combo.findData(data)
@@ -1848,8 +1854,12 @@ class RockingCurveExplorerWindow(QMainWindow):
 
     def _analysis_map_groups(self, state):
         """Build a stable scientific order independent of the workflow node."""
+        # ПОРЯДОК СЕКЦИЙ MAP: чтобы изменить расположение разделов в popup,
+        # редактируйте только этот tuple. Срезы намеренно идут сразу после
+        # проекций — это операция над пространственно-угловым кубом, а не метрика.
         order = (
             "Проекции",
+            "Срезы",
             "Параметры пиков",
             "Параметры подгонки",
             "Качество и метрики",
@@ -1901,19 +1911,41 @@ class RockingCurveExplorerWindow(QMainWindow):
             except (ValueError, TypeError, KeyError):
                 pass
 
+        if self._analysis_theta_slice_available(state):
+            entries.append((
+                "Срезы",
+                "__theta_slice__",
+                "Срез по θ",
+                "Показать XY-срез куба данных текущего результата workflow для одного физического угла θ. "
+                "Положение среза задаётся θ-ползунком и синхронизируется с 3D-окном.",
+            ))
+
         grouped = []
         for group in order:
             values = [(key, label, tip) for actual, key, label, tip in entries if actual == group]
             if values:
                 grouped.append((group, values))
-        if self._analysis_theta_slice_available(state):
-            grouped.append(("Срезы", [(
-                "__theta_slice__",
-                "Срез по θ",
-                "Показать XY-срез куба данных текущего результата workflow для одного физического угла θ. "
-                "Положение среза задаётся θ-ползунком и синхронизируется с 3D-окном.",
-            )]))
         return grouped
+
+    @staticmethod
+    def _analysis_mask_combo_label(layer) -> str:
+        """Return a concise layer name; the selector itself already says Mask."""
+        key = str(getattr(layer, "key", ""))
+        canonical = {
+            "detector.bad_pixels": "Битые пиксели",
+            "spikes.mask": "Спайки",
+            "peaks.count": "Число пиков",
+            "branches.count": "Число ветвей",
+            "branches.footprints": "Footprints ветвей",
+        }
+        if key in canonical:
+            return canonical[key]
+        label = str(getattr(layer, "label", "") or key).strip()
+        for prefix in ("маска ", "mask "):
+            if label.casefold().startswith(prefix):
+                label = label[len(prefix):].strip()
+                break
+        return label[:1].upper() + label[1:] if label else key
 
     def _sync_analysis_result_menus(self, state) -> None:
         curve_items = self._analysis_menu_items(state, "curve_sources")
@@ -1945,7 +1977,11 @@ class RockingCurveExplorerWindow(QMainWindow):
             mask_groups = []
             for group_name in ("Контроль качества", "Поиск пиков", "Дифракционные ветви"):
                 values = [
-                    (str(layer.key), str(layer.label), str(getattr(layer, "description", "")))
+                    (
+                        str(layer.key),
+                        self._analysis_mask_combo_label(layer),
+                        str(getattr(layer, "description", "")),
+                    )
                     for layer in getattr(state, "mask_layers", ())
                     if str(getattr(layer, "group", "")) == group_name
                 ]

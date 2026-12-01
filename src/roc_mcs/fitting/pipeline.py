@@ -13,8 +13,18 @@ from roc_mcs.gui.resource_monitor.activity import tracked_activity
 
 @tracked_activity(lambda *args, **kwargs: f"{str(kwargs.get('backend', 'jax')).upper()} · подгонка всех пикселей")
 def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=None, allow_center_shift=True,
-             center_window=40.0, add_background=True, noise_sigma=None, B=128, solver_config=None, progress=False, metadata=None):
+             center_window=40.0, add_background=True, noise_sigma=None, B=128, solver_config=None,
+             progress=False, metadata=None, progress_callback=None):
     """Фитирует все пиксели и возвращает общий FitScanResult для JAX или LMFit."""
+    def report_progress(label, current=None, total=None) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(label, current, total)
+        except Exception:
+            # UI telemetry is deliberately isolated from numerical execution.
+            pass
+
     data_yxt = np.asarray(data_yxt, dtype=float); theta = np.asarray(theta, dtype=float)
     if data_yxt.ndim != 3 or theta.ndim != 1 or theta.size != data_yxt.shape[-1]:
         raise ValueError("Ожидаются data_yxt формы (Y,X,T) и theta длины T")
@@ -51,6 +61,7 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
                 source_catalog[name] = np.asarray([], dtype=dtype)
     else:
         source_catalog = enrich_peak_catalog(source_catalog, nx)
+    report_progress("Подготовка данных для Fit", None, None)
     prepared = prepare_fit_data(data_yxt=data_yxt, theta=theta, peak_catalog=source_catalog, spec=spec,
                                 valid_mask=fit_mask, allow_center_shift=allow_center_shift,
                                 center_window=center_window, add_background=add_background)
@@ -61,7 +72,8 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
         raw = fit_jax(data_yxt, theta, source_catalog, spec, valid_mask=fit_mask, B=B,
                       solver_config=solver_cfg, allow_center_shift=allow_center_shift,
                       center_window=center_window, add_background=add_background, progress=progress,
-                      prepared_fit=prepared)
+                      prepared_fit=prepared, progress_callback=report_progress)
+        report_progress("Формирование карт и метрик Fit", None, None)
         decoded = _decode_jax_results(raw, data_yxt, theta, source_catalog, spec, prepared_fit=prepared,
                                       add_background=add_background, valid_mask=fit_mask, noise_sigma=noise_sigma)
         fitted_params = decoded["fitted_params"]
@@ -73,7 +85,7 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
         fitted_raw, pixel_raw, fit_cube, residual_cube = fit_lmfit(
             data_yxt, theta, source_catalog, spec, prepared_fit=prepared, allow_center_shift=allow_center_shift,
             center_window=center_window, add_background=add_background, noise_sigma=noise_sigma,
-            progress=progress, valid_mask=fit_mask)
+            progress=progress, valid_mask=fit_mask, progress_callback=report_progress)
         fitted_params, pixel_records = fitted_raw, pixel_raw
         pixel_param_names = ("bg_background",) if add_background else ()
         solver_cfg = {"method": "least_squares"}

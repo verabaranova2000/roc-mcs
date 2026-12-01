@@ -11,8 +11,8 @@ from roc_mcs.gui.components.qt_window_utils import (
 )
 
 
-# One switch controls only the two workflow navigation areas.
-# Available variants: "instrument" (default), "minimal", "classic", "native".
+# One compact theme-aware policy controls workflow navigation and layer-selector
+# popups. Available variants: "instrument" (default), "minimal", "classic", "native".
 SCROLLBAR_STYLE = "instrument"
 _SCROLLBAR_VARIANTS = {
     "instrument": {
@@ -34,7 +34,7 @@ _SCROLLBAR_VARIANTS = {
 
 
 def _workflow_scrollbar_stylesheet(colors: dict[str, str]) -> str:
-    """Return a theme-aware scrollbar style scoped to the sidebar and DAG only."""
+    """Style the workflow tree/sidebar and Map/Mask popup scrollbars consistently."""
     variant_name = str(SCROLLBAR_STYLE).strip().lower()
     if variant_name == "native":
         return ""
@@ -49,41 +49,65 @@ def _workflow_scrollbar_stylesheet(colors: dict[str, str]) -> str:
     track = colors[str(variant["track"])] if variant["track"] != "transparent" else "transparent"
     return f"""
         QScrollArea#leftSidebarScroll QScrollBar:vertical,
-        QGraphicsView#processingGraphView QScrollBar:vertical {{
+        QGraphicsView#processingGraphView QScrollBar:vertical,
+        QListView#mapLayerPopupView QScrollBar:vertical,
+        QListView#maskLayerPopupView QScrollBar:vertical {{
             background:{track}; border:0; width:{extent}px; margin:{margin}px 1px;
         }}
         QScrollArea#leftSidebarScroll QScrollBar:horizontal,
-        QGraphicsView#processingGraphView QScrollBar:horizontal {{
+        QGraphicsView#processingGraphView QScrollBar:horizontal,
+        QListView#mapLayerPopupView QScrollBar:horizontal,
+        QListView#maskLayerPopupView QScrollBar:horizontal {{
             background:{track}; border:0; height:{extent}px; margin:1px {margin}px;
         }}
         QScrollArea#leftSidebarScroll QScrollBar::handle:vertical,
-        QGraphicsView#processingGraphView QScrollBar::handle:vertical {{
+        QGraphicsView#processingGraphView QScrollBar::handle:vertical,
+        QListView#mapLayerPopupView QScrollBar::handle:vertical,
+        QListView#maskLayerPopupView QScrollBar::handle:vertical {{
             background:{idle}; border:0; border-radius:{radius}px; min-height:{minimum}px; min-width:{extent}px;
         }}
         QScrollArea#leftSidebarScroll QScrollBar::handle:horizontal,
-        QGraphicsView#processingGraphView QScrollBar::handle:horizontal {{
+        QGraphicsView#processingGraphView QScrollBar::handle:horizontal,
+        QListView#mapLayerPopupView QScrollBar::handle:horizontal,
+        QListView#maskLayerPopupView QScrollBar::handle:horizontal {{
             background:{idle}; border:0; border-radius:{radius}px; min-width:{minimum}px; min-height:{extent}px;
         }}
         QScrollArea#leftSidebarScroll QScrollBar::handle:hover,
-        QGraphicsView#processingGraphView QScrollBar::handle:hover {{ background:{hover}; }}
+        QGraphicsView#processingGraphView QScrollBar::handle:hover,
+        QListView#mapLayerPopupView QScrollBar::handle:hover,
+        QListView#maskLayerPopupView QScrollBar::handle:hover {{ background:{hover}; }}
         QScrollArea#leftSidebarScroll QScrollBar::handle:pressed,
-        QGraphicsView#processingGraphView QScrollBar::handle:pressed {{ background:{pressed}; }}
+        QGraphicsView#processingGraphView QScrollBar::handle:pressed,
+        QListView#mapLayerPopupView QScrollBar::handle:pressed,
+        QListView#maskLayerPopupView QScrollBar::handle:pressed {{ background:{pressed}; }}
         QScrollArea#leftSidebarScroll QScrollBar::add-line:vertical,
         QScrollArea#leftSidebarScroll QScrollBar::sub-line:vertical,
         QGraphicsView#processingGraphView QScrollBar::add-line:vertical,
-        QGraphicsView#processingGraphView QScrollBar::sub-line:vertical {{
+        QGraphicsView#processingGraphView QScrollBar::sub-line:vertical,
+        QListView#mapLayerPopupView QScrollBar::add-line:vertical,
+        QListView#mapLayerPopupView QScrollBar::sub-line:vertical,
+        QListView#maskLayerPopupView QScrollBar::add-line:vertical,
+        QListView#maskLayerPopupView QScrollBar::sub-line:vertical {{
             width:0; height:0; border:0; background:transparent;
         }}
         QScrollArea#leftSidebarScroll QScrollBar::add-line:horizontal,
         QScrollArea#leftSidebarScroll QScrollBar::sub-line:horizontal,
         QGraphicsView#processingGraphView QScrollBar::add-line:horizontal,
-        QGraphicsView#processingGraphView QScrollBar::sub-line:horizontal {{
+        QGraphicsView#processingGraphView QScrollBar::sub-line:horizontal,
+        QListView#mapLayerPopupView QScrollBar::add-line:horizontal,
+        QListView#mapLayerPopupView QScrollBar::sub-line:horizontal,
+        QListView#maskLayerPopupView QScrollBar::add-line:horizontal,
+        QListView#maskLayerPopupView QScrollBar::sub-line:horizontal {{
             width:0; height:0; border:0; background:transparent;
         }}
         QScrollArea#leftSidebarScroll QScrollBar::add-page,
         QScrollArea#leftSidebarScroll QScrollBar::sub-page,
         QGraphicsView#processingGraphView QScrollBar::add-page,
-        QGraphicsView#processingGraphView QScrollBar::sub-page {{ background:transparent; border:0; }}
+        QGraphicsView#processingGraphView QScrollBar::sub-page,
+        QListView#mapLayerPopupView QScrollBar::add-page,
+        QListView#mapLayerPopupView QScrollBar::sub-page,
+        QListView#maskLayerPopupView QScrollBar::add-page,
+        QListView#maskLayerPopupView QScrollBar::sub-page {{ background:transparent; border:0; }}
     """
 
 _PALETTES = {

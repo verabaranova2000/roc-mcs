@@ -113,7 +113,11 @@ class ProcessingStepsPanel(QWidget):
         self.project_label = QLabel("Проект обработки не открыт", self)
         self.project_label.setWordWrap(True)
         self.project_label.setStyleSheet("color: palette(placeholderText); font-size: 9pt;")
-        root.addWidget(self.project_label)
+        # Keep the canonical project identity available to diagnostics and
+        # callers, but do not spend sidebar height on a directory name such as
+        # ``TPC_data_entry534.roi-analysis``.  The selected scan is already
+        # identified by the Map header and the source node in the workflow DAG.
+        self.project_label.hide()
         self._workbench_host = QWidget(self)
         self._workbench_layout = QVBoxLayout(self._workbench_host)
         self._workbench_layout.setContentsMargins(0, 0, 0, 0)

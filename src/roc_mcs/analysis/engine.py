@@ -160,17 +160,42 @@ class WorkflowExecutor:
             return self._load_external_scan(node)
         return self.artifact_store.read(artifact_ref)
 
-    def execute_node(self, node_id: str) -> ExecutionOutcome:
+    def execute_node(
+        self,
+        node_id: str,
+        *,
+        progress_callback=None,
+    ) -> ExecutionOutcome:
+        """Execute one node and optionally report truthful phase progress.
+
+        Progress is advisory UI telemetry: a failing callback must never alter
+        an analysis result or interrupt an otherwise valid calculation.
+        """
+        def report(label: str, current=None, total=None) -> None:
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(label, current, total)
+            except Exception:
+                pass
+
         node = self.history.get(node_id)
         if node.status != NodeStatus.RUNNING:
             raise ValueError(f"Узел должен быть running, сейчас {node.status}")
         if any(self.history.get(parent_id).review_status != "accepted" for parent_id in node.parent_ids):
             raise ValueError("Нельзя запускать этап: один из родительских результатов ещё не принят.")
+        report("Подготовка входных данных", None, None)
         inputs = self.resolve_node_inputs(node)
+        report("Подготовка завершена", None, None)
         result: OperationResult = self.registry.execute(
-            node.operation_id, inputs, node.parameters
+            node.operation_id,
+            inputs,
+            node.parameters,
+            progress_callback=report if progress_callback is not None else None,
         )
+        report("Сохранение результата", None, None)
         artifact_id = self.artifact_store.write(result.bundle)
+        report("Результат сохранён", 1, 1)
         return ExecutionOutcome(
             artifact_id=artifact_id,
             output_ports=result.output_ports,

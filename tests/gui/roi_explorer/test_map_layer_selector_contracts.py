@@ -62,9 +62,56 @@ def test_group_headings_are_non_selectable_framed_rows_and_options_keep_native_d
 
 def test_both_map_and_mask_selectors_install_the_same_group_delegate():
     source = _MAP_WIDGET_SOURCE.read_text(encoding="utf-8")
-    assert source.count("configure_grouped_combo(self.map_combo)") == 1
-    assert source.count("configure_grouped_combo(self.mask_combo)") == 1
+    assert source.count("configure_grouped_combo(") == 2
+    assert 'popup_object_name="mapLayerPopupView"' in source
+    assert 'popup_object_name="maskLayerPopupView"' in source
+    assert 'default_collapsed_groups=("Качество и метрики",)' in source
 
+
+
+def test_map_and_mask_popup_sections_are_collapsible_without_changing_model_keys():
+    source = _COMBO_SOURCE.read_text(encoding="utf-8")
+    assert "class GroupedComboBoxDelegate(QStyledItemDelegate)" in source
+    assert "def set_group_collapsed(" in source
+    assert "def toggle_group(" in source
+    assert "return QSize(0, 0)" in source
+    assert "sizeHintChanged.emit(index)" in source
+    assert "class _GroupHeaderToggleFilter(QObject)" in source
+    assert "MouseButtonRelease" in source
+    assert "GROUP_NAME_ROLE" in source
+    assert "combo._grouped_combo_delegate = delegate" in source
+
+    map_widget = _MAP_WIDGET_SOURCE.read_text(encoding="utf-8")
+    assert 'default_collapsed_groups=("Качество и метрики",)' in map_widget
+    assert "configure_grouped_combo(" in map_widget
+
+
+def test_mask_labels_do_not_repeat_the_selector_name():
+    source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
+    method = _class_method(source, "RockingCurveExplorerWindow", "_analysis_mask_combo_label")
+    standalone = copy.deepcopy(method)
+    standalone.decorator_list = []
+    module = ast.Module(body=[standalone], type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {}
+    exec(compile(module, str(_EXPLORER_SOURCE), "exec"), namespace)
+    label = namespace["_analysis_mask_combo_label"]
+    from types import SimpleNamespace
+    assert label(SimpleNamespace(key="spikes.mask", label="Маска спайков")) == "Спайки"
+    assert label(SimpleNamespace(key="peaks.count", label="Маска числа пиков")) == "Число пиков"
+    assert label(SimpleNamespace(key="future.layer", label="Маска неизвестного слоя")) == "Неизвестного слоя"
+
+
+def test_map_and_mask_popup_scrollbars_are_compact_visible_and_theme_aware():
+    combo = _COMBO_SOURCE.read_text(encoding="utf-8")
+    assert "ScrollBarPolicy.ScrollBarAsNeeded" in combo
+    assert "ScrollBarPolicy.ScrollBarAlwaysOff" in combo
+    assert "ScrollMode.ScrollPerPixel" in combo
+    theme = (_REPO_ROOT / "src/roc_mcs/gui/roi_explorer/theme.py").read_text(encoding="utf-8")
+    assert "QListView#mapLayerPopupView QScrollBar:vertical" in theme
+    assert "QListView#maskLayerPopupView QScrollBar:vertical" in theme
+    assert "width:{extent}px" in theme
+    assert "min-height:{minimum}px" in theme
 
 def test_session_restore_uses_stable_map_key_not_display_label():
     source = _EXPLORER_SOURCE.read_text(encoding="utf-8")
@@ -120,7 +167,14 @@ def test_workflow_map_catalog_keeps_theta_slice_as_a_separate_view_operation():
 
     groups = _class_method(source, "RockingCurveExplorerWindow", "_analysis_map_groups")
     groups_segment = ast.get_source_segment(source, groups)
-    assert 'grouped.append(("Срезы"' in groups_segment
+    order_assignment = next(
+        node for node in ast.walk(groups)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "order" for target in node.targets)
+    )
+    order = ast.literal_eval(order_assignment.value)
+    assert order.index("Срезы") == order.index("Проекции") + 1
+    assert '"Срезы"' in groups_segment
     assert '"__theta_slice__"' in groups_segment
     assert "self._analysis_theta_slice_available(state)" in groups_segment
 
