@@ -1,0 +1,125 @@
+import math
+
+import numpy as np
+import pytest
+
+from roc_mcs.theory.crystals import get_crystal_model
+from roc_mcs.diffraction_geometry import (
+    MotorAxis, apply_motor_angles, assess_surface_path, build_cell_geometry,
+    build_surface_orientation, calculate_geometry, rotation_matrix, solve_motor_angles,
+)
+
+
+def test_general_cell_reciprocal_basis_is_dual_to_direct_basis():
+    cell = build_cell_geometry((4.1, 5.2, 6.3), (78.0, 96.0, 108.0))
+    assert np.allclose(cell.direct_basis_A.T @ cell.reciprocal_basis_Ainv, 2 * math.pi * np.eye(3), atol=1e-11)
+    assert np.linalg.det(cell.direct_basis_A) > 0
+
+
+def test_cubic_d_spacing_and_bragg_ewald_condition():
+    a = 5.4635
+    cell = build_cell_geometry((a, a, a), (90, 90, 90))
+    assert cell.d_spacing_A((2, 2, 0)) == pytest.approx(a / math.sqrt(8), rel=1e-13)
+    result = calculate_geometry(cell, (2, 2, 0), 0.7093)
+    assert result.ewald_satisfied
+    assert result.q_magnitude_Ainv == pytest.approx(result.g_magnitude_Ainv, rel=1e-12)
+    assert result.two_theta_bragg_deg == pytest.approx(21.15910628556522, rel=1e-12)
+
+
+def test_surface_orientation_maps_surface_normal_and_in_plane_direction():
+    cell = build_cell_geometry((4.9, 4.9, 5.4), (90, 90, 120))
+    orientation, basis = build_surface_orientation(cell, (0, 0, 1), (1, 0, 0), (-1, 0, 0), 25.0)
+    assert np.allclose(orientation @ cell.plane_normal((0, 0, 1)), (-1, 0, 0), atol=1e-12)
+    assert np.allclose(orientation @ basis[:, 0], (0, math.cos(math.radians(25)), -math.sin(math.radians(25))), atol=1e-12)
+    assert np.linalg.det(orientation) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_non_in_plane_direction_is_rejected():
+    cell = build_cell_geometry((5, 5, 7), (90, 90, 120))
+    with pytest.raises(ValueError, match="лежать в плоскости"):
+        build_surface_orientation(cell, (0, 0, 1), (1, 0, 1))
+
+
+def test_motor_inverse_problem_recovers_a_reachable_orientation():
+    cell = build_cell_geometry((5.4635, 5.4635, 5.4635), (90, 90, 90))
+    hkl = (2, 2, 0)
+    orientation0, _ = build_surface_orientation(cell, (0, 0, 1), (1, 0, 0), (-1, 0, 0), 0.0)
+    motors = (MotorAxis("omega", (0, 0, 1), "lab", -180, 180, 0), MotorAxis("chi", (1, 0, 0), "lab", -90, 90, 0))
+    target = apply_motor_angles(orientation0, motors, (17.0, 31.0)) @ cell.reciprocal_vector(hkl)
+    solution = solve_motor_angles(orientation0, cell.reciprocal_vector(hkl), target, motors, 1e-5, np.eye(3))
+    assert solution.orientation_reachable
+    calculated = apply_motor_angles(orientation0, motors, solution.angles_deg, np.eye(3)) @ cell.reciprocal_vector(hkl)
+    angle = math.degrees(math.atan2(np.linalg.norm(np.cross(calculated, target)), np.dot(calculated, target)))
+    assert angle < 1e-5
+
+
+def test_surface_path_checks_reflection_and_transmission_sides():
+    incident = np.array((1.0, 0.0, 0.0))
+    reflected = np.array((-0.8, 0.6, 0.0))
+    transmitted = np.array((0.8, 0.6, 0.0))
+    normal = np.array((-1.0, 0.0, 0.0))
+    assert assess_surface_path(incident, reflected, normal, "reflection").compatible
+    assert assess_surface_path(incident, transmitted, normal, "transmission").compatible
+    assert not assess_surface_path(incident, transmitted, normal, "reflection").compatible
+    automatic = assess_surface_path(incident, transmitted, normal, "auto")
+    assert automatic.compatible and "проходная геометрия" in automatic.message
+
+
+def test_invalid_surface_normal_is_rejected_for_incident_side():
+    result = assess_surface_path((1, 0, 0), (0, 1, 0), (1, 0, 0), "transmission")
+    assert not result.compatible
+    assert "разверните нормаль" in result.message
+
+
+def test_sample_motor_axes_are_expressed_in_mount_basis_not_crystal_cartesian_basis():
+    cell = build_cell_geometry((5.0, 6.0, 7.0), (90, 90, 90))
+    orientation, basis = build_surface_orientation(cell, (1, 0, 1), (0, 1, 0), (0, 0, 1), 0.0)
+    motor = (MotorAxis("phi", (1, 0, 0), "sample", -180, 180, 0),)
+    actual = apply_motor_angles(orientation, motor, (30.0,), basis)
+    expected = orientation @ basis @ np.array([[1, 0, 0], [0, math.cos(math.radians(30)), -math.sin(math.radians(30))], [0, math.sin(math.radians(30)), math.cos(math.radians(30))]]) @ basis.T
+    assert np.allclose(actual, expected, atol=1e-12)
+
+
+def test_miscut_rotates_crystal_relative_to_holder_without_moving_holder():
+    cell = build_cell_geometry((5.0, 6.0, 7.0), (90, 90, 90))
+    ideal_R, ideal_C = build_surface_orientation(cell, (0, 0, 1), (1, 0, 0), (0, 0, 1), 0.0)
+    miscut_R, miscut_C = build_surface_orientation(cell, (0, 0, 1), (1, 0, 0), (0, 0, 1), 0.0, 2.0, -1.0)
+    assert np.allclose(ideal_R @ ideal_C, miscut_R @ miscut_C, atol=1e-12)
+    assert not np.allclose(miscut_R @ cell.plane_normal((0, 0, 1)), (0, 0, 1), atol=1e-5)
+
+
+def test_exact_backscattering_is_a_valid_ewald_geometry():
+    cell = build_cell_geometry((2.0, 2.0, 2.0), (90, 90, 90))
+    result = calculate_geometry(cell, (1, 0, 0), 4.0)
+    assert result.two_theta_bragg_deg == pytest.approx(180.0)
+    assert result.ewald_satisfied
+    assert np.allclose(result.exit_lab, (-1.0, 0.0, 0.0), atol=1e-12)
+
+
+def test_negative_or_nonfinite_solver_tolerance_is_rejected():
+    with pytest.raises(ValueError, match="Допуск ориентации"):
+        solve_motor_angles(np.eye(3), (1, 0, 0), (1, 0, 0), (), -1.0)
+
+
+def test_builtin_caf2_model_is_consumed_without_a_duplicate_cell_definition():
+    model = get_crystal_model("caf2_fluorite")
+    lengths = model.unit_cell_parameters_A
+    angles = model.unit_cell_angles_deg
+    cell = build_cell_geometry(tuple(lengths[key] for key in ("a", "b", "c")), tuple(angles[key] for key in ("alpha", "beta", "gamma")))
+    assert cell.d_spacing_A((2, 2, 0)) == pytest.approx(5.4635 / math.sqrt(8), rel=1e-13)
+
+
+def test_stage_axis_follows_previous_goniometer_stage_rotation():
+    motors_stage = (
+        MotorAxis("omega", (0, 0, 1), "lab", -180, 180, 0),
+        MotorAxis("chi", (1, 0, 0), "stage", -180, 180, 0),
+    )
+    motors_lab = (
+        MotorAxis("omega", (0, 0, 1), "lab", -180, 180, 0),
+        MotorAxis("chi", (1, 0, 0), "lab", -180, 180, 0),
+    )
+    stage_result = apply_motor_angles(np.eye(3), motors_stage, (90.0, 90.0))
+    lab_result = apply_motor_angles(np.eye(3), motors_lab, (90.0, 90.0))
+    expected = rotation_matrix((0, 0, 1), 90.0) @ rotation_matrix((1, 0, 0), 90.0)
+    assert np.allclose(stage_result, expected, atol=1e-12)
+    assert not np.allclose(stage_result, lab_result, atol=1e-6)
