@@ -71,8 +71,8 @@ def test_map_popup_uses_compact_but_readable_rows_and_only_scales_popup_font():
         and isinstance(node.targets[0], ast.Name)
         and isinstance(node.value, ast.Constant)
     }
-    assert constants["HEADER_HEIGHT"] == 19
-    assert constants["ITEM_MIN_HEIGHT"] == 21
+    assert constants["HEADER_HEIGHT"] == 21
+    assert constants["ITEM_MIN_HEIGHT"] == 19
     configure = GROUPED_COMBO.read_text(encoding="utf-8")
     assert "popup_font = QFont(view.font())" in configure
     assert "view.setFont(popup_font)" in configure

@@ -44,8 +44,8 @@ def test_map_popup_font_and_row_spacing_are_compact_without_changing_header_font
         assert isinstance(delegate, GroupedComboBoxDelegate)
         if header_font.pointSizeF() > 0.0 and view_font.pointSizeF() > 0.0:
             assert view_font.pointSizeF() <= header_font.pointSizeF()
-        assert delegate.HEADER_HEIGHT == 19
-        assert delegate.ITEM_MIN_HEIGHT == 21
+        assert delegate.HEADER_HEIGHT == 21
+        assert delegate.ITEM_MIN_HEIGHT == 19
         assert combo.font() == header_font
     finally:
         combo.deleteLater()

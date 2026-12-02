@@ -74,7 +74,7 @@ def test_map_and_mask_popup_sections_are_collapsible_without_changing_model_keys
     assert "class GroupedComboBoxDelegate(QStyledItemDelegate)" in source
     assert "def set_group_collapsed(" in source
     assert "def toggle_group(" in source
-    assert "return QSize(0, 0)" in source
+    assert "return QSize(max(0, size.width()), 0)" in source
     assert "sizeHintChanged.emit(index)" in source
     assert "class _GroupHeaderToggleFilter(QObject)" in source
     assert "MouseButtonRelease" in source

@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from PyQt6.QtCore import Qt, QObject, QRunnable, QThreadPool, pyqtSignal, QEvent, QSize, QTimer, QSignalBlocker
-from PyQt6.QtGui import QCursor, QPalette
+from PyQt6.QtGui import QCursor, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QFormLayout, QComboBox,
     QSpinBox, QDoubleSpinBox, QAbstractSpinBox, QCheckBox, QLineEdit, QPushButton, QLabel,
@@ -101,6 +101,57 @@ class _ElidingStatusLabel(QLabel):
         if event.type() == QEvent.Type.FontChange:
             self._update_fixed_height()
             self._update_elision()
+
+
+class _WorkflowProgressBar(QProgressBar):
+    """Render determinate progress as an explicit filled fraction.
+
+    Qt's native busy indicator remains available for genuinely unknown work
+    ranges. For known ranges this painter avoids platform-specific animated
+    chunk styles and shows the exact value as a quiet, continuous fill.
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        minimum = int(self.minimum())
+        maximum = int(self.maximum())
+        if minimum == 0 and maximum == 0:
+            super().paintEvent(event)
+            return
+
+        rect = self.contentsRect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        track = self.palette().color(QPalette.ColorRole.Mid)
+        track.setAlpha(105)
+        fill = self.palette().color(QPalette.ColorRole.Highlight)
+        if not self.isEnabled():
+            fill = self.palette().color(
+                QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight
+            )
+        fill.setAlpha(235)
+
+        radius = min(3.0, float(rect.height()) / 2.0)
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        span = maximum - minimum
+        if span > 0:
+            fraction = (float(self.value()) - minimum) / float(span)
+        else:
+            fraction = 1.0 if self.value() >= maximum else 0.0
+        fraction = max(0.0, min(1.0, fraction))
+        fill_width = int(round(rect.width() * fraction))
+        if fill_width > 0:
+            filled_rect = rect.__class__(rect)
+            filled_rect.setWidth(fill_width)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(filled_rect, radius, radius)
+        painter.end()
 
 
 class _PopupDragTitle(QLabel):
@@ -624,8 +675,27 @@ class ProcessingWorkbenchWidget(QWidget):
         graph_header.setContentsMargins(0, 0, 0, 0)
         graph_header.setSpacing(4)
         self.graph_header_label = QLabel("<b>Пайплайн обработки</b>", self.graph_header_widget)
-        graph_header.addWidget(self.graph_header_label, 1)
-        self.fit_graph_button = QToolButton(self)
+        graph_header.addWidget(self.graph_header_label)
+        if not self.embedded:
+            # In the standalone Workbench, keep the caption left and toolbar
+            # controls right. The embedded panel intentionally has no stretch
+            # before its controls, so they remain grouped at the left edge.
+            graph_header.addStretch(1)
+
+        self.embedded_restore_button = None
+        if self.embedded:
+            self.embedded_restore_button = QToolButton(self.graph_header_widget)
+            self.embedded_restore_button.setObjectName("processingPreviewRestoreButton")
+            self.embedded_restore_button.setAutoRaise(True)
+            self.embedded_restore_button.setToolTip("Вернуть вид до предпросмотра")
+            self.embedded_restore_button.setAccessibleName(
+                "Вернуть представление скана до предпросмотра этапа"
+            )
+            self.embedded_restore_button.setEnabled(False)
+            self.embedded_restore_button.clicked.connect(self._restore_preview)
+            graph_header.addWidget(self.embedded_restore_button)
+
+        self.fit_graph_button = QToolButton(self.graph_header_widget)
         self.fit_graph_button.setObjectName("processingGraphFitButton")
         self.fit_graph_button.setAutoRaise(True)
         self.fit_graph_button.setToolTip(
@@ -633,13 +703,13 @@ class ProcessingWorkbenchWidget(QWidget):
         )
         self.fit_graph_button.setAccessibleName("Вписать дерево обработки")
         graph_header.addWidget(self.fit_graph_button)
-        self.graph_scroll_button = QToolButton(self)
+
+        self.graph_scroll_button = QToolButton(self.graph_header_widget)
         self.graph_scroll_button.setObjectName("processingGraphScrollModeButton")
         self.graph_scroll_button.setAutoRaise(True)
         if self.embedded:
             # In ROI Explorer this is a two-way action: fit the complete DAG
-            # at the current zoom, or restore the safe compact viewport.  It is
-            # intentionally not a checkable proxy for scrollbar visibility.
+            # at the current zoom, or restore the safe compact viewport.
             self.graph_scroll_button.setCheckable(False)
             self.graph_scroll_button.setToolTip("Развернуть")
             self.graph_scroll_button.setAccessibleName("Развернуть дерево целиком")
@@ -651,6 +721,8 @@ class ProcessingWorkbenchWidget(QWidget):
             )
             self.graph_scroll_button.setAccessibleName("Переключить вертикальную прокрутку дерева")
         graph_header.addWidget(self.graph_scroll_button)
+        if self.embedded:
+            graph_header.addStretch(1)
         left_layout.addWidget(self.graph_header_widget)
         self._left_graph_layout = left_layout
 
@@ -809,7 +881,7 @@ class ProcessingWorkbenchWidget(QWidget):
         log_layout = QVBoxLayout(log_page)
         self.status_label = QLabel("Готово к работе")
         log_layout.addWidget(self.status_label)
-        self.progress = QProgressBar()
+        self.progress = _WorkflowProgressBar()
         self.progress.setObjectName("workflowProgressBar")
         self.progress.setStyleSheet("""
             QProgressBar#workflowProgressBar {
@@ -846,19 +918,6 @@ class ProcessingWorkbenchWidget(QWidget):
             self.tabs.hide()
             self.graph.setMinimumSize(280, 240)
             self.graph.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-
-            actions_top = QHBoxLayout()
-            actions_top.setContentsMargins(0, 2, 0, 0)
-            actions_top.setSpacing(4)
-            self.embedded_run_button = QPushButton("Запустить")
-            self.embedded_run_button.setToolTip("Выполнить выбранный ожидающий этап")
-            self.embedded_run_button.clicked.connect(self._run_selected)
-            self.embedded_restore_button = QPushButton("Исходный вид")
-            self.embedded_restore_button.setToolTip("Снять предпросмотр workflow и вернуть представление HDF5")
-            self.embedded_restore_button.clicked.connect(self._restore_preview)
-            actions_top.addWidget(self.embedded_run_button, 1)
-            actions_top.addWidget(self.embedded_restore_button, 1)
-            self._left_graph_layout.addLayout(actions_top)
 
             actions_bottom = QHBoxLayout()
             actions_bottom.setContentsMargins(0, 0, 0, 0)
@@ -1095,6 +1154,7 @@ class ProcessingWorkbenchWidget(QWidget):
     def apply_global_icon_size(self) -> None:
         """Reapply toolbar geometry after the host changes the global icon size."""
         for button in (
+            getattr(self, "embedded_restore_button", None),
             getattr(self, "fit_graph_button", None),
             getattr(self, "graph_scroll_button", None),
         ):
@@ -1123,12 +1183,23 @@ class ProcessingWorkbenchWidget(QWidget):
             target = "тёмную" if self._theme == "light" else "светлую"
             self.theme_button.setToolTip(f"Переключить Workbench на {target} тему")
             self.theme_button.setAccessibleName(f"Переключить Workbench на {target} тему")
-            for button, name in (
+            toolbar_icons = [
                 (self.fit_graph_button, "zoom_out_map.svg"),
-                (self.graph_scroll_button, "workflow_expand_vertical.svg" if self.embedded else "vertical_scroll.svg"),
-            ):
+                (
+                    self.graph_scroll_button,
+                    "workflow_expand_vertical.svg" if self.embedded else "vertical_scroll.svg",
+                ),
+            ]
+            if self.embedded_restore_button is not None:
+                toolbar_icons.insert(0, (self.embedded_restore_button, "workflow_return_scan.svg"))
+            for button, name in toolbar_icons:
                 button.setIcon(svg_icon(ICON_DIR / name, color=colors["text"], widget=button))
                 self._apply_graph_header_button_metrics(button)
+            if self.embedded_restore_button is not None:
+                self.embedded_restore_button.setToolTip("Вернуть вид до предпросмотра")
+                self.embedded_restore_button.setAccessibleName(
+                    "Вернуть представление скана до предпросмотра этапа"
+                )
             self.graph.setBackgroundBrush(self.graph.palette().color(QPalette.ColorRole.Base))
             self._style_matplotlib_figure(self.figure)
             self._style_matplotlib_figure(self.diagnostic_figure)
@@ -4193,8 +4264,10 @@ class ProcessingWorkbenchWidget(QWidget):
         else:
             self._sync_graph_scroll_button()
         if self.embedded:
-            self.embedded_run_button.setEnabled(not busy and runnable)
-            self.embedded_restore_button.setEnabled(not busy and self._preview_context is not None)
+            if self.embedded_restore_button is not None:
+                self.embedded_restore_button.setEnabled(
+                    not busy and self._preview_context is not None
+                )
             self.embedded_accept_button.setVisible(accept_enabled)
             self.embedded_reject_button.setVisible(accept_enabled)
             self.embedded_accept_button.setEnabled(not busy and accept_enabled)

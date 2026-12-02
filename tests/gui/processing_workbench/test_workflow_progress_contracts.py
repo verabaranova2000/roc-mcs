@@ -36,6 +36,9 @@ def test_indeterminate_mode_is_used_only_when_no_total_is_known():
     assert "self.progress.setRange(0, 0)" in method
     assert "Never manufacture a percentage" in method
     assert 'QProgressBar#workflowProgressBar::chunk' in source
+    assert "class _WorkflowProgressBar(QProgressBar):" in source
+    assert "painter.drawRoundedRect(filled_rect, radius, radius)" in source
+    assert "if minimum == 0 and maximum == 0:" in source
 
 
 def test_executor_and_registry_report_phase_names_without_inventing_totals():

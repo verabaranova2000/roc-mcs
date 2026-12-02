@@ -144,3 +144,39 @@ def test_embedded_processing_header_uses_plot_toolbar_style_without_duplicate_la
     assert '"Вписать" if self.embedded' in source
     assert 'tooltip = "Вернуть" if self.embedded' in source
     assert 'tooltip = "Развернуть" if self.embedded' in source
+
+
+
+def test_embedded_restore_action_is_an_icon_toolbutton_in_the_left_toolbar():
+    source = WORKBENCH.read_text(encoding="utf-8")
+    toolbar = _method(source, "    def _build_ui(self) -> None:", "    def _on_graph_scroll_mode_changed")
+    theme_method = _method(source, "    def _apply_theme(", "    def _style_matplotlib_figure")
+    controls = _method(source, "    def _update_controls(", "    def _save_project")
+    icon = ICONS / "workflow_return_scan.svg"
+
+    assert "self.embedded_restore_button = QToolButton(self.graph_header_widget)" in toolbar
+    assert "graph_header.addWidget(self.embedded_restore_button)" in toolbar
+    assert "self.embedded_restore_button.clicked.connect(self._restore_preview)" in toolbar
+    assert "graph_header.addStretch(1)" in toolbar
+    assert "self.embedded_run_button" not in source
+    assert "actions_top" not in toolbar
+    assert "workflow_return_scan.svg" in theme_method
+    assert 'setToolTip("Вернуть вид до предпросмотра")' in theme_method
+    assert "self.embedded_restore_button.setEnabled(" in controls
+    assert icon.is_file()
+    ET.parse(icon)
+
+
+def test_determinate_progress_is_painted_as_a_continuous_fraction():
+    source = WORKBENCH.read_text(encoding="utf-8")
+    start = source.index("class _WorkflowProgressBar(QProgressBar):")
+    end = source.index("\n\nclass _PopupDragTitle", start)
+    progress = source[start:end]
+
+    assert "if minimum == 0 and maximum == 0:" in progress
+    assert "super().paintEvent(event)" in progress
+    assert "QPainter(self)" in progress
+    assert "fraction = (float(self.value()) - minimum) / float(span)" in progress
+    assert "fill_width = int(round(rect.width() * fraction))" in progress
+    assert "painter.drawRoundedRect(filled_rect, radius, radius)" in progress
+    assert "self.progress = _WorkflowProgressBar()" in source

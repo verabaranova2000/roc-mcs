@@ -7,7 +7,7 @@ items, and the native list view keeps its selection/scrolling behavior.
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QSize
-from PyQt6.QtGui import QFont, QFontMetrics, QPalette, QPen
+from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -26,8 +26,10 @@ GROUP_NAME_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 class GroupedComboBoxDelegate(QStyledItemDelegate):
     """Paint framed headings and collapse their rows without replacing the model."""
 
-    HEADER_HEIGHT = 19
-    ITEM_MIN_HEIGHT = 21
+    # Compact but sufficiently tall to keep the disclosure glyph visually
+    # separate from the interrupted section frame.
+    HEADER_HEIGHT = 21
+    ITEM_MIN_HEIGHT = 19
     HORIZONTAL_INSET = 7
 
     def __init__(self, parent=None, *, collapsed_groups=()):
@@ -91,11 +93,11 @@ class GroupedComboBoxDelegate(QStyledItemDelegate):
             return QSize(max(size.width(), 120), self.HEADER_HEIGHT)
         if self._group_id(index) is not None:
             if self.is_group_collapsed(self._group_name(index)):
-                # A zero-height delegate hint removes the row from the popup's
-                # layout without filtering it out of the model or invalidating
-                # the selected item's stable userData.
-                return QSize(0, 0)
-            return QSize(size.width(), max(size.height() + 2, self.ITEM_MIN_HEIGHT))
+                # Keep the model row and its stable userData, but give it no
+                # layout area. Preserve the width: QSize(0, 0) can leave style
+                # artefacts in some QListView implementations.
+                return QSize(max(0, size.width()), 0)
+            return QSize(size.width(), max(size.height(), self.ITEM_MIN_HEIGHT))
         return size
 
     def paint(self, painter, option, index):  # noqa: N802 - Qt API
@@ -106,6 +108,12 @@ class GroupedComboBoxDelegate(QStyledItemDelegate):
         group_id = self._group_id(index)
         if group_id is None:
             super().paint(painter, option, index)
+            return
+
+        if self.is_group_collapsed(self._group_name(index)):
+            # Hidden rows must not ask the platform style to paint selection,
+            # focus or text into a zero-height rectangle. This is the source of
+            # the pale fragments seen below collapsed section captions.
             return
 
         item_option = QStyleOptionViewItem(option)
@@ -135,58 +143,90 @@ class GroupedComboBoxDelegate(QStyledItemDelegate):
         painter.restore()
 
     def _paint_group_header(self, painter, option, index) -> None:
+        """Draw a restrained section caption with a clean disclosure glyph.
+
+        The arrow sits inside the title gap, never on top of the frame line.
+        Collapsed sections are closed by one crisp bottom rule; expanded
+        sections continue their side rails through the item rows.
+        """
         rect = option.rect
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
         palette = option.palette
         base = palette.color(QPalette.ColorRole.Base)
-        border = palette.color(QPalette.ColorRole.Mid)
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        frame = palette.color(QPalette.ColorRole.Mid)
+        caption = palette.color(QPalette.ColorRole.PlaceholderText)
+        if not caption.isValid():
+            caption = palette.color(QPalette.ColorRole.Text)
+
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "").strip().upper()
         collapsed = self.is_group_collapsed(self._group_name(index))
 
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(rect, base)
+
         left = rect.left() + self.HORIZONTAL_INSET
         right = rect.right() - self.HORIZONTAL_INSET
-        line_y = rect.center().y()
+        bottom_y = rect.bottom() - 1
+        center_y = rect.center().y()
 
         font = QFont(option.font)
-        font.setBold(True)
-        font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
+        font.setBold(False)
+        font.setWeight(QFont.Weight.DemiBold)
+        base_size = float(font.pointSizeF())
+        if base_size > 0:
+            font.setPointSizeF(max(7.5, min(8.5, base_size - 0.5)))
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.35)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        label_width = metrics.horizontalAdvance(text) + 12
-        label_x = left + 17
-        label_rect = option.rect.__class__(
-            label_x, rect.top(), label_width, rect.height()
-        )
+        label_width = metrics.horizontalAdvance(text)
+        arrow_slot = 12
+        text_x = left + arrow_slot + 5
+        text_right = text_x + label_width
 
-        painter.setPen(QPen(border, 0.7))
-        painter.drawLine(left, line_y, label_x - 4, line_y)
-        painter.drawLine(label_x + label_width + 4, line_y, right, line_y)
-        painter.drawLine(left, line_y, left, rect.bottom())
-        painter.drawLine(right, line_y, right, rect.bottom())
+        frame.setAlpha(178)
+        painter.setPen(QPen(frame, 0.8, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.SquareCap, Qt.PenJoinStyle.MiterJoin))
+        # The upper rule is interrupted around both the arrow and title.
+        painter.drawLine(left, center_y, left + 2, center_y)
+        painter.drawLine(text_right + 7, center_y, right, center_y)
+        painter.drawLine(left, center_y, left, bottom_y)
+        painter.drawLine(right, center_y, right, bottom_y)
         if collapsed:
-            # A collapsed group has no item rows below its caption; close the
-            # frame at the caption baseline instead of leaving two short rails.
-            painter.drawLine(left, rect.bottom(), right, rect.bottom())
+            painter.drawLine(left, bottom_y, right, bottom_y)
+
+        # A compact disclosure chevron is drawn in its own quiet slot. It no
+        # longer intersects the frame line or resembles an accidental tick.
+        arrow_x = left + 8
+        arrow_y = center_y
+        arrow = QPainterPath()
+        if collapsed:
+            arrow.moveTo(arrow_x - 1.5, arrow_y - 2.4)
+            arrow.lineTo(arrow_x + 1.2, arrow_y)
+            arrow.lineTo(arrow_x - 1.5, arrow_y + 2.4)
+        else:
+            arrow.moveTo(arrow_x - 2.4, arrow_y - 1.2)
+            arrow.lineTo(arrow_x, arrow_y + 1.5)
+            arrow.lineTo(arrow_x + 2.4, arrow_y - 1.2)
+        painter.setPen(QPen(caption, 1.35, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(arrow)
+
+        # Opaque caption cover guarantees a clean interruption on all styles.
+        label_rect = rect.__class__(
+            text_x - 1, rect.top(), label_width + 3, rect.height()
+        )
         painter.fillRect(label_rect, base)
-        painter.setPen(palette.color(QPalette.ColorRole.Text))
+        painter.setPen(caption)
         painter.drawText(
             label_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             text,
         )
-
-        # Small disclosure chevron: down = expanded, right = collapsed.
-        cx = left + 7
-        cy = line_y
-        painter.setPen(QPen(palette.color(QPalette.ColorRole.Mid), 1.2))
-        if collapsed:
-            painter.drawLine(cx - 1, cy - 3, cx + 2, cy)
-            painter.drawLine(cx + 2, cy, cx - 1, cy + 3)
-        else:
-            painter.drawLine(cx - 3, cy - 1, cx, cy + 2)
-            painter.drawLine(cx, cy + 2, cx + 3, cy - 1)
         painter.restore()
+
 
 
 class _GroupHeaderToggleFilter(QObject):
