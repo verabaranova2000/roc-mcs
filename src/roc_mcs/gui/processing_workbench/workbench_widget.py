@@ -36,6 +36,7 @@ from roc_mcs.analysis.hkl_preview import load_hkl_identification_preview
 from roc_mcs.analysis.preview_context import load_node_preview_context
 from .graph_canvas import ProcessingGraphView
 from .peak_detection_preview import PeakDetectionPreview
+from .fit_center_window_preview import FitCenterWindowPreview
 from .branch_detection_preview import BranchDetectionPreview
 from .branch_size_histogram import BranchSizeHistogram
 from .theta_gate_sensitivity import ThetaGateSensitivityPlot
@@ -375,6 +376,73 @@ class _PeakPixelInputTask(QRunnable):
             self.signals.failed.emit(self.parent_id, traceback.format_exc())
 
 
+class _FitPixelInputTask(QRunnable):
+    """Load Fit's exact measured pixel trace and its upstream peak seeds."""
+
+    def __init__(
+        self, parent_id: str, history: WorkflowHistory, artifact_directory: str,
+        detector_x: float, detector_y: float, *, use_spike_mask: bool,
+    ):
+        super().__init__()
+        self.parent_id = str(parent_id)
+        self.history_snapshot = WorkflowHistory(list(history.nodes))
+        self.artifact_directory = str(artifact_directory)
+        self.detector_x = float(detector_x)
+        self.detector_y = float(detector_y)
+        self.use_spike_mask = bool(use_spike_mask)
+        self.signals = _WorkerSignals()
+
+    def run(self) -> None:
+        try:
+            from .fit_preview_data import build_fit_center_window_preview_data
+
+            history = self.history_snapshot
+            store = ArtifactStore(self.artifact_directory)
+            executor = WorkflowExecutor(history, store, default_registry())
+            scan_node = history.find_ancestor_output(self.parent_id, "scan")
+            peak_node = history.find_ancestor_output(self.parent_id, "peaks")
+            if scan_node is None or scan_node.status != NodeStatus.SUCCEEDED:
+                raise RuntimeError("В выбранной ветви не найден успешно завершённый Scan-вход")
+            if peak_node is None or peak_node.status != NodeStatus.SUCCEEDED:
+                raise RuntimeError("В выбранной ветви не найден успешно завершённый каталог peak_catalog")
+
+            scan_bundle = executor.load_output(scan_node, "scan")
+            peak_artifact_id = peak_node.output_refs.get("peaks")
+            if not peak_artifact_id:
+                raise RuntimeError("У этапа поиска пиков отсутствует ссылка на артефакт peaks")
+            peak_bundle = store.read_subset(
+                str(peak_artifact_id),
+                table_names=("peak_catalog",),
+                column_names_by_table={"peak_catalog": ("x", "y", "theta")},
+                missing_ok=False,
+                missing_columns_ok=False,
+            )
+            peak_grid = str(peak_bundle.metadata.get("grid_id", ""))
+            scan_grid = str(scan_bundle.metadata.get("grid_id", ""))
+            if not scan_grid or peak_grid != scan_grid:
+                raise RuntimeError("Каталог пиков и Scan относятся к разным spatial-grid")
+
+            spike_bundle = None
+            if self.use_spike_mask:
+                spike_node = history.find_ancestor_output(self.parent_id, "spikes")
+                if spike_node is not None and spike_node.status == NodeStatus.SUCCEEDED:
+                    spike_bundle = executor.load_output(spike_node, "spikes")
+
+            catalog = peak_bundle.tables.get("peak_catalog")
+            if catalog is None:
+                raise RuntimeError("В артефакте peaks отсутствует таблица peak_catalog")
+            payload = build_fit_center_window_preview_data(
+                scan_bundle, catalog, spike_bundle,
+                self.detector_x, self.detector_y,
+                use_spike_mask=self.use_spike_mask,
+                peak_grid_id=peak_grid,
+            )
+            payload["peak_grid_id"] = peak_grid
+            self.signals.succeeded.emit(self.parent_id, payload)
+        except Exception:
+            self.signals.failed.emit(self.parent_id, traceback.format_exc())
+
+
 def _read_branch_position_catalog(artifact_store: ArtifactStore, artifact_id: str, parent_operation: str):
     """Read only the peak tables/columns required for branch diagnostics."""
     from roc_mcs.peaks.branches import fitted_peak_positions
@@ -589,6 +657,7 @@ class ProcessingWorkbenchWidget(QWidget):
         self._hkl_preview_tasks: dict[str, _HklResultPreviewTask] = {}
         self._hkl_preview_cache: dict[str, Any] = {}
         self._active_peak_input_task: _PeakPixelInputTask | None = None
+        self._active_fit_input_task: _FitPixelInputTask | None = None
         self._active_branch_stats_task: _BranchStatsTask | None = None
         self._active_branch_size_task: _BranchSizeTask | None = None
         self._branch_gate_values: dict[str, float] = {}
@@ -610,12 +679,16 @@ class ProcessingWorkbenchWidget(QWidget):
         self._active_branch_stats_parent_id: str | None = None
         self._pending_peak_pixel_coordinates: tuple[float, float] | None = None
         self._discard_active_peak_input = False
+        self._pending_fit_pixel_coordinates: tuple[float, float] | None = None
+        self._last_fit_pixel_coordinates: tuple[float, float] | None = None
+        self._discard_active_fit_input = False
         self._preview_context: dict[str, Any] | None = None
         self._map_click_connection = None
         self._branch_parent_id: str | None = None
         self._active_stage_popup: _StageConfigurationPopup | None = None
         self._active_stage_operation: str | None = None
         self._pending_peak_map_parent_id: str | None = None
+        self._pending_fit_map_parent_id: str | None = None
         self._theme = resolve_theme(parent if parent is not None else self)
         self._applying_theme = False
         self._auto_fit_graph_height = False
@@ -1303,18 +1376,25 @@ class ProcessingWorkbenchWidget(QWidget):
             "Список первоначально загружается из настроек приложения."
         )
         layout.addRow("Битые пиксели (x,y):", pixels)
-        hint = QLabel(
-            "Исходные counts и ROC сохраняются без изменения; заданные пиксели "
-            "получают valid=False и отображаются как ‘нет данных’, а не как нулевая линия. "
-            "Исключённые значения не участвуют в pooling-вкладе, spike-background, "
-            "соседних peak-оценках и Fit. Этап обязателен первым в каждой ветви "
-            "и выполняется на исходной detector-grid "
-            "до pooling. Если список пуст, это явно фиксирует, что для данного скана "
-            "исключения не применяются."
+        information_text = (
+            "КООРДИНАТЫ И СЕТКА\n\n"
+            "Указывайте координаты x,y исходной detector-grid с нумерацией от нуля. "
+            "Этот список загружается из настроек приложения и применяется к текущему скану.\n\n"
+            "СОХРАННОСТЬ ИЗМЕРЕНИЙ\n\n"
+            "Исходные измеренные counts и ROC не перезаписываются и не заменяются нулями. "
+            "Для перечисленных точек формируется valid=False: на картах они трактуются "
+            "как недоступные данные, а не как нулевая интенсивность.\n\n"
+            "ВЛИЯНИЕ НА АНАЛИЗ\n\n"
+            "Исключённые значения не участвуют во вкладе pooling, оценке spike-background, "
+            "оценках соседних peak и Fit. Этап должен быть первым в каждой ветви workflow "
+            "и выполняется на исходной detector-grid до pooling.\n\n"
+            "ПУСТОЙ СПИСОК\n\n"
+            "Пустой список — явное подтверждение, что для этого скана исключения не "
+            "применяются; это не пропущенная настройка."
         )
-        hint.setWordWrap(True)
-        layout.addRow("", hint)
-        self._forms["preprocess.detector_bad_pixels"].update(pixels=pixels)
+        self._forms["preprocess.detector_bad_pixels"].update(
+            pixels=pixels, information_text=information_text
+        )
 
     def _build_pool_form(self) -> None:
         """Build the compact stage form while keeping one canonical parameter set."""
@@ -1326,7 +1406,7 @@ class ProcessingWorkbenchWidget(QWidget):
         size = self._int_spin(1, 101, 5, 2)
         stride = self._int_spin(1, 101, 1, 1)
         for control in (size, stride):
-            control.setFixedSize(48, 21)
+            control.setFixedSize(44, 19)
             control.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             control.setAlignment(Qt.AlignmentFlag.AlignCenter)
             control.setKeyboardTracking(False)
@@ -1334,7 +1414,7 @@ class ProcessingWorkbenchWidget(QWidget):
         stride.setToolTip("Шаг смещения соседних пространственных окон в пикселях.")
 
         preview = QLabel()
-        preview.setFixedSize(82, 62)
+        preview.setFixedSize(88, 66)
         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview.setAccessibleName("Геометрия окна pooling и шага")
         preview.setToolTip(
@@ -1346,13 +1426,14 @@ class ProcessingWorkbenchWidget(QWidget):
 
         content = QWidget()
         content.setObjectName("compactSpatialPoolingForm")
+        content.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         row = QHBoxLayout(content)
-        row.setContentsMargins(2, 1, 2, 1)
-        row.setSpacing(9)
+        row.setContentsMargins(7, 5, 7, 5)
+        row.setSpacing(7)
         fields = QGridLayout()
         fields.setContentsMargins(0, 0, 0, 0)
-        fields.setHorizontalSpacing(6)
-        fields.setVerticalSpacing(4)
+        fields.setHorizontalSpacing(5)
+        fields.setVerticalSpacing(3)
         window_label = QLabel("Окно")
         stride_label = QLabel("Шаг")
         for label in (window_label, stride_label):
@@ -1361,7 +1442,7 @@ class ProcessingWorkbenchWidget(QWidget):
         fields.addWidget(size, 0, 1)
         fields.addWidget(stride_label, 1, 0)
         fields.addWidget(stride, 1, 1)
-        note = QLabel("Σ counts · θ без агрегации")
+        note = QLabel("Σ counts · θ без изменений")
         note.setObjectName("poolingCompactNote")
         note.setToolTip(
             "Counts суммируются только по пространственным X/Y. Ось θ сохраняется "
@@ -1369,9 +1450,10 @@ class ProcessingWorkbenchWidget(QWidget):
             "из научного анализа."
         )
         fields.addWidget(note, 2, 0, 1, 2)
-        row.addLayout(fields, 1)
+        row.addLayout(fields, 0)
         row.addWidget(preview, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addRow(content)
+        layout.setAlignment(content, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         refresh_preview = lambda *_: preview.setPixmap(
             pooling_preview_pixmap(size.value(), stride.value(), self.palette())
@@ -1379,7 +1461,8 @@ class ProcessingWorkbenchWidget(QWidget):
         size.valueChanged.connect(refresh_preview)
         stride.valueChanged.connect(refresh_preview)
         self._forms["preprocess.pool"].update(
-            size=size, stride=stride, preview=preview, compact_content=content
+            size=size, stride=stride, preview=preview, compact_content=content,
+            compact_fields=fields,
         )
 
     def _build_spike_form(self) -> None:
@@ -1637,6 +1720,13 @@ class ProcessingWorkbenchWidget(QWidget):
         else:
             backend.setCurrentIndex(-1)
         center = self._float_spin(0.01, 10000.0, 40.0, 2)
+        center.setSuffix(" arcsec")
+        center.setSingleStep(1.0)
+        center.setToolTip(
+            "Полуширина допустимого диапазона центра θ₀: для каждого seed "
+            "θ₀ ∈ [θ_detected − center_window, θ_detected + center_window]. "
+            "Границы обрезаются фактическим диапазоном θ. Это не полная ширина окна."
+        )
         batch = self._int_spin(1, 4096, 128)
         max_iter = self._int_spin(10, 10000, 200)
         background = QCheckBox("Добавлять фоновую компоненту")
@@ -1650,18 +1740,78 @@ class ProcessingWorkbenchWidget(QWidget):
         )
         shift = QCheckBox("Разрешить смещение центра")
         shift.setChecked(True)
+
+        preview = FitCenterWindowPreview()
+        preview_row = QWidget()
+        preview_row_layout = QHBoxLayout(preview_row)
+        preview_row_layout.setContentsMargins(0, 1, 0, 1)
+        preview_row_layout.setSpacing(0)
+        preview_row_layout.addWidget(preview, 1)
+        pick_button = QToolButton(preview)
+        pick_button.setObjectName("fitPreviewPixelPickButton")
+        pick_button.setCheckable(True)
+        pick_button.setAutoRaise(True)
+        pick_button.setFixedSize(19, 19)
+        pick_button.setIcon(svg_icon(ICON_DIR / "roi_point.svg", widget=pick_button))
+        pick_button.setIconSize(QSize(13, 13))
+        pick_button.setStyleSheet(
+            "QToolButton#fitPreviewPixelPickButton { border:1px solid palette(mid); "
+            "border-radius:3px; padding:0; background:palette(window); } "
+            "QToolButton#fitPreviewPixelPickButton:hover { border-color:palette(highlight); } "
+            "QToolButton#fitPreviewPixelPickButton:checked { "
+            "background:palette(highlight); border-color:palette(highlight); }"
+        )
+        pick_button.setToolTip(
+            "ВЫКЛ.: синтетическая ROC. ВКЛ.: выбрать detector-пиксель на 2D-карте "
+            "и показать его измеренную ROC вместе с seed из peak_catalog."
+        )
+        pick_button.setAccessibleName("Выбор реальной ROC для иллюстрации окна центра Fit")
+        pick_button.setEnabled(self.embedded)
+        if not self.embedded:
+            pick_button.setToolTip(
+                "Выбор пикселя доступен при открытии Workbench внутри ROI Explorer."
+            )
+        preview.set_pixel_pick_button(pick_button)
+
         layout.addRow("Модель:", model)
         layout.addRow("Backend:", backend)
-        layout.addRow("Окно центра θ:", center)
+        layout.addRow("Полуширина окна центра θ₀:", center)
+        layout.addRow(preview_row)
         layout.addRow("Batch size (JAX):", batch)
         layout.addRow("Максимум итераций (JAX):", max_iter)
         layout.addRow("", background)
         layout.addRow("", use_spikes)
         layout.addRow("", shift)
+
+        def refresh_fit_preview(*_args) -> None:
+            preview.set_center_window(center.value())
+            preview.set_center_shift_enabled(shift.isChecked())
+            center.setEnabled(shift.isChecked())
+
+        def on_fit_pixel_pick_toggled(checked: bool) -> None:
+            pick_button.setToolTip(
+                "Режим выбора активен: щёлкайте по 2D-карте, чтобы сменить реальную ROC."
+                if checked else
+                "Сейчас показана синтетическая ROC. Нажмите, чтобы выбрать реальный пиксель."
+            )
+            self._request_fit_pixel_pick(checked)
+
+        def on_fit_spike_mask_changed(_checked: bool) -> None:
+            # The curve itself remains measured counts; this option changes only
+            # which θ samples are marked valid, matching fit.scan exactly.
+            if pick_button.isChecked() and preview.has_real_input:
+                self._reload_fit_pixel_preview_for_mask()
+
+        center.valueChanged.connect(refresh_fit_preview)
+        shift.toggled.connect(refresh_fit_preview)
+        use_spikes.toggled.connect(on_fit_spike_mask_changed)
+        pick_button.toggled.connect(on_fit_pixel_pick_toggled)
+        refresh_fit_preview()
         self._forms["fit.scan"].update(
             model=model, backend=backend, center_window=center, batch_size=batch,
             solver_max_iter=max_iter, add_background=background,
             use_spike_mask=use_spikes, allow_center_shift=shift,
+            preview=preview, pick_button=pick_button,
         )
         model.currentTextChanged.connect(self._update_fit_backend_options)
         backend.currentIndexChanged.connect(self._update_fit_backend_controls)
@@ -3021,7 +3171,9 @@ class ProcessingWorkbenchWidget(QWidget):
         spec = self.registry.get(operation_id)
         page = form_info["page"]
         is_hkl_stage = operation_id == "theory.identify_hkl"
+        is_bad_pixel_stage = operation_id == "preprocess.detector_bad_pixels"
         is_pooling_stage = operation_id == "preprocess.pool"
+        has_stage_info = is_hkl_stage or is_bad_pixel_stage
         popup = _StageConfigurationPopup(self)
         popup.setObjectName("processingStagePopup")
         root = QVBoxLayout(popup)
@@ -3054,16 +3206,31 @@ class ProcessingWorkbenchWidget(QWidget):
             "Перетащите за эту строку, чтобы переместить окно"
         )
         header.addWidget(title, 1)
-        if is_hkl_stage:
+        info_button = None
+        if has_stage_info:
             info_button = QToolButton(popup)
             info_button.setObjectName("processingStageInfoButton")
             info_button.setAutoRaise(False)
             info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            info_button.setFixedSize(24, 24)
-            info_button.setIconSize(QSize(16, 16))
-            info_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            info_button.setToolTip("Методика HKL, смысл ранжирования и доступность библиотек")
-            info_button.setAccessibleName("Справка по теоретической идентификации HKL")
+            info_button.setFixedSize(20, 20)
+            info_button.setIconSize(QSize(13, 13))
+            # Help is a mouse/keyboard-accessible secondary action, but it must
+            # not receive the initial dialog focus or look pressed on open.
+            info_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            if is_hkl_stage:
+                info_button.setToolTip(
+                    "Методика HKL, смысл ранжирования и доступность библиотек"
+                )
+                info_button.setAccessibleName(
+                    "Справка по теоретической идентификации HKL"
+                )
+            else:
+                info_button.setToolTip(
+                    "Что исключается, как трактуются counts и как влияет этап"
+                )
+                info_button.setAccessibleName(
+                    "Справка по исключению битых пикселей"
+                )
             header.addWidget(info_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         close_button = QToolButton(popup)
@@ -3098,7 +3265,7 @@ class ProcessingWorkbenchWidget(QWidget):
         page.setEnabled(existing_node_id is None)
         original_control_metrics = []
         original_layout_metrics = None
-        if is_hkl_stage:
+        if is_hkl_stage or is_bad_pixel_stage:
             for control_type in (QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit):
                 for control in page.findChildren(control_type):
                     symbols = (
@@ -3109,7 +3276,7 @@ class ProcessingWorkbenchWidget(QWidget):
                         control, control.minimumHeight(), control.maximumHeight(),
                         control.minimumWidth(), symbols,
                     ))
-        if is_hkl_stage or is_pooling_stage:
+        if is_hkl_stage or is_pooling_stage or is_bad_pixel_stage:
             original_layout = form_info.get("layout")
             if original_layout is not None:
                 margins = original_layout.contentsMargins()
@@ -3156,11 +3323,11 @@ class ProcessingWorkbenchWidget(QWidget):
                     operation_id == "peaks.detect"
                     and isinstance(field, QAbstractSpinBox)
                 )
-                compact_hkl_control = is_hkl_stage
-                field.setMinimumHeight(18 if compact_peak_control or compact_hkl_control else 21)
-                field.setMaximumHeight(21 if compact_peak_control or compact_hkl_control else 25)
+                compact_stage_control = is_hkl_stage or is_bad_pixel_stage
+                field.setMinimumHeight(18 if compact_peak_control or compact_stage_control else 21)
+                field.setMaximumHeight(21 if compact_peak_control or compact_stage_control else 25)
                 if (
-                    (compact_peak_control or compact_hkl_control)
+                    (compact_peak_control or compact_stage_control)
                     and isinstance(field, QAbstractSpinBox)
                 ):
                     field.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
@@ -3175,10 +3342,24 @@ class ProcessingWorkbenchWidget(QWidget):
             compact_peak_form = operation_id == "peaks.detect"
             compact_hkl_form = is_hkl_stage
             compact_pool_form = is_pooling_stage
-            margin = 2 if (compact_peak_form or compact_hkl_form or compact_pool_form) else 4
+            compact_bad_pixel_form = is_bad_pixel_stage
+            margin = 2 if (
+                compact_peak_form or compact_hkl_form or compact_pool_form
+                or compact_bad_pixel_form
+            ) else 4
             page_layout.setContentsMargins(margin, margin, margin, margin)
-            page_layout.setVerticalSpacing(0 if compact_pool_form else (2 if compact_hkl_form else (3 if compact_peak_form else 5)))
-            page_layout.setHorizontalSpacing(0 if compact_pool_form else (6 if compact_hkl_form else (7 if compact_peak_form else 8)))
+            page_layout.setVerticalSpacing(
+                0 if compact_pool_form else (
+                    2 if compact_hkl_form or compact_bad_pixel_form
+                    else (3 if compact_peak_form else 5)
+                )
+            )
+            page_layout.setHorizontalSpacing(
+                0 if compact_pool_form else (
+                    6 if compact_hkl_form or compact_bad_pixel_form
+                    else (7 if compact_peak_form else 8)
+                )
+            )
         root.addWidget(scroll, 1)
 
         footer = QHBoxLayout()
@@ -3198,29 +3379,25 @@ class ProcessingWorkbenchWidget(QWidget):
             reset_button.setAccessibleName("Сбросить параметры поиска пиков")
             reset_button.clicked.connect(form_info["reset_parameters"])
             footer.addWidget(reset_button)
-        cancel_button = QPushButton("Отмена", popup)
-        if is_pooling_stage:
-            run_button = QToolButton(popup)
-            run_button.setObjectName("processingStageRunButton")
-            run_button.setAutoRaise(True)
-            run_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            run_button.setFixedSize(26, 26)
-            run_button.setToolTip("Создать и запустить пространственный pooling")
-            run_button.setAccessibleName("Создать и запустить пространственный pooling")
-        else:
-            run_button = QPushButton("Создать и запустить", popup)
-            run_button.setMinimumHeight(24)
-            run_button.setDefault(True)
+        # One consistent icon-only action across stage dialogs. Closing the
+        # popup already means "leave without applying", so a second Cancel
+        # control would duplicate the title-bar × action.
+        run_button = QToolButton(popup)
+        run_button.setObjectName("processingStageRunButton")
+        run_button.setAutoRaise(True)
+        run_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        run_button.setToolTip(f"Создать и запустить: {spec.label}")
+        run_button.setAccessibleName(f"Создать и запустить этап: {spec.label}")
         popup._stage_run_button = run_button
-        popup._stage_cancel_button = cancel_button
-        cancel_button.setMinimumHeight(24)
-        footer.addWidget(cancel_button)
         footer.addWidget(run_button)
         root.addLayout(footer)
 
         apply_popup_theme(popup, self._theme)
         apply_widget_palette(popup, self._theme)
-        compact_form = operation_id in {"peaks.detect", "theory.identify_hkl", "preprocess.pool"}
+        compact_form = operation_id in {
+            "peaks.detect", "theory.identify_hkl", "preprocess.pool",
+            "preprocess.detector_bad_pixels",
+        }
         spin_min_height = 18 if compact_form else 21
         spin_max_height = 21 if compact_form else 25
         popup_colors = theme_colors(self._theme)
@@ -3244,24 +3421,30 @@ class ProcessingWorkbenchWidget(QWidget):
             "min-width:22px; max-width:30px; min-height:22px; max-height:30px; "
             "padding:0; margin:0; border:1px solid transparent; border-radius:3px; "
             "background:transparent; }"
-            "QToolButton#processingStageInfoButton { min-width:24px; max-width:24px; "
-            "min-height:24px; max-height:24px; padding:0; margin:0; "
-            "border:1px solid palette(mid); border-radius:3px; background:palette(button); }"
-            "QToolButton#processingStageCloseButton:hover, QToolButton#processingStageInfoButton:hover, "
-            "QToolButton#processingStageRunButton:hover { background:palette(midlight); border-color:palette(mid); }"
+            "QToolButton#processingStageInfoButton { min-width:20px; max-width:20px; "
+            "min-height:20px; max-height:20px; padding:0; margin:0; "
+            "border:1px solid transparent; border-radius:4px; background:transparent; }"
+            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover, "
+            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:pressed, "
+            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:focus { "
+            "background:transparent; border-color:transparent; outline:0; }"
+            "QToolButton#processingStageCloseButton:hover, "
+            "QToolButton#processingStageRunButton:hover { "
+            "background:palette(midlight); border-color:palette(mid); }"
             "QWidget#compactSpatialPoolingForm QLabel { font-size:9px; }"
             "QLabel#poolingCompactNote { color:palette(placeholderText); font-size:8px; }"
         )
-        if is_hkl_stage:
-            # The supplied project already contains info_circle_icon.svg.  Use
-            # its theme-recoloured form and retain a Qt-native fallback so an
-            # optional/missing SVG can never prevent the stage dialog opening.
+        if has_stage_info and info_button is not None:
+            # Share the repository's existing info glyph between HKL and bad
+            # pixels. The unframed control remains visually neutral in every
+            # pointer/focus state; a theme-aware Qt fallback keeps the popup usable if the SVG is
+            # unavailable.
             try:
                 info_icon = svg_icon(
                     ICON_DIR / "info_circle_icon.svg",
                     widget=info_button,
-                    size=16,
-                    color=info_button.palette().color(QPalette.ColorRole.WindowText),
+                    size=13,
+                    color=info_button.palette().color(QPalette.ColorRole.PlaceholderText),
                 )
             except (OSError, ValueError):
                 info_icon = info_button.style().standardIcon(
@@ -3272,16 +3455,20 @@ class ProcessingWorkbenchWidget(QWidget):
                 info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             else:
                 info_button.setIcon(info_icon)
-            info_button.setIconSize(QSize(16, 16))
+            info_button.setIconSize(QSize(13, 13))
 
-            def show_hkl_help(_checked: bool = False) -> None:
+            def show_stage_help(_checked: bool = False) -> None:
                 help_dialog = QMessageBox(popup)
-                help_dialog.setWindowTitle("Справка · теоретическая идентификация HKL")
+                help_dialog.setWindowTitle(
+                    "Справка · теоретическая идентификация HKL"
+                    if is_hkl_stage else
+                    "Справка · исключение битых пикселей"
+                )
                 help_dialog.setIcon(QMessageBox.Icon.Information)
                 help_dialog.setTextFormat(Qt.TextFormat.PlainText)
                 help_dialog.setText(
                     str(form_info.get("information_text", "")).strip()
-                    or "Справочная информация для этапа HKL не задана."
+                    or "Справочная информация для этапа не задана."
                 )
                 help_dialog.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
@@ -3291,7 +3478,7 @@ class ProcessingWorkbenchWidget(QWidget):
                 apply_widget_palette(help_dialog, self._theme)
                 help_dialog.exec()
 
-            info_button.clicked.connect(show_hkl_help)
+            info_button.clicked.connect(show_stage_help)
 
         # A standard Qt title-bar close glyph is independent of optional SVG
         # files and is centered by QToolButton using the active platform style.
@@ -3305,10 +3492,11 @@ class ProcessingWorkbenchWidget(QWidget):
         else:
             close_button.setIcon(close_icon)
             close_button.setIconSize(QSize(13, 13))
-        if is_pooling_stage:
-            run_icon_size = self._global_icon_size()
-            run_button.setIcon(svg_icon(ICON_DIR / "run_icon.svg", widget=run_button, size=run_icon_size))
-            self._apply_graph_header_button_metrics(run_button)
+        run_icon_size = self._global_icon_size()
+        run_button.setIcon(svg_icon(
+            ICON_DIR / "run_icon.svg", widget=run_button, size=run_icon_size
+        ))
+        self._apply_graph_header_button_metrics(run_button)
 
         # A bounded, adaptive height keeps all controls reachable on smaller
         # displays. The form itself scrolls vertically rather than being clipped.
@@ -3318,28 +3506,42 @@ class ProcessingWorkbenchWidget(QWidget):
         if is_hkl_stage:
             popup_width = min(640, max(320, available.width() - 16))
         elif is_pooling_stage:
-            popup_width = min(310, max(240, available.width() - 16))
+            pooling_content = form_info.get("compact_content")
+            content_width = (
+                int(pooling_content.sizeHint().width())
+                if pooling_content is not None else int(page.sizeHint().width())
+            )
+            available_width = max(200, int(available.width()) - 16)
+            popup_width = min(max(230, content_width + 28), available_width)
+        elif is_bad_pixel_stage:
+            popup_width = min(390, max(300, available.width() - 16))
         else:
             popup_width = max(340, min(440, available.width() - 16))
         popup.setFixedWidth(popup_width)
-        if is_pooling_stage:
+        if is_pooling_stage or is_bad_pixel_stage:
             # This form is a single compact parameter strip; do not reserve a
             # generic dialog-sized viewport around it.
-            content_height = max(66, int(page.sizeHint().height()) + 6)
+            content_height = max(
+                48 if is_bad_pixel_stage else 66,
+                int(page.sizeHint().height()) + (4 if is_bad_pixel_stage else 6),
+            )
         else:
             content_height = max(140, (stage_content.sizeHint().height() if stage_content is not None else page.sizeHint().height()) + 8)
         max_popup_height = max(190, int(available.height() * (0.89 if is_hkl_stage else 0.82)))
-        desired_height = min(content_height + (62 if is_pooling_stage else 78), max_popup_height)
+        desired_height = min(
+            content_height + (54 if is_bad_pixel_stage else (62 if is_pooling_stage else 78)),
+            max_popup_height,
+        )
         if is_hkl_stage:
             # Keep the existing 640 px width cap intact; only give the result
             # panel a materially taller vertical viewport.
             desired_height = max(min(390, max_popup_height), desired_height)
         popup.setMaximumHeight(max_popup_height)
-        minimum_scroll_height = content_height if is_pooling_stage else 115
+        minimum_scroll_height = content_height if (is_pooling_stage or is_bad_pixel_stage) else 115
         scroll.setMinimumHeight(
             min(max(minimum_scroll_height, content_height), max(minimum_scroll_height, desired_height - 82))
         )
-        if is_pooling_stage:
+        if is_pooling_stage or is_bad_pixel_stage:
             scroll.setMaximumHeight(content_height)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         popup.resize(popup_width, desired_height)
@@ -3376,9 +3578,9 @@ class ProcessingWorkbenchWidget(QWidget):
             page.setParent(self.form_stack)
             page.setEnabled(True)
             page.setMinimumWidth(original_page_minimum_width)
-            if is_hkl_stage:
+            if is_hkl_stage or is_bad_pixel_stage:
                 temporary_model_index = getattr(popup, "_stage_temporary_model_item_index", None)
-                if temporary_model_index is not None:
+                if is_hkl_stage and temporary_model_index is not None:
                     form_info["crystal_model_id"].removeItem(temporary_model_index)
                     popup._stage_temporary_model_item_index = None
                 for control, minimum_height, maximum_height, minimum_width, symbols in original_control_metrics:
@@ -3387,7 +3589,9 @@ class ProcessingWorkbenchWidget(QWidget):
                     control.setMinimumWidth(minimum_width)
                     if symbols is not None:
                         control.setButtonSymbols(symbols)
-            if (is_hkl_stage or is_pooling_stage) and page_layout is not None and original_layout_metrics is not None:
+            if (
+                is_hkl_stage or is_pooling_stage or is_bad_pixel_stage
+            ) and page_layout is not None and original_layout_metrics is not None:
                 left, top, right, bottom, vertical, horizontal = original_layout_metrics
                 page_layout.setContentsMargins(left, top, right, bottom)
                 page_layout.setVerticalSpacing(vertical)
@@ -3405,6 +3609,18 @@ class ProcessingWorkbenchWidget(QWidget):
                 self._pending_peak_pixel_coordinates = None
                 if self._active_peak_input_task is not None:
                     self._discard_active_peak_input = True
+                pick_button = form_info.get("pick_button")
+                if pick_button is not None:
+                    was_blocked = pick_button.blockSignals(True)
+                    pick_button.setChecked(False)
+                    pick_button.blockSignals(was_blocked)
+                self.pixel_pick_mode_requested.emit(False, parent_id, False)
+            elif operation_id == "fit.scan":
+                self._pending_fit_map_parent_id = None
+                self._pending_fit_pixel_coordinates = None
+                self._last_fit_pixel_coordinates = None
+                if self._active_fit_input_task is not None:
+                    self._discard_active_fit_input = True
                 pick_button = form_info.get("pick_button")
                 if pick_button is not None:
                     was_blocked = pick_button.blockSignals(True)
@@ -3436,12 +3652,10 @@ class ProcessingWorkbenchWidget(QWidget):
             form_info["crystal_thickness_m"].setValue(float(saved_parameters.get("crystal_thickness_m", 1e-5)))
             page.setEnabled(False)
             run_button.hide()
-            cancel_button.setText("Закрыть")
             if hkl_status is not None:
                 hkl_status.setText("Загрузка сохранённого HKL-артефакта…")
 
         popup.about_to_close.connect(restore_page)
-        cancel_button.clicked.connect(popup.close)
 
         def validate_create_and_run() -> None:
             try:
@@ -3457,8 +3671,7 @@ class ProcessingWorkbenchWidget(QWidget):
                     if page is not None:
                         page.setEnabled(False)
                     run_button.setEnabled(False)
-                    run_button.setText("Выполняется…")
-                    cancel_button.setText("Закрыть")
+                    run_button.setToolTip("Выполняется теоретический расчёт HKL…")
                     node_id = self._create_stage_candidate(
                         parent_id, operation_id, parameters, run_immediately=True
                     )
@@ -3479,7 +3692,7 @@ class ProcessingWorkbenchWidget(QWidget):
                     if page is not None:
                         page.setEnabled(True)
                     run_button.setEnabled(True)
-                    run_button.setText("Создать и запустить")
+                    run_button.setToolTip("Повторить запуск теоретической идентификации HKL")
                     if hkl_status is not None:
                         hkl_status.setText(f"Не удалось запустить этап: {exc}")
                 else:
@@ -3487,6 +3700,8 @@ class ProcessingWorkbenchWidget(QWidget):
 
         run_button.clicked.connect(validate_create_and_run)
         popup.show()
+        if info_button is not None:
+            QTimer.singleShot(0, info_button.clearFocus)
         if is_hkl_stage:
             # QStackedWidget::removeWidget hides pages. Repair parent/layout if
             # necessary and re-activate visibility after Qt completes the
@@ -3518,6 +3733,13 @@ class ProcessingWorkbenchWidget(QWidget):
             if preview is not None:
                 preview.clear_real_input()
             self._ensure_peak_parent_preview(parent_id)
+        elif operation_id == "fit.scan":
+            preview = form_info.get("preview")
+            if preview is not None:
+                preview.clear_real_input()
+            self._pending_fit_pixel_coordinates = None
+            self._last_fit_pixel_coordinates = None
+            self._ensure_fit_parent_preview(parent_id)
         elif operation_id == "peaks.branches":
             self._request_branch_stats(parent_id)
 
@@ -3541,6 +3763,29 @@ class ProcessingWorkbenchWidget(QWidget):
             )
             return
         self._pending_peak_map_parent_id = parent_id
+        if self._active_preview_task is None:
+            self._start_preview_for_node(parent_id, switch_tab=False, show_error_dialog=False)
+
+    def _ensure_fit_parent_preview(self, parent_id: str) -> None:
+        """Ensure the host map is the measured Scan input used by Fit."""
+        form_info = self._forms.get("fit.scan", {})
+        pick_button = form_info.get("pick_button")
+        if pick_button is None or not self.embedded:
+            return
+        pick_button.setEnabled(False)
+        pick_button.setToolTip("Подготавливается 2D-карта входной ветви Fit…")
+        current_node = None
+        if self._preview_context is not None:
+            current_node = self._preview_context.get("node")
+        if current_node is not None and current_node.id == parent_id:
+            self._pending_fit_map_parent_id = None
+            pick_button.setEnabled(True)
+            pick_button.setToolTip(
+                "Выбрать detector-пиксель на 2D-карте и показать измеренную ROC "
+                "вместе с seed центра из peak_catalog."
+            )
+            return
+        self._pending_fit_map_parent_id = parent_id
         if self._active_preview_task is None:
             self._start_preview_for_node(parent_id, switch_tab=False, show_error_dialog=False)
 
@@ -3573,13 +3818,18 @@ class ProcessingWorkbenchWidget(QWidget):
         self.pixel_pick_mode_requested.emit(bool(enabled), parent_id, use_interpolated)
 
     def cancel_peak_pixel_pick_mode(self) -> None:
-        """Uncheck the map-picker control after a host-side cancellation."""
-        button = self._forms.get("peaks.detect", {}).get("pick_button")
+        """Uncheck the active map-picker control after a host-side cancellation."""
+        operation_id = self._active_stage_operation
+        form_id = "fit.scan" if operation_id == "fit.scan" else "peaks.detect"
+        button = self._forms.get(form_id, {}).get("pick_button")
         if button is not None and button.isChecked():
             button.setChecked(False)
 
     def set_peak_preview_pixel(self, detector_x: float, detector_y: float) -> None:
-        """Queue the latest selected pixel from the exact input of this branch."""
+        """Route map picks to the active scientific-preview control."""
+        if self._active_stage_operation == "fit.scan":
+            self.set_fit_preview_pixel(detector_x, detector_y)
+            return
         if self._active_stage_popup is None or self._active_stage_operation != "peaks.detect":
             return
         pick_button = self._forms.get("peaks.detect", {}).get("pick_button")
@@ -3691,6 +3941,163 @@ class ProcessingWorkbenchWidget(QWidget):
         self.status_label.setText("Не удалось загрузить реальную ROC выбранного пикселя")
         self._log(error)
 
+    def _request_fit_pixel_pick(self, enabled: bool) -> None:
+        """Enable/disable map selection for the Fit centre-window illustration."""
+        parent_id = self._branch_parent_id or ""
+        form_info = self._forms.get("fit.scan", {})
+        button = form_info.get("pick_button")
+        if enabled:
+            if not self.embedded or self._active_stage_operation != "fit.scan":
+                if button is not None:
+                    button.setChecked(False)
+                return
+            if self._pending_fit_map_parent_id is not None:
+                self.status_label.setText(
+                    "Подождите, пока обновится входная 2D-карта для Fit"
+                )
+                if button is not None:
+                    button.setChecked(False)
+                return
+        if not enabled:
+            self._pending_fit_pixel_coordinates = None
+            if self._active_fit_input_task is not None:
+                self._discard_active_fit_input = True
+            preview = form_info.get("preview")
+            if preview is not None:
+                preview.clear_real_input()
+            self._last_fit_pixel_coordinates = None
+        self.pixel_pick_mode_requested.emit(bool(enabled), parent_id, False)
+
+    def set_fit_preview_pixel(self, detector_x: float, detector_y: float) -> None:
+        """Queue the latest detector pixel for the Fit illustration."""
+        if self._active_stage_popup is None or self._active_stage_operation != "fit.scan":
+            return
+        button = self._forms.get("fit.scan", {}).get("pick_button")
+        if button is None or not button.isChecked():
+            return
+        coordinates = (float(detector_x), float(detector_y))
+        self._last_fit_pixel_coordinates = coordinates
+        self._pending_fit_pixel_coordinates = coordinates
+        if self._active_fit_input_task is not None:
+            self.status_label.setText(
+                f"Пиксель ({coordinates[0]:.4g}, {coordinates[1]:.4g}) выбран; "
+                "будет показана последняя выбранная точка после текущей загрузки…"
+            )
+            return
+        self._start_pending_fit_pixel_input()
+
+    def _reload_fit_pixel_preview_for_mask(self) -> None:
+        """Re-read the current pixel after the optional Fit validity mask changes."""
+        if (
+            self._active_stage_operation != "fit.scan"
+            or self._last_fit_pixel_coordinates is None
+        ):
+            return
+        self._pending_fit_pixel_coordinates = self._last_fit_pixel_coordinates
+        if self._active_fit_input_task is None:
+            self._start_pending_fit_pixel_input()
+
+    def _start_pending_fit_pixel_input(self) -> None:
+        """Load exact Scan/peak-seed inputs outside the GUI thread."""
+        if self._active_fit_input_task is not None:
+            return
+        coordinates = self._pending_fit_pixel_coordinates
+        if coordinates is None:
+            return
+        if self._active_stage_popup is None or self._active_stage_operation != "fit.scan":
+            self._pending_fit_pixel_coordinates = None
+            return
+        form_info = self._forms.get("fit.scan", {})
+        pick_button = form_info.get("pick_button")
+        if pick_button is None or not pick_button.isChecked():
+            self._pending_fit_pixel_coordinates = None
+            return
+        parent_id = self._branch_parent_id
+        if not parent_id:
+            self._pending_fit_pixel_coordinates = None
+            return
+        use_spike_mask_control = form_info.get("use_spike_mask")
+        use_spike_mask = bool(
+            use_spike_mask_control is not None and use_spike_mask_control.isChecked()
+        )
+        self._pending_fit_pixel_coordinates = None
+        detector_x, detector_y = coordinates
+        try:
+            task = _FitPixelInputTask(
+                parent_id,
+                WorkflowHistory(list(self.project.history.nodes)),
+                str(self.project.artifact_store.directory),
+                detector_x,
+                detector_y,
+                use_spike_mask=use_spike_mask,
+            )
+            task.signals.succeeded.connect(self._on_fit_pixel_input_ready)
+            task.signals.failed.connect(self._on_fit_pixel_input_failed)
+            self._active_fit_input_task = task
+            self._discard_active_fit_input = False
+            self.status_label.setText(
+                f"Загрузка измеренной ROC и peak seeds для пикселя "
+                f"({detector_x:.4g}, {detector_y:.4g})…"
+            )
+            self._log(
+                f"Fit preview: detector X={detector_x:.6g}, Y={detector_y:.6g}; "
+                f"use_spike_mask={use_spike_mask}."
+            )
+            self.thread_pool.start(task)
+        except Exception as exc:
+            self._active_fit_input_task = None
+            self.status_label.setText(f"Не удалось подготовить Fit preview: {exc}")
+            self._log(traceback.format_exc())
+
+    def _on_fit_pixel_input_ready(self, parent_id: str, payload: dict[str, Any]) -> None:
+        self._active_fit_input_task = None
+        discard_result = self._discard_active_fit_input
+        self._discard_active_fit_input = False
+        if (
+            self._active_stage_popup is None
+            or self._active_stage_operation != "fit.scan"
+            or parent_id != self._branch_parent_id
+        ):
+            self._pending_fit_pixel_coordinates = None
+            return
+        if self._pending_fit_pixel_coordinates is not None:
+            self._start_pending_fit_pixel_input()
+            return
+        if discard_result:
+            return
+        form_info = self._forms.get("fit.scan", {})
+        pick_button = form_info.get("pick_button")
+        preview = form_info.get("preview")
+        if pick_button is None or not pick_button.isChecked() or preview is None:
+            return
+        preview.set_real_input(payload)
+        self.status_label.setText(
+            f"Fit preview: измеренная ROC пикселя ({payload['pixel_x']}, "
+            f"{payload['pixel_y']}); seed-пиков: {len(payload['peak_centers'])}; "
+            f"валидных θ-точек: {payload['n_valid']}/{payload['n_total']}."
+        )
+        self._log(
+            f"Fit preview обновлён для пикселя ({payload['pixel_x']}, {payload['pixel_y']}); "
+            f"seed={len(payload['peak_centers'])}, grid={payload.get('grid_id', '')}."
+        )
+
+    def _on_fit_pixel_input_failed(self, parent_id: str, error: str) -> None:
+        self._active_fit_input_task = None
+        self._discard_active_fit_input = False
+        if parent_id != self._branch_parent_id:
+            self._pending_fit_pixel_coordinates = None
+            return
+        if self._pending_fit_pixel_coordinates is not None:
+            self._start_pending_fit_pixel_input()
+            return
+        button = self._forms.get("fit.scan", {}).get("pick_button")
+        if button is None or not button.isChecked():
+            return
+        self.status_label.setText(
+            "Не удалось загрузить измеренную ROC и seed выбранного пикселя для Fit"
+        )
+        self._log(error)
+
     def _on_graph_delete_requested(self, node_id: str) -> None:
         """Confirm and persist removal of a workflow node and its descendants."""
         if self.is_busy:
@@ -3725,6 +4132,16 @@ class ProcessingWorkbenchWidget(QWidget):
                 QMessageBox.information(
                     self, "Загрузка выполняется",
                     "Дождитесь завершения загрузки каталога пиков для этой ветви и повторите удаление.",
+                )
+                return
+            if (
+                self._active_fit_input_task is not None
+                and self._branch_parent_id in removal_ids
+            ):
+                QMessageBox.information(
+                    self, "Загрузка выполняется",
+                    "Дождитесь завершения загрузки измеренной ROC и каталога пиков для этой ветви "
+                    "и повторите удаление.",
                 )
                 return
             if (
@@ -4040,7 +4457,6 @@ class ProcessingWorkbenchWidget(QWidget):
             stage_page = getattr(stage_popup, "_stage_form_page", None)
             stage_status = getattr(stage_popup, "_stage_hkl_status", None)
             stage_run_button = getattr(stage_popup, "_stage_run_button", None)
-            stage_cancel_button = getattr(stage_popup, "_stage_cancel_button", None)
             if stage_page is not None:
                 stage_page.setEnabled(True)
             if stage_status is not None:
@@ -4049,10 +4465,8 @@ class ProcessingWorkbenchWidget(QWidget):
                     "Полная диагностика сохранена в журнале workflow."
                 )
             if stage_run_button is not None:
-                stage_run_button.setText("Создать новую попытку")
+                stage_run_button.setToolTip("Создать новую попытку теоретической идентификации HKL")
                 stage_run_button.setEnabled(True)
-            if stage_cancel_button is not None:
-                stage_cancel_button.setText("Закрыть")
         node = self.project.history.get(node_id)
         lines = [line.strip() for line in str(error).splitlines() if line.strip()]
         cause = lines[-1] if lines else "Причина не была записана; откройте журнал выполнения."
@@ -4384,12 +4798,9 @@ class ProcessingWorkbenchWidget(QWidget):
             status.hide()
         run_button = getattr(popup, "_stage_run_button", None)
         if run_button is not None:
-            run_button.setText("Расчёт завершён")
+            run_button.setToolTip("Расчёт HKL завершён и сохранён")
             run_button.setEnabled(False)
             run_button.hide()
-        cancel_button = getattr(popup, "_stage_cancel_button", None)
-        if cancel_button is not None:
-            cancel_button.setText("Закрыть")
         popup.adjustSize()
         screen = QApplication.screenAt(popup.frameGeometry().center()) or QApplication.primaryScreen()
         if screen is not None:
@@ -4494,6 +4905,45 @@ class ProcessingWorkbenchWidget(QWidget):
             pending_id, switch_tab=False, show_error_dialog=False
         )
 
+    def _complete_pending_fit_map_preview(self, completed_node_id: str) -> None:
+        """Enable Fit's picker only after its exact input branch is on the map."""
+        pending_id = self._pending_fit_map_parent_id
+        if pending_id is None:
+            return
+        if self._active_stage_popup is None or self._active_stage_operation != "fit.scan":
+            self._pending_fit_map_parent_id = None
+            return
+        context_node = (
+            self._preview_context.get("node") if self._preview_context is not None else None
+        )
+        button = self._forms.get("fit.scan", {}).get("pick_button")
+        if (
+            pending_id == completed_node_id
+            and context_node is not None
+            and context_node.id == pending_id
+        ):
+            self._pending_fit_map_parent_id = None
+            if button is not None and self.embedded:
+                button.setEnabled(True)
+                button.setToolTip(
+                    "Выбрать detector-пиксель на 2D-карте и показать измеренную ROC "
+                    "вместе с seed центра из peak_catalog."
+                )
+            return
+        if pending_id == completed_node_id:
+            self._pending_fit_map_parent_id = None
+            if button is not None:
+                button.setEnabled(False)
+                button.setToolTip(
+                    "Не удалось подготовить входную 2D-карту этой ветви Fit."
+                )
+            return
+        # A stale preview finished first. Keep the picker disabled and request
+        # the pending branch instead of allowing a click on unrelated data.
+        self._start_preview_for_node(
+            pending_id, switch_tab=False, show_error_dialog=False
+        )
+
     def _on_preview_ready(self, node_id: str, context: dict[str, Any]) -> None:
         previous_context = self._preview_context
         try:
@@ -4542,7 +4992,7 @@ class ProcessingWorkbenchWidget(QWidget):
                     stage_status.show()
                     stage_run_button = getattr(stage_popup, "_stage_run_button", None)
                     if stage_run_button is not None:
-                        stage_run_button.setText("Расчёт завершён")
+                        stage_run_button.setToolTip("Расчёт HKL завершён и сохранён")
                         stage_run_button.setEnabled(False)
             if node.operation_id == "theory.identify_hkl" and context.get("hkl_analysis") is not None:
                 hkl_bundle = context["hkl_analysis"]
@@ -4632,6 +5082,7 @@ class ProcessingWorkbenchWidget(QWidget):
             self.progress.setValue(1)
             self._update_controls()
             self._complete_pending_peak_map_preview(node_id)
+            self._complete_pending_fit_map_preview(node_id)
 
     def _on_preview_failed(self, node_id: str, error: str) -> None:
         self._active_preview_task = None
@@ -4650,7 +5101,7 @@ class ProcessingWorkbenchWidget(QWidget):
                 )
                 stage_status.show()
             if stage_run_button is not None:
-                stage_run_button.setText("Расчёт сохранён")
+                stage_run_button.setToolTip("Расчёт HKL сохранён; предпросмотр недоступен")
                 stage_run_button.setEnabled(False)
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
@@ -4659,6 +5110,14 @@ class ProcessingWorkbenchWidget(QWidget):
         if node_id == self._pending_peak_map_parent_id:
             self._pending_peak_map_parent_id = None
             button = self._forms.get("peaks.detect", {}).get("pick_button")
+            if button is not None:
+                button.setEnabled(False)
+                button.setToolTip(
+                    "Не удалось загрузить входную 2D-карту этой ветви. Закройте и откройте форму заново."
+                )
+        elif node_id == self._pending_fit_map_parent_id:
+            self._pending_fit_map_parent_id = None
+            button = self._forms.get("fit.scan", {}).get("pick_button")
             if button is not None:
                 button.setEnabled(False)
                 button.setToolTip(

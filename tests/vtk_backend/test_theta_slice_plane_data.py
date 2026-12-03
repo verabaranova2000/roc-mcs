@@ -9,7 +9,7 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 from roc_mcs.gui.roi_explorer.vtk_backend.vtk_scene import VTKVolumeScene
 
 
-def _marker_only_scene(*, enabled=True, index=1):
+def _marker_only_scene(*, enabled=True, main_enabled=True, index=1):
     scene = object.__new__(VTKVolumeScene)
     scene._theta_slice_marker_source = vtk.vtkPlaneSource()
     scene._theta_slice_marker_source.SetXResolution(1)
@@ -22,6 +22,7 @@ def _marker_only_scene(*, enabled=True, index=1):
     scene._theta_slice_marker_actor.SetMapper(scene._theta_slice_marker_mapper)
     scene._theta_slice_marker_actor.SetUserMatrix(vtk.vtkMatrix4x4())
     scene._theta_slice_marker_enabled = bool(enabled)
+    scene._theta_slice_enabled = bool(main_enabled)
     scene._theta_slice_marker_opacity = 0.12
     scene._scene_user_matrix = vtk.vtkMatrix4x4()
     scene._scene_user_matrix.Identity()
@@ -87,3 +88,23 @@ def test_theta_marker_opacity_range_matches_existing_theta_boundary_planes():
     assert prop.GetEdgeOpacity() == 0.92
     assert prop.GetLineWidth() == 1.5
     assert prop.GetColor() == (0.25, 0.74, 0.69)
+
+
+def test_theta_marker_cannot_be_enabled_without_main_theta_slice():
+    scene = _marker_only_scene(enabled=False, main_enabled=False)
+
+    assert scene.set_theta_slice_marker_visible(True, render=False) is False
+    assert scene.theta_slice_marker_enabled is False
+    assert scene._theta_slice_marker_actor.GetVisibility() == 0
+
+
+def test_disabling_main_theta_slice_also_hides_auxiliary_plane():
+    scene = _marker_only_scene(enabled=True, main_enabled=True)
+    scene._theta_slice_uniforms = object()
+    scene._update_theta_slice_shader_uniforms = lambda: None
+
+    scene.set_theta_slice_enabled(False, render=False)
+
+    assert scene.theta_slice_enabled is False
+    assert scene.theta_slice_marker_enabled is False
+    assert scene._theta_slice_marker_actor.GetVisibility() == 0

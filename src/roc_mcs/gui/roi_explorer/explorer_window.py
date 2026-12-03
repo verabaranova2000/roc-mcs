@@ -3240,11 +3240,31 @@ class RockingCurveExplorerWindow(QMainWindow):
             self._draw_pinned_rois()
             self.map_widget.canvas.draw_idle()
             return
-        if self.repo is None or self.selected_scan is None or (self.selected_map is None and not self._theta_slice_mode):
-            self.map_widget.ax.clear()
-            self.map_widget.ax.text(0.5, 0.5, "Выберите карту в поле Map", ha="center", va="center", transform=self.map_widget.ax.transAxes)
-            self.map_widget.canvas.draw_idle(); return
+        if self.repo is None or self.selected_scan is None:
+            self.map_widget.show_empty_state("Выберите карту в поле Map")
+            return
         x_coords, y_coords = self.repo.centers_xy(self.selected_scan)
+        if self.selected_map is None and not self._theta_slice_mode:
+            # A missing scalar layer is a valid display state, not the absence
+            # of a detector. Keep the current pooled detector geometry and its
+            # coordinate axes visible so ROI selection, orientation and scale
+            # remain understandable before a Map or Mask is selected.
+            try:
+                scan_view = self.repo.load_scan(self.selected_scan)
+                self.map_widget.draw_mask_only_background(
+                    scan_view.shape_yx,
+                    f"{self.selected_scan} · detector grid · без карты",
+                    x_coords=x_coords,
+                    y_coords=y_coords,
+                )
+                self._draw_pinned_rois()
+                self.map_widget.canvas.draw_idle()
+            except Exception as exc:
+                self.status.showMessage(
+                    f"Не удалось отобразить пустую detector-grid: {exc}", 8000
+                )
+                self.map_widget.show_empty_state("Detector grid недоступна")
+            return
         if self._theta_slice_mode:
             try:
                 scan = self._get_theta_scan()

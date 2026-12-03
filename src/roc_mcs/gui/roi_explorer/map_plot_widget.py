@@ -58,9 +58,17 @@ COLORBAR_WIDTH_FRACTION = 0.014
 COLORBAR_WIDTH_INCH = 0.025
 COLORBAR_GAP_FRACTION = 0.018
 COLORBAR_GAP_INCH = 0.070
+# Reserve the colourbar column in every display state.  The detector Axes
+# therefore keeps one stable horizontal footprint when the scalar colourbar
+# is hidden (empty detector, mask-only, or composite-map mode).
+MAP_FIGURE_RIGHT = 0.76
 CONTRAST_RAIL_WIDTH = 7
 CONTRAST_BUTTON_HIT_WIDTH = 14
 CONTRAST_BUTTON_HIT_HEIGHT = 12
+# Keep saved ROI outlines legible above the categorical mask while leaving
+# the active selector's handles (zorder 6–7) and scale bar (zorder 8) intact.
+MASK_OVERLAY_ZORDER = 5.0
+PINNED_ROI_ZORDER = MASK_OVERLAY_ZORDER + 0.5
 
 
 class _ElidedLabel(QLabel):
@@ -255,13 +263,14 @@ class MapPlotWidget(QWidget):
         # ИНИЦИАЛИЗАЦИЯ MATPLOTLIB
         self.figure = Figure(figsize=(5, 5), tight_layout=False)
         self.canvas = FigureCanvasQTAgg(self.figure)
-        self.figure.subplots_adjust(left=0.12, right=0.92, bottom=0.11, top=0.985)
+        self.figure.subplots_adjust(left=0.12, right=MAP_FIGURE_RIGHT, bottom=0.11, top=0.985)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         # self.canvas.setFixedHeight(450)  # Подобрать цифру, при которой карта выглядит идеально квадратной
         
         self.ax = self.figure.add_subplot(1, 1, 1); self.ax.set_anchor("N")
         self._theme = "light"
         self.cbar = None
+        self._colorbar_suppressed = False
         self.map_image = None
         self._branch_footprint_images = []
         self._branch_footprint_contours = []
@@ -500,8 +509,25 @@ class MapPlotWidget(QWidget):
         height = max(1, self.canvas.height())
         top = max(0.55, min(0.998, 1.0 - MAP_AXES_TOP_GAP_PX / height))
         current_top = float(self.ax.get_position().y1)
-        # Не инициируем повторную отрисовку, если геометрия уже совпадает.
-        if abs(current_top - top) * height >= 0.5:
+        divider_position = (
+            self._divider.get_position() if self._divider is not None else None
+        )
+        if divider_position is not None:
+            # After an Axes.clear(), the divider is pinned to the detector +
+            # colorbar host rectangle. Keep its horizontal geometry fixed while
+            # updating only the top edge to the current canvas pixel height.
+            if hasattr(divider_position, "bounds"):
+                x0, y0, width, _height = divider_position.bounds
+            else:
+                x0, y0, width, _height = divider_position
+            target_height = max(0.01, float(top) - float(y0))
+            current_divider_top = float(y0) + float(_height)
+            if abs(current_divider_top - top) * height >= 0.5:
+                self._divider.set_position((x0, y0, width, target_height))
+                self.canvas.draw_idle()
+        elif abs(current_top - top) * height >= 0.5:
+            # Before the first empty-state reset, the figure SubplotSpec owns
+            # the outer rectangle and remains the source of responsive sizing.
             self.figure.subplots_adjust(top=top)
             self.canvas.draw_idle()
         self.ax.set_anchor('N')
@@ -654,30 +680,134 @@ class MapPlotWidget(QWidget):
         self.theta_slider.setPalette(self.range_slider.palette())
         self.canvas.draw_idle()
 
+    def _ensure_colorbar(self) -> None:
+        """Create or rebind the scalar colorbar without changing its reserved slot.
+
+        The colorbar is a persistent part of the detector layout. When it is
+        not applicable, its visual artists are suppressed while its Axes keeps
+        participating in AxesDivider layout; hiding/removing the Axes itself
+        would let the detector viewport expand into the reserved scale column.
+        """
+        if self.map_image is None:
+            return
+        if self.cbar is None:
+            self.figure.subplots_adjust(right=MAP_FIGURE_RIGHT)
+            divider = make_axes_locatable(self.ax)
+            divider.set_anchor("N")
+            self._divider = divider
+            cbar_width = axes_size.Add(
+                axes_size.Fraction(COLORBAR_WIDTH_FRACTION, axes_size.AxesX(self.ax)),
+                axes_size.Fixed(COLORBAR_WIDTH_INCH),
+            )
+            cbar_pad = axes_size.Add(
+                axes_size.Fraction(COLORBAR_GAP_FRACTION, axes_size.AxesX(self.ax)),
+                axes_size.Fixed(COLORBAR_GAP_INCH),
+            )
+            self.cax = divider.append_axes("right", size=cbar_width, pad=cbar_pad)
+            self.cbar = self.figure.colorbar(self.map_image, cax=self.cax)
+        elif self.cbar.mappable is not self.map_image:
+            # Colorbar.update_normal() changes the displayed mappable but does
+            # not transfer ScalarMappable's change callback. Disconnect the
+            # retired image and bind the persistent colorbar to the new one.
+            previous = self.cbar.mappable
+            previous_cid = getattr(previous, "colorbar_cid", None)
+            if previous_cid is not None:
+                previous.callbacks.disconnect(previous_cid)
+                previous.colorbar = None
+                previous.colorbar_cid = None
+            self.cbar.update_normal(self.map_image)
+            self.map_image.colorbar = self.cbar
+            self.map_image.colorbar_cid = self.map_image.callbacks.connect(
+                "changed", self.cbar.update_normal
+            )
+        else:
+            self.cbar.update_normal(self.map_image)
+
+    def _apply_colorbar_visibility(self, visible: bool) -> None:
+        """Hide colorbar artists without hiding their Axes.
+
+        Matplotlib's AxesDivider recalculates the detector Axes when the cax
+        itself becomes invisible. Keep the cax visible for layout and suppress
+        only its visual artists instead.
+        """
+        if self.cax is None:
+            return
+        self.cax.set_visible(True)
+        alpha = None if visible else 0.0
+        self.cax.patch.set_alpha(alpha)
+        for spine in self.cax.spines.values():
+            spine.set_alpha(alpha)
+        for axis in (self.cax.xaxis, self.cax.yaxis):
+            axis.label.set_alpha(alpha)
+            axis.get_offset_text().set_alpha(alpha)
+            for tick in (*axis.get_major_ticks(), *axis.get_minor_ticks()):
+                for artist in (tick.tick1line, tick.tick2line, tick.label1, tick.label2,
+                               tick.gridline):
+                    artist.set_alpha(alpha)
+        for artist in self.cax.texts:
+            artist.set_alpha(alpha)
+        if self.cbar is not None:
+            if self.cbar.outline is not None:
+                self.cbar.outline.set_alpha(alpha)
+            if self.cbar.solids is not None:
+                self.cbar.solids.set_alpha(alpha)
+            for artist in (*getattr(self.cbar, "lines", ()),
+                           *getattr(self.cbar, "solids_patches", ()),
+                           *getattr(self.cbar, "_extend_patches", ())):
+                if hasattr(artist, "set_alpha"):
+                    artist.set_alpha(alpha)
+            dividers = getattr(self.cbar, "dividers", None)
+            if dividers is not None:
+                dividers.set_alpha(alpha)
+
+    def _set_colorbar_visible(self, visible: bool) -> None:
+        """Show/hide scale contents while keeping its geometry reserved."""
+        self._colorbar_suppressed = not bool(visible)
+        self._apply_colorbar_visibility(bool(visible))
+        if not visible:
+            self.range_slider.hide()
+            self.contrast_popup_btn.hide()
+
+    def _clear_axes_preserving_layout(self) -> None:
+        """Clear detector artists without releasing the colorbar column."""
+        divider = self._divider
+        divider_position = None
+        if divider is not None:
+            # Before the first explicit divider position, the active Axes
+            # rectangle is the host rectangle that includes map + colorbar.
+            position = divider.get_position()
+            if position is None:
+                position = self.ax.get_position(original=True)
+            divider_position = tuple(
+                float(value) for value in (
+                    position.bounds if hasattr(position, "bounds") else position
+                )
+            )
+        self.ax.clear()
+        if divider is not None and divider_position is not None:
+            # Axes.clear() restores the SubplotSpec's full rectangle. Pin the
+            # divider to the pre-clear host rectangle so the map cannot grow
+            # into the scale's reserved column in the empty state.
+            divider.set_position(divider_position)
+
     def apply_display_settings(self, settings: dict | None = None) -> None:
         if settings is not None:
             self._display_settings = dict(settings)
         image_visible = bool(self.map_image is not None and self.map_image.get_visible())
         if image_visible and not self._peak_map_active:
             show_cbar = bool(self._display_settings.get("show_colorbar", True))
-            if show_cbar and self.cbar is None:
-                self.figure.subplots_adjust(right=0.76)
-                divider = make_axes_locatable(self.ax); divider.set_anchor('N'); self._divider = divider
-                cbar_width = axes_size.Add(axes_size.Fraction(COLORBAR_WIDTH_FRACTION, axes_size.AxesX(self.ax)), axes_size.Fixed(COLORBAR_WIDTH_INCH))
-                cbar_pad = axes_size.Add(axes_size.Fraction(COLORBAR_GAP_FRACTION, axes_size.AxesX(self.ax)), axes_size.Fixed(COLORBAR_GAP_INCH))
-                self.cax = divider.append_axes("right", size=cbar_width, pad=cbar_pad)
-                self.cbar = self.figure.colorbar(self.map_image, cax=self.cax)
-            elif not show_cbar and self.cbar is not None:
-                self.cbar.remove(); self.cbar = None; self.cax = None; self._cbar_multiplier = None; self.figure.subplots_adjust(right=0.91); self.range_slider.hide(); self.contrast_popup_btn.hide()
-            elif show_cbar:
-                self.figure.subplots_adjust(right=0.76)
-            self._configure_colorbar()
-        elif self._peak_map_active or self.map_image is not None:
+            if show_cbar:
+                self._ensure_colorbar()
+                self._set_colorbar_visible(True)
+                self._configure_colorbar()
+            else:
+                # Keep the colorbar Axes in the divider as an invisible
+                # placeholder; the detector viewport must not grow.
+                self._set_colorbar_visible(False)
+        else:
             # Peak-composite and mask-only modes do not expose scalar contrast
-            # controls. The latter keeps an invisible detector-grid image only
-            # for geometry, selectors and scalebar placement.
-            self.range_slider.hide()
-            self.contrast_popup_btn.hide()
+            # controls. Keep the colorbar allocation reserved in these modes.
+            self._set_colorbar_visible(False)
         self._apply_axes_theme()
         if self.map_image is not None: self._update_scalebar()
         self.canvas.draw_idle()
@@ -874,6 +1004,8 @@ class MapPlotWidget(QWidget):
             if self._cbar_multiplier is not None: self._cbar_multiplier.set_color(c["muted"])
             self.cbar.outline.set_edgecolor(c["border"]); self.cbar.outline.set_linewidth(0.7)
             for spine in self.cbar.ax.spines.values(): spine.set_color(c["border"]); spine.set_linewidth(0.7)
+            if self._colorbar_suppressed:
+                self._apply_colorbar_visibility(False)
         self.canvas.setStyleSheet(f"background:{c['canvas']};")
 
     def _update_scalebar(self) -> None:
@@ -964,18 +1096,14 @@ class MapPlotWidget(QWidget):
         self._y_coords, y_edges = self._axis_centers(y_coords, counts.shape[0], "y_coords")
         extent = (x_edges[0], x_edges[1], y_edges[0], y_edges[1])
 
-        if self.cbar is not None:
-            self.cbar.remove()
-            self.cbar = None
-            self.cax = None
-            self._cbar_multiplier = None
-            self._divider = None
-            self.figure.subplots_adjust(right=0.91)
+        # A peak-count composite has no scalar colorbar, but its column remains
+        # reserved so switching display modes never changes detector geometry.
+        self._set_colorbar_visible(False)
         self.range_slider.hide()
         self.contrast_popup_btn.hide()
         first_draw = self.map_image is None
         if first_draw:
-            self.ax.clear()
+            self._clear_axes_preserving_layout()
             self.map_image = self.ax.imshow(
                 rgba, origin="lower", interpolation="nearest", aspect="auto", extent=extent
             )
@@ -1038,6 +1166,85 @@ class MapPlotWidget(QWidget):
         if draw and changed:
             self.canvas.draw_idle()
 
+    def show_empty_state(self, message: str = "Выберите карту в поле Map") -> None:
+        """Reset every map-owned artist before showing an empty selection.
+
+        The widget owns more than the visible Axes children: it also stores
+        image/colorbar references, selector callbacks and overlay state.  A
+        caller must not clear ``ax`` directly, otherwise the next ``draw_map``
+        can try to update a detached ``AxesImage`` instead of creating one.
+        """
+        # Selectors own Matplotlib event connections as well as artists. Tear
+        # down both the active selector and one temporarily paused for picking.
+        selectors = (self._current_selector, self._pixel_pick_paused_selector)
+        removed: set[int] = set()
+        for selector in selectors:
+            if selector is None or id(selector) in removed:
+                continue
+            removed.add(id(selector))
+            try:
+                selector.remove()
+            except (AttributeError, RuntimeError, ValueError):
+                # The Axes may already have been reset by an earlier teardown.
+                pass
+        self._current_selector = None
+        self._pixel_pick_paused_selector = None
+
+        # Remove overlays while their artists still belong to the old Axes.
+        self.clear_branch_footprints(draw=False)
+        self.clear_mask_overlay(hide_legend=True, draw=False)
+        self.peak_count_legend.hide_on_canvas()
+
+        # Hide the scale, but deliberately retain its Axes and divider slot.
+        # Removing the colorbar would make the empty detector view wider than
+        # the same view with a scalar map selected.
+        self._set_colorbar_visible(False)
+        self.figure.subplots_adjust(right=MAP_FIGURE_RIGHT)
+
+        if self._scalebar_artist is not None:
+            try:
+                self._scalebar_artist.remove()
+            except (AttributeError, RuntimeError, ValueError):
+                pass
+            self._scalebar_artist = None
+
+        self.range_slider.hide()
+        self.contrast_popup_btn.hide()
+        self._pan_active = False
+        self._pan_start_x_px = None
+        self._pan_start_y_px = None
+        self._pan_start_xlim = None
+        self._pan_start_ylim = None
+
+        # Clear ownership references together. ``map_image is None`` is the
+        # invariant that forces the next draw to create a fresh AxesImage.
+        self.map_image = None
+        self._mask_overlay_image = None
+        self._cursor_intensity_map = None
+        self._x_coords = None
+        self._y_coords = None
+        self._peak_map_active = False
+        self._colorbar_mode = "continuous"
+        self._branch_footprint_images.clear()
+        self._branch_footprint_contours.clear()
+        self._branch_footprint_legend = None
+        self._branch_footprint_note = None
+        self._branch_footprint_provenance_note = None
+
+        self._clear_axes_preserving_layout()
+        self.ax.set_axis_off()
+        self.ax.text(
+            0.5, 0.5, str(message),
+            ha="center", va="center", transform=self.ax.transAxes,
+            color=theme_colors(self._theme)["muted"], fontsize=9,
+        )
+        self.map_title_label.setText(str(message))
+        self.coord_label.setText("")
+        self.canvas.setCursor(
+            Qt.CursorShape.CrossCursor if self._pixel_pick_mode else Qt.CursorShape.ArrowCursor
+        )
+        self.canvas.draw_idle()
+
     def draw_mask_only_background(
         self, shape_yx, title: str, *, x_coords=None, y_coords=None,
     ) -> None:
@@ -1078,13 +1285,9 @@ class MapPlotWidget(QWidget):
         self.map_image.set_visible(False)
         self._cursor_intensity_map = None
         self._peak_map_active = False
-        if self.cbar is not None:
-            self.cbar.remove()
-            self.cbar = None
-            self.cax = None
-            self._cbar_multiplier = None
-            self._divider = None
-            self.figure.subplots_adjust(right=0.91)
+        # Mask-only mode keeps the exact detector viewport allocated for the
+        # scalar map; only the colorbar itself is hidden.
+        self._set_colorbar_visible(False)
         self.range_slider.hide()
         self.contrast_popup_btn.hide()
         self.ax.set_facecolor("#000000" if self._theme == "dark" else "#ffffff")
@@ -1181,7 +1384,7 @@ class MapPlotWidget(QWidget):
         }
         self._mask_overlay_image = self.ax.imshow(
             rgba, origin="lower", extent=extent, interpolation="nearest",
-            zorder=5, aspect=axes_state["aspect"],
+            zorder=MASK_OVERLAY_ZORDER, aspect=axes_state["aspect"],
         )
         self.ax.set_aspect(axes_state["aspect"], adjustable=axes_state["adjustable"], anchor=axes_state["anchor"])
         self.ax.set_xlim(axes_state["xlim"]); self.ax.set_ylim(axes_state["ylim"])
@@ -1234,7 +1437,7 @@ class MapPlotWidget(QWidget):
         first_draw = self.map_image is None
 
         if first_draw:
-            self.ax.clear()
+            self._clear_axes_preserving_layout()
             self.ax.set_xlabel("Detector X (source pixels)")
             self.ax.set_ylabel("Detector Y (source pixels)")
             self.ax.set_title("")
@@ -1268,19 +1471,16 @@ class MapPlotWidget(QWidget):
 
         show_cbar = bool(self._display_settings.get("show_colorbar", True))
         if show_cbar:
-            if self.cbar is None:
-                self.figure.subplots_adjust(right=0.76)
-                divider = make_axes_locatable(self.ax); divider.set_anchor('N'); self._divider = divider
-                cbar_width = axes_size.Add(axes_size.Fraction(COLORBAR_WIDTH_FRACTION, axes_size.AxesX(self.ax)), axes_size.Fixed(COLORBAR_WIDTH_INCH))
-                cbar_pad = axes_size.Add(axes_size.Fraction(COLORBAR_GAP_FRACTION, axes_size.AxesX(self.ax)), axes_size.Fixed(COLORBAR_GAP_INCH))
-                self.cax = divider.append_axes("right", size=cbar_width, pad=cbar_pad)
-                self.cbar = self.figure.colorbar(self.map_image, cax=self.cax)
-            else: self.cbar.update_normal(self.map_image)
+            self._ensure_colorbar()
+            self._set_colorbar_visible(True)
             self._configure_colorbar()
-        elif self.cbar is not None:
-            self.cbar.remove(); self.cbar = None; self.cax = None; self._cbar_multiplier = None; self.figure.subplots_adjust(right=0.91); self.range_slider.hide(); self.contrast_popup_btn.hide()
+        else:
+            # The hidden colorbar Axes remains in the divider to keep the
+            # detector viewport stationary across Map → no-Map transitions.
+            self._set_colorbar_visible(False)
         self._apply_axes_theme(); self._configure_colorbar(); self._update_scalebar()
-        if first_draw and self.roi_btn.isChecked(): self._apply_current_roi_tool(active=True)
+        if first_draw and self.roi_btn.isChecked() and not self._pixel_pick_mode:
+            self._apply_current_roi_tool(active=True)
         self.canvas.draw_idle()
 
     def update_theta_preview_image(
@@ -1558,7 +1758,8 @@ class MapPlotWidget(QWidget):
                     [data['cx']], [data['cy']], 
                     marker='+', markersize=12, 
                     color=color, markeredgewidth=lw, 
-                    linestyle='None', alpha=alpha
+                    linestyle='None', alpha=alpha,
+                    zorder=PINNED_ROI_ZORDER,
                 )
                 point._roi_id = roi_id
                 point.set_picker(5)  # Стандартный радиус клика 5 пикселей (т.к. у точки нет рамки)
@@ -1570,7 +1771,8 @@ class MapPlotWidget(QWidget):
                 corners = data['corners']
                 line = Line2D(
                     corners[:, 0], corners[:, 1], 
-                    color=color, linewidth=lw, alpha=alpha
+                    color=color, linewidth=lw, alpha=alpha,
+                    zorder=PINNED_ROI_ZORDER,
                 )
                 line._roi_id = roi_id
                 line.set_picker(5)   # Радиус захвата линии 5 пикселей
@@ -1588,6 +1790,7 @@ class MapPlotWidget(QWidget):
                     linestyle="-",
                     edgecolor=color,
                     alpha=alpha,
+                    zorder=PINNED_ROI_ZORDER,
                 )
                 # Изолируем аффинное преобразование
                 affine = Affine2D().rotate_deg(data['angle']).translate(data['cx'], data['cy'])
@@ -1635,6 +1838,10 @@ class MapPlotWidget(QWidget):
         self._pixel_pick_paused_selector = None
         if selector is not None and selector is self._current_selector:
             selector.set_active(True)
+        elif self.roi_btn.isChecked() and self.map_image is not None:
+            # The map may have been cleared while pixel-pick mode was active.
+            # Re-arm the selected ROI tool once pixel picking ends.
+            self._apply_current_roi_tool(active=True)
         self.canvas.draw_idle()
 
     # ========================================================

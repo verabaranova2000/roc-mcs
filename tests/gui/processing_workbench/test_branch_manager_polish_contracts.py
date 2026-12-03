@@ -17,9 +17,9 @@ def test_bad_pixel_explanation_is_available_from_shared_quiet_info_button():
     source = WORKBENCH.read_text(encoding="utf-8")
     builder = ast.unparse(_method(WORKBENCH, "ProcessingWorkbenchWidget", "_build_detector_bad_pixel_form"))
     opener = ast.unparse(_method(WORKBENCH, "ProcessingWorkbenchWidget", "_open_stage_configuration"))
-    assert "information_text" in builder and "ИСКЛЮЧАЕМЫХ ПИКСЕЛЕЙ" in builder
+    assert "information_text" in builder and "СОХРАННОСТЬ ИЗМЕРЕНИЙ" in builder
     assert "pixels=pixels, information_text=information_text" in builder
-    assert "has_stage_info = is_hkl_stage or is_detector_bad_pixel_stage" in opener
+    assert "has_stage_info = is_hkl_stage or is_bad_pixel_stage" in opener
     assert "processingStageInfoButton" in opener
     assert "info_circle_icon.svg" in opener
     assert "show_stage_help" in opener
@@ -28,8 +28,8 @@ def test_bad_pixel_explanation_is_available_from_shared_quiet_info_button():
 
 def test_bad_pixel_stage_popup_uses_compact_single_line_viewport():
     opener = ast.unparse(_method(WORKBENCH, "ProcessingWorkbenchWidget", "_open_stage_configuration"))
-    assert "content_height = max(42, int(page.sizeHint().height()) + 6)" in opener
-    assert "scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)" in opener
+    assert "48 if is_bad_pixel_stage else 66" in opener
+    assert "scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)" in opener
     assert "preprocess.detector_bad_pixels" in opener
 
 

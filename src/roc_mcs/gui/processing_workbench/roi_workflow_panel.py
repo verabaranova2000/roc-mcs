@@ -244,7 +244,6 @@ class ProcessingStepsPanel(QWidget):
             project_root = resolve_analysis_projects_directory()
             project_dir = project_directory_for_scan(path, str(scan_key), project_root)
             manifest = project_dir / WorkflowProject.MANIFEST_NAME
-            container_revision_changed = False
             if manifest.is_file():
                 project = WorkflowProject.open(manifest)
                 metadata = project.source_metadata or {}
@@ -255,16 +254,6 @@ class ProcessingStepsPanel(QWidget):
                         "Существующий Analysis Project принадлежит другому HDF5-файлу "
                         "или другому scan_key. Существующая история не будет перезаписана."
                     )
-                try:
-                    recorded_size = int(metadata.get("source_size_bytes", -1))
-                    recorded_mtime = int(metadata.get("source_mtime_ns", -1))
-                    current_stat = path.stat()
-                    container_revision_changed = (
-                        recorded_size != int(current_stat.st_size)
-                        or recorded_mtime != int(current_stat.st_mtime_ns)
-                    )
-                except (OSError, TypeError, ValueError):
-                    container_revision_changed = False
             else:
                 project = WorkflowProject.create(project_dir, path, str(scan_key))
 
@@ -298,10 +287,11 @@ class ProcessingStepsPanel(QWidget):
             QTimer.singleShot(0, lambda wb=workbench: self._initialize_workbench_height(wb))
             self.project_label.setText(project.directory.name)
             self.project_label.setToolTip(str(project.directory))
+            # HDF5 file-level size/mtime naturally change during acquisition
+            # as new scans are appended.  They are provenance metadata, not a
+            # validity signal for this scan; WorkflowExecutor verifies the
+            # selected scan's structure and theta axis when it reads the data.
             self._set_status(
-                "Сохранённая сессия открыта. Контейнер HDF5 пополнился или изменился; "
-                "выбранный scan_key проверяется отдельно и не инвалидируется добавлением других сканов."
-                if container_revision_changed else
                 "История workflow готова. Выберите узел; глаз открывает результат, + добавляет этап."
             )
             self.busy_changed.emit(self.is_busy)

@@ -412,6 +412,8 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self.theta_marker_opacity.setToolTip("Непрозрачность геометрической плоскости: 2–25 %")
         self.theta_marker_opacity_label = QtWidgets.QLabel("12 %")
         marker_row = QtWidgets.QWidget(theta)
+        marker_row.setObjectName("vtkThetaSliceMarkerControls")
+        self.theta_marker_row = marker_row
         marker_layout = QtWidgets.QHBoxLayout(marker_row)
         marker_layout.setContentsMargins(0, 0, 0, 0)
         marker_layout.setSpacing(5)
@@ -420,6 +422,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         marker_layout.addWidget(self.theta_marker_opacity_label, 0)
         marker_layout.addWidget(self.theta_marker_opacity, 0)
         theta.layout().addRow(marker_row)
+        self.theta_marker_row.setEnabled(False)
         self._update_theta_link_icon()
 
         self.projection_opacity = self._spin(0.0, 1.0, 0.75, 2)
@@ -1217,9 +1220,6 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
         self._scene.set_theta_slice_marker_opacity(
             float(self.theta_marker_opacity.value()) / 100.0, render=False
         )
-        self._scene.set_theta_slice_marker_visible(
-            self.theta_marker_checkbox.isChecked(), render=False
-        )
         if self.display is not None:
             self.display.set_colormap(settings.palette)
             self.display.set_thresholds(self.low_threshold.value(), self.high_threshold.value(), absolute_low=info.get("threshold_min"), absolute_high=info.get("threshold_max"), reference=info.get("threshold_reference"))
@@ -1232,6 +1232,9 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             self.theta_index.blockSignals(blocked)
         self._set_theta_index(int(self.theta_index.value()), notify_map=False)
         self._restore_theta_slice_overlay_state(payload)
+        self._scene.set_theta_slice_marker_visible(
+            self.theta_marker_checkbox.isChecked(), render=False
+        )
         self._refresh_theta_link_control()
         if self._first_payload:
             self._scene.reset_camera_fit_preserve_direction()
@@ -1832,9 +1835,27 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             self._render()
 
     def _toggle_theta(self, enabled):
+        available = bool(
+            self._payload is not None
+            and np.asarray(self._payload.theta).size > 2
+        )
+        active = bool(enabled and available)
+        if self._scene is not None:
+            self._scene.set_theta_slice_enabled(active, render=False)
+        self._set_theta_marker_controls_enabled(active)
         if self._scene is not None and self._payload is not None:
-            self._scene.set_theta_slice_enabled(bool(enabled), render=False)
             self._render()
+
+    def _set_theta_marker_controls_enabled(self, enabled: bool) -> None:
+        """Keep the optional plane controls subordinate to the θ slice."""
+        available = bool(enabled and self._payload is not None)
+        self.theta_marker_row.setEnabled(available)
+        if not available and self.theta_marker_checkbox.isChecked():
+            blocked = self.theta_marker_checkbox.blockSignals(True)
+            try:
+                self.theta_marker_checkbox.setChecked(False)
+            finally:
+                self.theta_marker_checkbox.blockSignals(blocked)
 
     def _restore_theta_slice_overlay_state(self, payload) -> None:
         """Restore the toolbar's theta emphasis state on a newly built volume."""
@@ -1849,6 +1870,7 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
 
         if self._scene is not None:
             self._scene.set_theta_slice_enabled(enabled, render=False)
+        self._set_theta_marker_controls_enabled(enabled)
 
         logger.debug(
             "VTK theta-slice state restored after payload: scan=%s requested=%s "
@@ -1996,7 +2018,14 @@ class EmbeddedVTKVolumeWidget(QtWidgets.QWidget):
             if enabled:
                 self.theta_marker_checkbox.setChecked(False)
             return
-        self._scene.set_theta_slice_marker_visible(bool(enabled), render=False)
+        effective = bool(enabled and self._scene.theta_slice_enabled)
+        if bool(enabled) and not effective:
+            blocked = self.theta_marker_checkbox.blockSignals(True)
+            try:
+                self.theta_marker_checkbox.setChecked(False)
+            finally:
+                self.theta_marker_checkbox.blockSignals(blocked)
+        self._scene.set_theta_slice_marker_visible(effective, render=False)
         self._render()
 
     def _apply_theta_marker_opacity(self, value: int) -> None:

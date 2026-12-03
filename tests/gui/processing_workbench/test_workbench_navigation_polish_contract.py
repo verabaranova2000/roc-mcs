@@ -55,18 +55,19 @@ def test_spatial_pooling_form_is_compact_icon_only_and_restores_canonical_layout
     popup = _method(source, "    def _open_stage_configuration(", "    def _run_selected")
 
     assert "QGridLayout()" in pool_form
-    assert "control.setFixedSize(48, 21)" in pool_form
-    assert "preview.setFixedSize(82, 62)" in pool_form
+    assert "control.setFixedSize(44, 19)" in pool_form
+    assert "preview.setFixedSize(88, 66)" in pool_form
     assert 'content.setObjectName("compactSpatialPoolingForm")' in pool_form
     assert "if is_pooling_stage:" in popup
     assert 'ICON_DIR / "run_icon.svg"' in popup
-    assert 'run_button.setToolTip("Создать и запустить пространственный pooling")' in popup
-    assert 'run_button.setAccessibleName("Создать и запустить пространственный pooling")' in popup
+    assert 'run_button.setToolTip(f"Создать и запустить: {spec.label}")' in popup
+    assert 'run_button.setAccessibleName(f"Создать и запустить этап: {spec.label}")' in popup
     assert "self._apply_graph_header_button_metrics(run_button)" in popup
     assert "elif isinstance(field, QSpinBox) and not is_pooling_stage:" in popup
     assert "compact_pool_form = is_pooling_stage" in popup
-    assert "page_layout.setVerticalSpacing(0 if compact_pool_form" in popup
-    assert "if (is_hkl_stage or is_pooling_stage) and page_layout is not None" in popup
+    assert "page_layout.setVerticalSpacing(" in popup
+    assert "0 if compact_pool_form" in popup
+    assert "if is_hkl_stage or is_pooling_stage or is_bad_pixel_stage:" in popup
     assert "page_layout.setHorizontalSpacing(horizontal)" in popup
 
 
@@ -115,7 +116,11 @@ def test_hkl_information_is_visible_and_close_control_has_no_external_asset_depe
     assert "SP_MessageBoxInformation" in popup
     assert "QMessageBox(popup)" in popup
     assert "help_dialog.exec()" in popup
-    assert 'info_button.setFixedSize(24, 24)' in popup
+    assert 'info_button.setFixedSize(20, 20)' in popup
+    assert "info_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)" in popup
+    assert "info_button.setAutoRaise(False)" in popup
+    assert "QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover" in popup
+    assert "background:transparent; border-color:transparent; outline:0;" in popup
     assert "title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)" in popup
     assert 'close_button.style().standardIcon(' in popup
     assert "QStyle.StandardPixmap.SP_TitleBarCloseButton" in popup

@@ -2361,7 +2361,10 @@ class VTKVolumeScene:
     def set_theta_slice_marker_visible(
         self, visible: bool, *, render: bool = True
     ) -> bool:
-        requested = bool(visible)
+        # The auxiliary geometric plane is subordinate to the actual θ-slice
+        # overlay. Enforce that dependency here (not only in the Qt checkbox),
+        # so every caller observes the same scene invariant.
+        requested = bool(visible and self._theta_slice_enabled and self.payload is not None)
         self._theta_slice_marker_enabled = requested
         self._update_theta_slice_marker_geometry()
         if render:
@@ -2400,9 +2403,17 @@ class VTKVolumeScene:
             if enabled:
                 raise RuntimeError("Сначала загрузите объём для выделения среза θ.")
             self._theta_slice_enabled = False
+            self._theta_slice_marker_enabled = False
+            if self._theta_slice_marker_actor is not None:
+                self._theta_slice_marker_actor.SetVisibility(0)
             return
         self._theta_slice_enabled = bool(enabled)
         self._update_theta_slice_shader_uniforms()
+        if not self._theta_slice_enabled:
+            # Turning off the scientific θ-slice highlight also disables its
+            # optional geometric reference plane. Re-enabling the slice does
+            # not silently re-enable that optional plane.
+            self.set_theta_slice_marker_visible(False, render=False)
         if render:
             self._request_render()
 
