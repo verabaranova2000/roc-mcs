@@ -209,3 +209,118 @@ def test_crystallographic_orientation_marker_has_three_positive_axes_and_symmetr
         scene.close()
         interactor.SetRenderWindow(None)
         render_window.Finalize()
+
+
+def test_planner_theme_uses_full_roi_explorer_theme_pipeline():
+    source = (Path(__file__).resolve().parents[3] / "src" / "roc_mcs" / "gui" /
+              "crystal_geometry" / "window.py").read_text(encoding="utf-8")
+    assert "apply_theme as apply_roi_theme" in source
+    assert "self._theme = apply_roi_theme(self, requested)" in source
+    assert "self.setStyleSheet(f\"{self.styleSheet()}\\n{local_qss}\".strip())" in source
+    assert "self.tools_widget.apply_theme(self._theme)" in source
+    assert "self._scene.set_theme(self._theme)" in source
+
+
+def test_planner_theme_explicitly_covers_all_major_surfaces_and_controls():
+    source = (Path(__file__).resolve().parents[3] / "src" / "roc_mcs" / "gui" /
+              "crystal_geometry" / "window.py").read_text(encoding="utf-8")
+    for selector in (
+        "QWidget#crystalGeometryRoot", "QWidget#geometryControls",
+        "QWidget#geometryVisualizationPanel", "QScrollArea#geometryControlsScroll",
+        "QGroupBox", "QPlainTextEdit", "QTableWidget", "QAbstractItemView",
+        "QCheckBox", "QToolTip", "QScrollBar:vertical", "QSplitter::handle",
+    ):
+        assert selector in source
+    assert "scroll.viewport().setAutoFillBackground(True)" in source
+    assert "surface.setAutoFillBackground(True)" in source
+    assert "WA_StyledBackground" in source
+
+
+def test_scene_uses_perspective_by_default_and_supports_orthographic_toggle():
+    vtk = pytest.importorskip("vtk")
+    render_window = vtk.vtkRenderWindow()
+    render_window.SetOffScreenRendering(1)
+    render_window.SetSize(320, 240)
+    scene = CrystalGeometryScene(render_window, interactor=None, theme="light")
+    try:
+        scene.update(_snapshot())
+        camera = scene.renderer.GetActiveCamera()
+        assert camera.GetParallelProjection() == 0
+        assert camera.GetViewAngle() == pytest.approx(28.0)
+        scene.set_orthographic_view()
+        assert camera.GetParallelProjection() == 1
+        scene.set_perspective_view()
+        assert camera.GetParallelProjection() == 0
+        assert camera.GetViewAngle() == pytest.approx(28.0)
+        scene.fit_view()
+        assert camera.GetParallelProjection() == 0
+    finally:
+        scene.close()
+        render_window.Finalize()
+
+
+def test_beam_scene_uses_physical_beer_lambert_path_metrics_when_mu_is_available():
+    vtk = pytest.importorskip("vtk")
+    render_window = vtk.vtkRenderWindow()
+    render_window.SetOffScreenRendering(1)
+    render_window.SetSize(320, 240)
+    scene = CrystalGeometryScene(render_window, interactor=None, theme="light")
+    try:
+        snapshot = _snapshot()
+        mu = 0.35
+        snapshot["beam_attenuation"] = {
+            "available": True,
+            "linear_attenuation_mm_inv": mu,
+        }
+        scene.update(snapshot)
+        metrics = scene._beam_path_metrics
+        assert metrics["mu_mm_inv"] == pytest.approx(mu)
+        assert metrics["incident_transmission"] == pytest.approx(
+            np.exp(-mu * metrics["incident_path_mm"])
+        )
+        assert metrics["exit_transmission"] == pytest.approx(
+            np.exp(-mu * metrics["exit_path_mm"])
+        )
+        assert metrics["combined_absorption_factor"] == pytest.approx(
+            np.exp(-mu * (metrics["incident_path_mm"] + metrics["exit_path_mm"]))
+        )
+    finally:
+        scene.close()
+        render_window.Finalize()
+
+
+def test_translucent_scene_requests_depth_peeling():
+    vtk = pytest.importorskip("vtk")
+    render_window = vtk.vtkRenderWindow()
+    render_window.SetOffScreenRendering(1)
+    render_window.SetAlphaBitPlanes(1)
+    render_window.SetMultiSamples(0)
+    render_window.SetSize(320, 240)
+    scene = CrystalGeometryScene(render_window, interactor=None, theme="light")
+    try:
+        assert scene._depth_peeling_requested
+        assert scene.renderer.GetUseDepthPeeling() == 1
+    finally:
+        scene.close()
+        render_window.Finalize()
+
+
+def test_qvtk_enables_alpha_depth_peeling_before_interactor_initialization():
+    source = (Path(__file__).resolve().parents[3] / "src" / "roc_mcs" / "gui" /
+              "crystal_geometry" / "window.py").read_text(encoding="utf-8")
+    alpha = source.index("render_window.SetAlphaBitPlanes(1)")
+    samples = source.index("render_window.SetMultiSamples(0)")
+    initialize = source.index("self._qvtk.Initialize()")
+    assert alpha < initialize and samples < initialize
+    assert "orthographic_view_requested.connect(self._scene.set_orthographic_view)" in source
+    assert "self.tools_widget.set_projection_state(perspective=True)" in source
+
+
+def test_projection_controls_are_mutually_exclusive_and_theme_aware():
+    source = (Path(__file__).resolve().parents[3] / "src" / "roc_mcs" / "gui" /
+              "crystal_geometry" / "tools_widget.py").read_text(encoding="utf-8")
+    assert "self._projection_group.setExclusive(True)" in source
+    assert 'self.orthographic_button = self._popup_button(' in source
+    assert '"vtk_camera_orthographic.svg"' in source
+    assert "orthographic_view_requested.emit()" in source
+    assert "def set_projection_state(self, *, perspective):" in source

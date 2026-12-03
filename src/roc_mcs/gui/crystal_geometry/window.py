@@ -22,6 +22,9 @@ from roc_mcs.diffraction_geometry.kinematics import (
     MotorAxis, apply_motor_angles, assess_surface_path, build_cell_geometry,
     build_surface_orientation, calculate_geometry, solve_motor_angles,
 )
+from roc_mcs.diffraction_geometry.attenuation import (
+    beam_attenuation_factors, calculate_material_attenuation,
+)
 from roc_mcs.gui.components.icon_provider import svg_icon
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import apply_theme as apply_roi_theme, resolve_theme, theme_colors
@@ -241,17 +244,26 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             self._qvtk = _TrackedQVTK(right)
             self._qvtk.setObjectName("crystalGeometryVTKView")
             right_layout.addWidget(self._qvtk, 1)
+            render_window = self._qvtk.GetRenderWindow()
+            try:
+                # Эти параметры должны быть заданы до создания OpenGL-контекста.
+                render_window.SetAlphaBitPlanes(1)
+                render_window.SetMultiSamples(0)
+            except Exception:
+                _LOGGER.debug("Depth peeling недоступен на данном render window", exc_info=True)
             self._qvtk.Initialize()
             self._scene = CrystalGeometryScene(
-                self._qvtk.GetRenderWindow(), self._qvtk._Iren, theme=self._theme
+                render_window, self._qvtk._Iren, theme=self._theme
             )
             self.tools_widget.reset_view_requested.connect(self._scene.fit_view)
             self.tools_widget.camera_axis_direction_requested.connect(self._scene.set_camera_axis)
             self.tools_widget.perspective_view_requested.connect(self._scene.set_perspective_view)
+            self.tools_widget.orthographic_view_requested.connect(self._scene.set_orthographic_view)
             self.tools_widget.lab_axes_toggled.connect(self._scene.set_lab_axes_visible)
             self.tools_widget.crystal_axes_toggled.connect(self._scene.set_crystal_axes_visible)
             self.tools_widget.planes_extended_toggled.connect(self._scene.set_planes_extended)
             self.tools_widget.set_axes_state(lab=True, crystal=False)
+            self.tools_widget.set_projection_state(perspective=True)
             self.tools_widget.set_planes_extended(True)
             self.tools_widget.set_scene_available(True)
         except Exception as exc:
@@ -666,9 +678,31 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             active = [m for m in motors if m.enabled]; R = apply_motor_angles(R0, active, solution.angles_deg, sample_basis); G_lab = R @ geometry.g_crystal_Ainv; q = geometry.q_lab_Ainv
             residual_angle = math.degrees(math.atan2(float(np.linalg.norm(np.cross(G_lab,q))), float(np.dot(G_lab,q)))); surface_n = R @ sample_basis[:,2]; surface_angle = math.degrees(math.acos(float(np.clip(abs(np.dot(G_lab/np.linalg.norm(G_lab),surface_n)), -1,1))))
             surface_path = assess_surface_path(geometry.incident_lab, geometry.exit_lab, surface_n, str(self.mode_combo.currentData()))
-            width,height,thickness = self.plate_width.value(),self.plate_height.value(),self.plate_thickness.value()
-            snapshot = {"cell":cell,"hkl_text":str(hkl),"orientation":R,"sample_basis_crystal":sample_basis,"plate_size_mm":(width,height,thickness),"g_lab":G_lab,"q_lab":q,"incident_lab":geometry.incident_lab,"exit_lab":geometry.exit_lab,"surface_normal_lab":surface_n,"mode":self.mode_combo.currentText()}
-            if self._scene is not None: self._scene.update(snapshot)
+            width, height, thickness = self.plate_width.value(), self.plate_height.value(), self.plate_thickness.value()
+            plate_dimensions = (width, height, thickness)
+            plate_basis_lab = R @ sample_basis
+            cell_volume_A3 = abs(float(np.linalg.det(cell.direct_basis_A)))
+            attenuation = calculate_material_attenuation(model, cell_volume_A3, wavelength)
+            attenuation_data = attenuation.to_dict()
+            if attenuation.available:
+                try:
+                    attenuation_data.update(beam_attenuation_factors(
+                        attenuation.linear_attenuation_mm_inv,
+                        geometry.incident_lab, geometry.exit_lab,
+                        plate_basis_lab, plate_dimensions,
+                    ))
+                except Exception as exc:
+                    attenuation_data["available"] = False
+                    attenuation_data["reason"] = f"Не удалось определить путь луча в образце: {exc}"
+            snapshot = {
+                "cell": cell, "hkl_text": str(hkl), "orientation": R,
+                "sample_basis_crystal": sample_basis, "plate_size_mm": plate_dimensions,
+                "g_lab": G_lab, "q_lab": q, "incident_lab": geometry.incident_lab,
+                "exit_lab": geometry.exit_lab, "surface_normal_lab": surface_n,
+                "mode": self.mode_combo.currentText(), "beam_attenuation": attenuation_data,
+            }
+            if self._scene is not None:
+                self._scene.update(snapshot)
             if self.auto_two_theta.isChecked():
                 ewald_status = "2θ рассчитан по Брэггу (совпадение |Q| и |G| задано расчётом, не независимая проверка)"
             else:
@@ -677,10 +711,38 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             self.status_label.setText(" · ".join(status_parts))
             status_color = theme_colors(self._theme)["roi_hover"] if solution.orientation_reachable and geometry.ewald_satisfied and surface_path.compatible else theme_colors(self._theme)["muted"]
             self.status_label.setStyleSheet(f"color:{status_color};")
-            motor_lines = [f"{m.name}: {angle:+.6f}°" for m,angle in zip(active,solution.angles_deg)] or ["Активные моторы отсутствуют"]
+            motor_lines = [f"{m.name}: {angle:+.6f}°" for m, angle in zip(active, solution.angles_deg)] or ["Активные моторы отсутствуют"]
             multiplicity = "Решение может быть неединственным: число активных осей > 2." if len(active) > 2 else ""
-            self.result_text.setPlainText("\n".join([f"Материал: {model.display_name}",f"Рефлекс: {hkl}    d = {geometry.d_A:.9g} Å",f"λ = {wavelength:.9g} Å    θB = {geometry.theta_bragg_deg:.8f}°    2θB = {geometry.two_theta_bragg_deg:.8f}°",f"2θ детектора = {geometry.two_theta_used_deg:.8f}°    η = {eta:.5f}°",f"|G| = {geometry.g_magnitude_Ainv:.10g} Å⁻¹    |Q| = {geometry.q_magnitude_Ainv:.10g} Å⁻¹",f"Относительное несовпадение модулей = {geometry.relative_magnitude_error:.6g}",f"Проверка |Q|=|G|: {'по построению (авто 2θ)' if self.auto_two_theta.isChecked() else ('пройдена' if geometry.ewald_satisfied else 'не пройдена по измеренному 2θ')}",f"Угловая невязка G_lab ↔ Q_lab = {residual_angle:.8f}° (допуск {self.angular_tolerance.value():g}°)",f"Угол между нормалью поверхности и G = {surface_angle:.5f}°", f"n·kᵢ = {surface_path.incident_normal_cosine:+.6f}; n·k_f = {surface_path.exit_normal_cosine:+.6f}", f"Путь луча: {surface_path.message}", "", "Расчётные положения моторов:", *motor_lines, "", multiplicity, "Геометрическая достижимость не означает ненулевой структурный фактор или измеримую интенсивность."]))
-            self._last_export = {"model_id":model.model_id,"model_name":model.display_name,"cell_lengths_A":cell.cell_lengths_A,"cell_angles_deg":cell.cell_angles_deg,"direct_basis_A":cell.direct_basis_A.tolist(),"reciprocal_basis_Ainv":cell.reciprocal_basis_Ainv.tolist(),"hkl":hkl,"wavelength_A":wavelength,"d_A":geometry.d_A,"theta_bragg_deg":geometry.theta_bragg_deg,"surface_hkl":surface_hkl,"in_plane_uvw":uvw,"surface_normal_lab_input":normal_lab,"surface_azimuth_deg":self.surface_azimuth.value(),"miscut_x_deg":self.miscut_x.value(),"miscut_y_deg":self.miscut_y.value(),"detector_azimuth_deg":eta,"two_theta_bragg_deg":geometry.two_theta_bragg_deg,"two_theta_used_deg":geometry.two_theta_used_deg,"ewald_satisfied":geometry.ewald_satisfied,"q_magnitude_Ainv":geometry.q_magnitude_Ainv,"g_magnitude_Ainv":geometry.g_magnitude_Ainv,"relative_magnitude_error":geometry.relative_magnitude_error,"surface_path":{"mode":surface_path.mode,"incident_normal_cosine":surface_path.incident_normal_cosine,"exit_normal_cosine":surface_path.exit_normal_cosine,"compatible":surface_path.compatible,"message":surface_path.message},"motors":[{"name":m.name,"axis":m.axis,"frame":m.frame,"enabled":m.enabled,"limits_deg":[m.minimum_deg,m.maximum_deg],"start_deg":m.current_deg,"solution_deg":next((a for am,a in zip(active,solution.angles_deg) if am is m),None)} for m in motors],"orientation_error_deg":residual_angle,"angular_tolerance_deg":self.angular_tolerance.value(),"angle_surface_normal_to_G_deg":surface_angle,"orientation_reachable":solution.orientation_reachable,"orientation_matrix_zero_crystal_to_lab":R0.tolist(),"orientation_matrix_crystal_to_lab":R.tolist(),"sample_basis_crystal":sample_basis.tolist(),"incident_lab":geometry.incident_lab.tolist(),"exit_lab":geometry.exit_lab.tolist(),"g_lab_Ainv":G_lab.tolist(),"q_lab_Ainv":q.tolist(),"solver_evaluations":solution.evaluations,"solver_message":solution.message,"plate_size_mm":{"width":width,"height":height,"thickness":thickness},"visualization_mode":str(self.mode_combo.currentData()),"conventions":{"incident_beam_lab":[1,0,0],"detector_exit_direction":"(cos(2theta), sin(2theta) cos(eta), sin(2theta) sin(eta))","reciprocal_basis":"2*pi*A^(-T)","motor_sequence":"table order; lab axes are fixed; stage axes follow previous stage rotations; sample axes use R C R_axis C^T"}}
+            attenuation_lines = []
+            if attenuation.available:
+                attenuation_lines = [
+                    "Ослабление пучка (XrayLib, узкопучковая оценка):",
+                    f"E = {attenuation.energy_keV:.8g} keV; состав ячейки = {attenuation.formula_cell}; ρ = {attenuation.density_g_cm3:.8g} g/cm³",
+                    f"μ/ρ = {attenuation.mass_attenuation_cm2_g:.8g} cm²/g; μ = {attenuation.linear_attenuation_mm_inv:.8g} mm⁻¹",
+                    f"Входной путь = {attenuation_data['incident_path_mm']:.6g} mm; Tвх = {attenuation_data['incident_transmission']:.7g}",
+                    f"Выходной путь = {attenuation_data['exit_path_mm']:.6g} mm; Tвых = {attenuation_data['exit_transmission']:.7g}",
+                    f"Фактор поглощения для центральной точки рассеяния exp[-μ(sвх+sвых)] = {attenuation_data['combined_absorption_factor']:.7g}",
+                    "Цветовой градиент контрастно усилен; приведённые T — точные экспоненциальные передачи.",
+                    "Это только ослабление вдоль центральной траектории; структурный фактор, отражательная способность и динамическая дифракция не моделируются.",
+                ]
+            else:
+                attenuation_lines = [f"Физическое ослабление не рассчитано: {attenuation.reason or 'нет необходимых данных'}."]
+            result_lines = [
+                f"Материал: {model.display_name}", f"Рефлекс: {hkl}    d = {geometry.d_A:.9g} Å",
+                f"λ = {wavelength:.9g} Å    θB = {geometry.theta_bragg_deg:.8f}°    2θB = {geometry.two_theta_bragg_deg:.8f}°",
+                f"2θ детектора = {geometry.two_theta_used_deg:.8f}°    η = {eta:.5f}°",
+                f"|G| = {geometry.g_magnitude_Ainv:.10g} Å⁻¹    |Q| = {geometry.q_magnitude_Ainv:.10g} Å⁻¹",
+                f"Относительное несовпадение модулей = {geometry.relative_magnitude_error:.6g}",
+                f"Проверка |Q|=|G|: {'по построению (авто 2θ)' if self.auto_two_theta.isChecked() else ('пройдена' if geometry.ewald_satisfied else 'не пройдена по измеренному 2θ')}",
+                f"Угловая невязка G_lab ↔ Q_lab = {residual_angle:.8f}° (допуск {self.angular_tolerance.value():g}°)",
+                f"Угол между нормалью поверхности и G = {surface_angle:.5f}°",
+                f"n·kᵢ = {surface_path.incident_normal_cosine:+.6f}; n·k_f = {surface_path.exit_normal_cosine:+.6f}",
+                f"Путь луча: {surface_path.message}", "", *attenuation_lines,
+                "", "Расчётные положения моторов:", *motor_lines, "", multiplicity,
+                "Геометрическая достижимость не означает ненулевой структурный фактор или измеримую интенсивность.",
+            ]
+            self.result_text.setPlainText("\n".join(result_lines))
+            self._last_export = {"model_id":model.model_id,"model_name":model.display_name,"cell_lengths_A":cell.cell_lengths_A,"cell_angles_deg":cell.cell_angles_deg,"direct_basis_A":cell.direct_basis_A.tolist(),"reciprocal_basis_Ainv":cell.reciprocal_basis_Ainv.tolist(),"hkl":hkl,"wavelength_A":wavelength,"d_A":geometry.d_A,"theta_bragg_deg":geometry.theta_bragg_deg,"surface_hkl":surface_hkl,"in_plane_uvw":uvw,"surface_normal_lab_input":normal_lab,"surface_azimuth_deg":self.surface_azimuth.value(),"miscut_x_deg":self.miscut_x.value(),"miscut_y_deg":self.miscut_y.value(),"detector_azimuth_deg":eta,"two_theta_bragg_deg":geometry.two_theta_bragg_deg,"two_theta_used_deg":geometry.two_theta_used_deg,"ewald_satisfied":geometry.ewald_satisfied,"q_magnitude_Ainv":geometry.q_magnitude_Ainv,"g_magnitude_Ainv":geometry.g_magnitude_Ainv,"relative_magnitude_error":geometry.relative_magnitude_error,"surface_path":{"mode":surface_path.mode,"incident_normal_cosine":surface_path.incident_normal_cosine,"exit_normal_cosine":surface_path.exit_normal_cosine,"compatible":surface_path.compatible,"message":surface_path.message},"motors":[{"name":m.name,"axis":m.axis,"frame":m.frame,"enabled":m.enabled,"limits_deg":[m.minimum_deg,m.maximum_deg],"start_deg":m.current_deg,"solution_deg":next((a for am,a in zip(active,solution.angles_deg) if am is m),None)} for m in motors],"orientation_error_deg":residual_angle,"angular_tolerance_deg":self.angular_tolerance.value(),"angle_surface_normal_to_G_deg":surface_angle,"orientation_reachable":solution.orientation_reachable,"orientation_matrix_zero_crystal_to_lab":R0.tolist(),"orientation_matrix_crystal_to_lab":R.tolist(),"sample_basis_crystal":sample_basis.tolist(),"incident_lab":geometry.incident_lab.tolist(),"exit_lab":geometry.exit_lab.tolist(),"g_lab_Ainv":G_lab.tolist(),"q_lab_Ainv":q.tolist(),"solver_evaluations":solution.evaluations,"solver_message":solution.message,"plate_size_mm":{"width":width,"height":height,"thickness":thickness},"attenuation":attenuation_data,"visualization_mode":str(self.mode_combo.currentData()),"conventions":{"incident_beam_lab":[1,0,0],"detector_exit_direction":"(cos(2theta), sin(2theta) cos(eta), sin(2theta) sin(eta))","reciprocal_basis":"2*pi*A^(-T)","motor_sequence":"table order; lab axes are fixed; stage axes follow previous stage rotations; sample axes use R C R_axis C^T"}}
             self.export_button.setEnabled(True)
         except Exception as exc:
             self.status_label.setText(f"Ошибка расчёта: {exc}")

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QMenu, QToolButton, QWidget, QWidgetAction
+from PyQt6.QtWidgets import QButtonGroup, QHBoxLayout, QMenu, QToolButton, QWidget, QWidgetAction
 
 from roc_mcs.gui.components.icon_provider import svg_icon
 from roc_mcs.gui.roi_explorer.map_tools_widget import SmartDropdownButton
@@ -49,6 +49,7 @@ class CrystalGeometryToolsWidget(QWidget):
     reset_view_requested = pyqtSignal()
     camera_axis_direction_requested = pyqtSignal(str, int)
     perspective_view_requested = pyqtSignal()
+    orthographic_view_requested = pyqtSignal()
     lab_axes_toggled = pyqtSignal(bool)
     crystal_axes_toggled = pyqtSignal(bool)
     planes_extended_toggled = pyqtSignal(bool)
@@ -117,9 +118,23 @@ class CrystalGeometryToolsWidget(QWidget):
         orientation_row = QHBoxLayout(self._orientation_panel)
         orientation_row.setContentsMargins(1, 1, 1, 1)
         orientation_row.setSpacing(1)
-        self.perspective_button = self._popup_button(self._orientation_panel, "vtk_camera_perspective.svg", "Стандартный перспективный изометрический ракурс")
+        self._projection_group = QButtonGroup(self)
+        self._projection_group.setExclusive(True)
+        self.perspective_button = self._popup_button(
+            self._orientation_panel, "vtk_camera_perspective.svg",
+            "Перспективная проекция · стандартный изометрический ракурс", checkable=True,
+        )
+        self.perspective_button.setChecked(True)
+        self._projection_group.addButton(self.perspective_button)
         self.perspective_button.clicked.connect(self._queue_perspective)
         orientation_row.addWidget(self.perspective_button)
+        self.orthographic_button = self._popup_button(
+            self._orientation_panel, "vtk_camera_orthographic.svg",
+            "Ортографическая (параллельная) проекция · без перспективного уменьшения", checkable=True,
+        )
+        self._projection_group.addButton(self.orthographic_button)
+        self.orthographic_button.clicked.connect(self._queue_orthographic)
+        orientation_row.addWidget(self.orthographic_button)
         self.camera_axis_buttons = {}
         for axis in ("x", "y", "z"):
             button = _DirectionalAxisButton(axis, self._orientation_panel)
@@ -254,15 +269,29 @@ class CrystalGeometryToolsWidget(QWidget):
             return
         if request[0] == "axis":
             self.camera_axis_direction_requested.emit(request[1], request[2])
+        elif request[0] == "orthographic":
+            self.orthographic_view_requested.emit()
         else:
             self.perspective_view_requested.emit()
+
+    def _queue_orthographic(self):
+        self._pending_camera_preset = ("orthographic",)
+        self._camera_preset_timer.start(0)
+
+    def set_projection_state(self, *, perspective):
+        self.perspective_button.blockSignals(True)
+        self.orthographic_button.blockSignals(True)
+        self.perspective_button.setChecked(bool(perspective))
+        self.orthographic_button.setChecked(not bool(perspective))
+        self.perspective_button.blockSignals(False)
+        self.orthographic_button.blockSignals(False)
 
     def _set_icon_sizes(self):
         size = QSize(self._icon_size(), self._icon_size())
         for button in (self.fit_button, self.orientation_button, self.axes_button, self.scene_objects_button):
             button.setIconSize(size)
             button.setProperty("toolbarControl", True)
-        for button in (self.perspective_button, *self.camera_axis_buttons.values(), self.lab_axes_button, self.crystal_axes_button, self.planes_extended_button):
+        for button in (self.perspective_button, self.orthographic_button, *self.camera_axis_buttons.values(), self.lab_axes_button, self.crystal_axes_button, self.planes_extended_button):
             button.setIconSize(QSize(max(10, size.width()-2), max(10, size.height()-2)))
 
     def apply_theme(self, theme=None):
@@ -273,6 +302,7 @@ class CrystalGeometryToolsWidget(QWidget):
                  (self.axes_button, "vtk_axes_info.svg", False),
                  (self.scene_objects_button, "vtk_scene_objects_1.svg", False),
                  (self.perspective_button, "vtk_camera_perspective.svg", True),
+                 (self.orthographic_button, "vtk_camera_orthographic.svg", True),
                  (self.lab_axes_button, "vtk_axes_info.svg", False),
                  (self.crystal_axes_button, "vtk_axes_triad_1.svg", True),
                  (self.planes_extended_button, "vtk_theta_plane_1.svg", False))
@@ -305,5 +335,5 @@ class CrystalGeometryToolsWidget(QWidget):
         enabled = bool(available)
         for button in (self.fit_button, self.orientation_button, self.axes_button, self.scene_objects_button):
             button.setEnabled(enabled)
-        for button in (self.perspective_button, *self.camera_axis_buttons.values(), self.lab_axes_button, self.crystal_axes_button, self.planes_extended_button):
+        for button in (self.perspective_button, self.orthographic_button, *self.camera_axis_buttons.values(), self.lab_axes_button, self.crystal_axes_button, self.planes_extended_button):
             button.setEnabled(enabled)

@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from itertools import product
+import math
 
 import numpy as np
 import vtk
+
+from roc_mcs.diffraction_geometry.attenuation import centered_box_half_chord_mm
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:
@@ -77,6 +80,14 @@ class CrystalGeometryScene:
         self.render_window = render_window
         self.interactor = interactor
         self.renderer = vtk.vtkRenderer()
+        self._depth_peeling_requested = False
+        try:
+            self.renderer.SetUseDepthPeeling(1)
+            self.renderer.SetMaximumNumberOfPeels(80)
+            self.renderer.SetOcclusionRatio(0.05)
+            self._depth_peeling_requested = True
+        except (AttributeError, RuntimeError):
+            pass
         if self.render_window is not None:
             self.render_window.AddRenderer(self.renderer)
         self.interactor_style = None
@@ -88,6 +99,9 @@ class CrystalGeometryScene:
             self.interactor.SetInteractorStyle(self.interactor_style)
         self._closed = False
         self._last_snapshot = None
+        self._projection_mode = "perspective"
+        self._camera_initialized = False
+        self._beam_path_metrics = {}
         self._planes_extended = True
         self._lab_axes_visible = True
         self._crystal_axes_visible = False
@@ -337,6 +351,89 @@ class CrystalGeometryScene:
         self.renderer.AddActor(actor)
         return actor
 
+    def _cone_arrowhead(self, end, direction, color, size):
+        d = _unit(direction)
+        head = max(float(size), 1e-4)
+        cone = vtk.vtkConeSource()
+        cone.SetCenter(*(np.asarray(end, dtype=np.float64) - d * head * 0.45))
+        cone.SetDirection(*map(float, d))
+        cone.SetHeight(head)
+        cone.SetRadius(head * 0.34)
+        cone.SetResolution(18)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(cone.GetOutputPort())
+        actor = vtk.vtkActor()
+        actor.SetMapper(mapper)
+        actor.GetProperty().SetColor(*color)
+        actor.GetProperty().SetSpecular(0.25)
+        actor.GetProperty().SetSpecularPower(25)
+        actor.PickableOff()
+        self.renderer.AddActor(actor)
+        return actor
+
+    def _draw_beam_gradient(self, start, end, color, mu_mm_inv, path_length_mm, width=3.0):
+        """Нарисовать внутренний участок луча с цветом по Beer–Lambert T(s)."""
+        p0 = np.asarray(start, dtype=np.float64)
+        p1 = np.asarray(end, dtype=np.float64)
+        direction = p1 - p0
+        distance = float(np.linalg.norm(direction))
+        if distance <= 1e-12:
+            return
+        direction /= distance
+        mu = max(0.0, float(mu_mm_inv))
+        path_length = max(0.0, float(path_length_mm))
+        total_transmission = math.exp(-min(mu * path_length, 745.0))
+        visual_denominator = max(1.0 - total_transmission, 0.02)
+        base = np.asarray(color, dtype=np.float64)
+        muted = np.asarray(self._muted, dtype=np.float64)
+        segments = 32
+        for index in range(segments):
+            t0, t1 = index / segments, (index + 1) / segments
+            tm = 0.5 * (t0 + t1)
+            path_s = path_length * tm
+            transmission = math.exp(-min(mu * path_s, 745.0))
+            visual_loss = float(np.clip((1.0 - transmission) / visual_denominator, 0.0, 1.0))
+            visual_level = 1.0 - 0.72 * visual_loss
+            segment_color = muted + (base - muted) * visual_level
+            opacity = 0.96 - 0.52 * visual_loss
+            self._line(p0 + direction * (distance * t0), p0 + direction * (distance * t1),
+                       tuple(map(float, segment_color)), width, opacity)
+
+    def _draw_beam_pair(self, incident, exit_direction, basis, dimensions, scale, attenuation):
+        """Луч через центральную точку образца; рассеяние и его эффективность не моделируются."""
+        ki, kf = _unit(incident), _unit(exit_direction)
+        incident_half = centered_box_half_chord_mm(ki, basis, dimensions)
+        exit_half = centered_box_half_chord_mm(kf, basis, dimensions)
+        extent = scale * 1.22
+        incident_entry = -ki * incident_half
+        exit_point = kf * exit_half
+        orange = (0.95, 0.58, 0.18)
+        gold = (0.92, 0.69, 0.25)
+        has_mu = bool(attenuation and attenuation.get("available") and attenuation.get("linear_attenuation_mm_inv") is not None)
+        mu = float(attenuation["linear_attenuation_mm_inv"]) if has_mu else 0.0
+        t_in = math.exp(-min(mu * incident_half, 745.0))
+        t_out = math.exp(-min(mu * exit_half, 745.0))
+        t_pair = t_in * t_out
+
+        self._line(-ki * extent, incident_entry, orange, 3.0, 0.98)
+        if has_mu and mu > 0.0:
+            self._draw_beam_gradient(incident_entry, np.zeros(3), orange, mu, incident_half, 3.0)
+            self._draw_beam_gradient(np.zeros(3), exit_point, gold, mu, exit_half, 3.0)
+        else:
+            self._line(incident_entry, np.zeros(3), orange, 3.0, 0.95)
+            self._line(np.zeros(3), exit_point, gold, 3.0, 0.95)
+        self._line(exit_point, kf * extent, gold, 3.0, max(0.18, 0.95 * t_out) if has_mu else 0.98)
+        self._cone_arrowhead(np.zeros(3), ki, orange, min(scale * 0.16, 0.16))
+        self._cone_arrowhead(kf * extent, kf, gold, min(scale * 0.16, 0.16))
+        self._text("kᵢ", -ki * (extent * 0.93), orange, 14)
+        self._text("k_f", kf * (extent * 1.04), gold, 14)
+        self._beam_path_metrics = {
+            "incident_path_mm": incident_half, "exit_path_mm": exit_half,
+            "incident_transmission": t_in, "exit_transmission": t_out,
+            "combined_absorption_factor": t_pair, "mu_mm_inv": mu if has_mu else None,
+        }
+        return self._beam_path_metrics
+
     def _text(self, text, position, color=None, size=15):
         actor = vtk.vtkBillboardTextActor3D()
         actor.SetInput(str(text))
@@ -356,20 +453,7 @@ class CrystalGeometryScene:
         end = start + direction * float(length)
         head = min(float(length) * 0.17, 0.16)
         self._line(start, end - direction * head * 0.72, color, width)
-        cone = vtk.vtkConeSource()
-        cone.SetCenter(*(end - direction * head * 0.45))
-        cone.SetDirection(*direction)
-        cone.SetHeight(head)
-        cone.SetRadius(head * 0.34)
-        cone.SetResolution(18)
-        mapper = vtk.vtkPolyDataMapper()
-        mapper.SetInputConnection(cone.GetOutputPort())
-        actor = vtk.vtkActor()
-        actor.SetMapper(mapper)
-        actor.GetProperty().SetColor(*color)
-        actor.GetProperty().SetSpecular(0.25)
-        actor.GetProperty().SetSpecularPower(25)
-        self.renderer.AddActor(actor)
+        self._cone_arrowhead(end, direction, color, head)
         self._text(label, end + direction * label_offset, color, 14)
 
     def _plane_quad(self, center, normal, size):
@@ -480,6 +564,7 @@ class CrystalGeometryScene:
             direction = np.array([1.0, -1.0, 1.0])
         direction = _unit(direction)
         parallel = int(camera.GetParallelProjection())
+        self._projection_mode = "orthographic" if parallel else "perspective"
         self.renderer.ResetCamera(*bounds.tolist())
         focal = np.asarray(camera.GetFocalPoint(), dtype=np.float64)
         distance = max(float(np.linalg.norm(np.asarray(camera.GetPosition()) - focal)), 1.0)
@@ -505,12 +590,48 @@ class CrystalGeometryScene:
         camera.SetPosition(*map(float, center + direction * diagonal))
         camera.SetViewUp(0.0, 0.0, 1.0)
         camera.OrthogonalizeViewUp()
+        camera.SetViewAngle(28.0)
         camera.SetParallelProjection(0)
         self.renderer.ResetCamera(*bounds.tolist())
         camera.SetViewUp(0.0, 0.0, 1.0)
         camera.OrthogonalizeViewUp()
+        camera.SetViewAngle(28.0)
         camera.SetParallelProjection(0)
+        self._projection_mode = "perspective"
         self.renderer.ResetCameraClippingRange(*bounds.tolist())
+        self._recover_camera_interaction()
+        self._request_render()
+
+    def set_orthographic_view(self):
+        """Включить параллельную проекцию, сохранив текущее направление камеры."""
+        bounds = self._camera_bounds()
+        if bounds is None:
+            return
+        self._recover_camera_interaction()
+        camera = self.renderer.GetActiveCamera()
+        old_position = np.asarray(camera.GetPosition(), dtype=np.float64)
+        old_focal = np.asarray(camera.GetFocalPoint(), dtype=np.float64)
+        old_up = np.asarray(camera.GetViewUp(), dtype=np.float64)
+        direction = old_position - old_focal
+        if np.linalg.norm(direction) <= 1e-12:
+            direction = np.array([1.0, -1.0, 1.0])
+        direction = _unit(direction)
+        center = np.array([(bounds[0] + bounds[1]) * 0.5,
+                           (bounds[2] + bounds[3]) * 0.5,
+                           (bounds[4] + bounds[5]) * 0.5])
+        diagonal = max(float(np.linalg.norm([bounds[1]-bounds[0], bounds[3]-bounds[2], bounds[5]-bounds[4]])), 1.0)
+        camera.SetFocalPoint(*map(float, center))
+        camera.SetPosition(*map(float, center + direction * diagonal * 2.8))
+        camera.SetViewUp(*map(float, old_up))
+        camera.OrthogonalizeViewUp()
+        camera.ParallelProjectionOn()
+        self.renderer.ResetCamera(*bounds.tolist())
+        camera.SetFocalPoint(*map(float, center))
+        camera.SetViewUp(*map(float, old_up))
+        camera.OrthogonalizeViewUp()
+        camera.ParallelProjectionOn()
+        self.renderer.ResetCameraClippingRange(*bounds.tolist())
+        self._projection_mode = "orthographic"
         self._recover_camera_interaction()
         self._request_render()
 
@@ -528,6 +649,8 @@ class CrystalGeometryScene:
         direction, up = directions[axis]
         camera = self.renderer.GetActiveCamera()
         projection = int(camera.GetParallelProjection())
+        if not projection:
+            camera.SetViewAngle(28.0)
         camera.SetFocalPoint(*map(float, center))
         camera.SetPosition(*map(float, center + direction * int(polarity) * radius * 2.8))
         camera.SetViewUp(*map(float, up))
@@ -558,8 +681,8 @@ class CrystalGeometryScene:
 
         ki = _unit(snapshot["incident_lab"])
         kf = _unit(snapshot["exit_lab"])
-        self._arrow(-ki * scale * 1.22, ki, scale * 1.22, (0.95, 0.58, 0.18), "kᵢ", 3.0)
-        self._arrow(np.zeros(3), kf, scale * 1.22, (0.92, 0.69, 0.25), "k_f", 3.0)
+        attenuation = snapshot.get("beam_attenuation") or {}
+        self._draw_beam_pair(ki, kf, plate_basis, dimensions, scale, attenuation)
         self._arrow(np.zeros(3), Ghat, scale * 0.70, (0.87, 0.30, 0.58), "G(hkl)", 2.8, 0.12)
         self._arrow(np.zeros(3), _unit(snapshot["q_lab"]), scale * 0.84, (0.13, 0.67, 0.64), "Q = k_f − kᵢ", 2.8, 0.12)
         self._arrow(np.zeros(3), snapshot["surface_normal_lab"], scale * 0.82, (0.95, 0.48, 0.18), "nпов", 2.2)
@@ -576,19 +699,35 @@ class CrystalGeometryScene:
         self._text(plane_label, (-0.55*scale, 0.62*scale, 0.48*scale), self._muted, 10)
         self._text("Контур и заливка центрального сечения соответствуют точной геометрии образца", (-0.55*scale, 0.62*scale, 0.42*scale), self._muted, 9)
         self._text("G и Q показаны по направлению; их модули см. в численном отчёте", (-0.55*scale, 0.62*scale, 0.36*scale), self._muted, 9)
+        if attenuation.get("available") and self._beam_path_metrics:
+            metric = self._beam_path_metrics
+            beam_note = (f"μ={metric['mu_mm_inv']:.4g} mm⁻¹ · "
+                         f"Tвх={metric['incident_transmission']:.4g} · "
+                         f"Tвых={metric['exit_transmission']:.4g} · "
+                         f"Tпуть={metric['combined_absorption_factor']:.4g}")
+            self._text(beam_note, (-0.55*scale, 0.62*scale, 0.30*scale), self._muted, 9)
+        else:
+            self._text("Физическое ослабление не рассчитано: нет μ(E) для материала", (-0.55*scale, 0.62*scale, 0.30*scale), self._muted, 9)
 
         self._update_crystal_axes_marker(R @ A)
         if self._crystal_axes_widget is not None:
             self._crystal_axes_widget.SetEnabled(int(self._crystal_axes_visible))
         self.renderer.ResetCameraClippingRange()
-        if not getattr(self, "_camera_initialized", False):
-            self.renderer.ResetCamera()
+        if not self._camera_initialized:
             camera = self.renderer.GetActiveCamera()
-            camera.SetPosition(scale * 2.4, -scale * 3.2, scale * 2.5)
+            direction = _unit(np.array((2.4, -3.2, 2.5), dtype=np.float64))
             camera.SetFocalPoint(0.0, 0.0, 0.0)
+            camera.SetPosition(*map(float, direction * scale * 3.2))
             camera.SetViewUp(0.0, 0.0, 1.0)
-            camera.ParallelProjectionOn()
-            camera.SetParallelScale(scale * 1.85)
+            camera.OrthogonalizeViewUp()
+            camera.SetViewAngle(28.0)
+            camera.SetParallelProjection(0)
+            bounds = self._camera_bounds()
+            if bounds is not None:
+                self.renderer.ResetCamera(*bounds.tolist())
+            camera.SetViewAngle(28.0)
+            camera.SetParallelProjection(0)
+            self._projection_mode = "perspective"
             self._camera_initialized = True
         self.renderer.ResetCameraClippingRange()
         self._request_render()
