@@ -46,6 +46,8 @@ from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR, COMPACT_PLOT_T
 from roc_mcs.gui.roi_explorer.map_tools_widget import pooling_preview_pixmap
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, apply_popup_theme, resolve_theme, theme_colors
 from roc_mcs.gui.roi_explorer.hkl_results_panel import HklResultsPanel
+from .stage_popup_style import apply_stage_popup_style
+from .hkl_method_help_dialog import HklMethodHelpDialog
 
 
 # Keep the initial values and the in-form reset action in one place. These are
@@ -61,6 +63,7 @@ _PEAK_FORM_DEFAULTS = {
     "use_interpolated_data": False,
 }
 _PEAK_PROMINENCE_MODE_DEFAULTS = {"sigma": 3.0, "fraction": 0.07}
+
 
 
 class _ElidingStatusLabel(QLabel):
@@ -1279,6 +1282,29 @@ class ProcessingWorkbenchWidget(QWidget):
             stage_popup = self._active_stage_popup
             if stage_popup is not None:
                 apply_widget_palette(stage_popup, self._theme)
+                apply_stage_popup_style(
+                    stage_popup,
+                    compact_form=bool(getattr(stage_popup, "_stage_compact_form", False)),
+                )
+                info_button = getattr(stage_popup, "_stage_info_button", None)
+                if (
+                    info_button is not None
+                    and getattr(stage_popup, "_stage_info_svg_icon", False)
+                ):
+                    info_button.setIcon(svg_icon(
+                        ICON_DIR / "info_circle_icon.svg",
+                        widget=info_button,
+                        size=13,
+                        color=colors["muted"],
+                    ))
+                run_button = getattr(stage_popup, "_stage_run_button", None)
+                if run_button is not None and not run_button.icon().isNull():
+                    run_button.setIcon(svg_icon(
+                        ICON_DIR / "run_icon.svg",
+                        widget=run_button,
+                        size=self._global_icon_size(),
+                        color=colors["text"],
+                    ))
                 stage_panel = getattr(stage_popup, "_stage_hkl_panel", None)
                 if stage_panel is not None:
                     stage_panel.apply_theme(self._theme)
@@ -2227,17 +2253,9 @@ class ProcessingWorkbenchWidget(QWidget):
                 "Для каталога других кристаллов установите xraylib; для Darwin widths "
                 "дополнительно требуется crystalpy."
             )
-        explanation = (
-            "Измеренное |Δθ| восстанавливается из исходных θ по точным peak_id в "
-            "branch_catalog; остатки после совмещения не используются. Теоретические "
-            "Δθ ранжируются по абсолютному отклонению от медианы измерений. Ранг — "
-            "геометрическое совпадение, не вероятность и не оценка интенсивности."
-        )
         information_text = (
             "ДОСТУПНОСТЬ РАСЧЁТНЫХ БИБЛИОТЕК\n\n"
             + dependency_message
-            + "\n\nМЕТОДИКА И ИНТЕРПРЕТАЦИЯ РАНГА\n\n"
-            + explanation
             + "\n\nЧТЕНИЕ ГРАФИКА И ТАБЛИЦЫ\n\n"
             + "Интервал на графике соответствует Q10–Q90 измерений; круг отмечает "
             "медиану, ромб — лучшее теоретическое Δθ. Ранг на графике рефлексов "
@@ -3180,13 +3198,21 @@ class ProcessingWorkbenchWidget(QWidget):
         root.setContentsMargins(8, 5, 8, 6)
         root.setSpacing(4)
 
-        header = QHBoxLayout()
+        header_surface = QWidget(popup)
+        header_surface.setObjectName("processingStageHeader")
+        header_surface.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        header = QHBoxLayout(header_surface)
         header.setContentsMargins(1, 0, 1, 0)
         header.setSpacing(6)
+        header_accent = QFrame(header_surface)
+        header_accent.setObjectName("processingStageHeaderAccent")
+        header_accent.setFixedWidth(2)
+        header_accent.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        header.addWidget(header_accent, 0)
         title = _PopupDragTitle(
             f"<b>{html_escape(spec.label)}</b>"
             f"  ·  вход: {html_escape(parent.label)}",
-            popup,
+            header_surface,
         )
         title.setTextFormat(Qt.TextFormat.RichText)
         if existing_node_id is not None:
@@ -3208,7 +3234,7 @@ class ProcessingWorkbenchWidget(QWidget):
         header.addWidget(title, 1)
         info_button = None
         if has_stage_info:
-            info_button = QToolButton(popup)
+            info_button = QToolButton(header_surface)
             info_button.setObjectName("processingStageInfoButton")
             info_button.setAutoRaise(False)
             info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -3233,7 +3259,7 @@ class ProcessingWorkbenchWidget(QWidget):
                 )
             header.addWidget(info_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        close_button = QToolButton(popup)
+        close_button = QToolButton(header_surface)
         close_button.setObjectName("processingStageCloseButton")
         close_button.setAutoRaise(True)
         close_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -3243,7 +3269,7 @@ class ProcessingWorkbenchWidget(QWidget):
         close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close_button.clicked.connect(popup.close)
         header.addWidget(close_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(header)
+        root.addWidget(header_surface)
 
         scroll = QScrollArea(popup)
         scroll.setObjectName("processingStageFormScroll")
@@ -3398,42 +3424,7 @@ class ProcessingWorkbenchWidget(QWidget):
             "peaks.detect", "theory.identify_hkl", "preprocess.pool",
             "preprocess.detector_bad_pixels",
         }
-        spin_min_height = 18 if compact_form else 21
-        spin_max_height = 21 if compact_form else 25
-        popup_colors = theme_colors(self._theme)
-        popup.setStyleSheet(
-            "QFrame#processingStagePopup { background:palette(window); color:palette(window-text); "
-            "border:1px solid palette(mid); border-radius:5px; }"
-            "QFrame#processingStagePopup QLabel { background:transparent; color:palette(window-text); font-size:9px; }"
-            f"QFrame#processingStagePopup QLabel#hklStageStatus {{ color:{popup_colors['muted']}; font-size:9px; padding:3px 2px; }}"
-            "QFrame#processingStagePopup QSpinBox, QFrame#processingStagePopup QDoubleSpinBox { "
-            f"font-size:10px; min-height:{spin_min_height}px; max-height:{spin_max_height}px; padding:0px 3px; "
-            "background:palette(base); color:palette(text); border:1px solid palette(mid); border-radius:3px; }"
-            "QFrame#processingStagePopup QComboBox, QFrame#processingStagePopup QLineEdit { "
-            f"font-size:9px; min-height:{18 if compact_form else 21}px; max-height:{21 if compact_form else 25}px; padding:1px 3px; "
-            "background:palette(base); color:palette(text); border:1px solid palette(mid); border-radius:3px; }"
-            "QFrame#processingStagePopup QCheckBox { font-size:9px; spacing:4px; }"
-            "QFrame#processingStagePopup QPushButton { font-size:9px; padding:3px 8px; "
-            "background:palette(button); color:palette(button-text); border:1px solid palette(mid); border-radius:3px; }"
-            "QFrame#processingStagePopup QPushButton:hover, QFrame#processingStagePopup QToolButton:hover { "
-            "background:palette(midlight); }"
-            "QToolButton#processingStageCloseButton, QToolButton#processingStageRunButton { "
-            "min-width:22px; max-width:30px; min-height:22px; max-height:30px; "
-            "padding:0; margin:0; border:1px solid transparent; border-radius:3px; "
-            "background:transparent; }"
-            "QToolButton#processingStageInfoButton { min-width:20px; max-width:20px; "
-            "min-height:20px; max-height:20px; padding:0; margin:0; "
-            "border:1px solid transparent; border-radius:4px; background:transparent; }"
-            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover, "
-            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:pressed, "
-            "QFrame#processingStagePopup QToolButton#processingStageInfoButton:focus { "
-            "background:transparent; border-color:transparent; outline:0; }"
-            "QToolButton#processingStageCloseButton:hover, "
-            "QToolButton#processingStageRunButton:hover { "
-            "background:palette(midlight); border-color:palette(mid); }"
-            "QWidget#compactSpatialPoolingForm QLabel { font-size:9px; }"
-            "QLabel#poolingCompactNote { color:palette(placeholderText); font-size:8px; }"
-        )
+        apply_stage_popup_style(popup, compact_form=compact_form)
         if has_stage_info and info_button is not None:
             # Share the repository's existing info glyph between HKL and bad
             # pixels. The unframed control remains visually neutral in every
@@ -3450,6 +3441,8 @@ class ProcessingWorkbenchWidget(QWidget):
                 info_icon = info_button.style().standardIcon(
                     QStyle.StandardPixmap.SP_MessageBoxInformation
                 )
+            popup._stage_info_button = info_button
+            popup._stage_info_svg_icon = not info_icon.isNull()
             if info_icon.isNull():
                 info_button.setText("i")
                 info_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
@@ -3458,17 +3451,26 @@ class ProcessingWorkbenchWidget(QWidget):
             info_button.setIconSize(QSize(13, 13))
 
             def show_stage_help(_checked: bool = False) -> None:
+                additional_information = str(
+                    form_info.get("information_text", "")
+                ).strip()
+                if is_hkl_stage:
+                    # HKL formulas are rendered as real display-math images;
+                    # the scientific calculation and its inputs are untouched.
+                    help_dialog = HklMethodHelpDialog(
+                        popup,
+                        additional_information=additional_information,
+                        theme=self._theme,
+                    )
+                    help_dialog.exec()
+                    return
+
                 help_dialog = QMessageBox(popup)
-                help_dialog.setWindowTitle(
-                    "Справка · теоретическая идентификация HKL"
-                    if is_hkl_stage else
-                    "Справка · исключение битых пикселей"
-                )
+                help_dialog.setWindowTitle("Справка · исключение битых пикселей")
                 help_dialog.setIcon(QMessageBox.Icon.Information)
                 help_dialog.setTextFormat(Qt.TextFormat.PlainText)
                 help_dialog.setText(
-                    str(form_info.get("information_text", "")).strip()
-                    or "Справочная информация для этапа не задана."
+                    additional_information or "Справочная информация для этапа не задана."
                 )
                 help_dialog.setTextInteractionFlags(
                     Qt.TextInteractionFlag.TextSelectableByMouse
@@ -3561,6 +3563,7 @@ class ProcessingWorkbenchWidget(QWidget):
         popup._stage_hkl_panel = hkl_panel
         popup._stage_hkl_status = hkl_status
         popup._stage_read_only = existing_node_id is not None
+        popup._stage_compact_form = compact_form
         popup._stage_temporary_model_item_index = None
         popup._stage_node_id = existing_node_id
         popup._stage_parent_id = parent_id
