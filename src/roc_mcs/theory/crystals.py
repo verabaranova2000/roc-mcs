@@ -6,7 +6,8 @@ without optional diffraction packages.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import importlib
 import math
@@ -24,6 +25,54 @@ class CrystalReflectionModel(Protocol):
     def allowed_reflections(self, max_index: int) -> Iterator[tuple[int, int, int]]: ...
 
     def d_spacing_A(self, hkl: tuple[int, int, int], lattice_a_A: float | None = None) -> float: ...
+
+
+def unit_cell_volume_A3(
+    parameters_A: Mapping[str, float], angles_deg: Mapping[str, float]
+) -> float:
+    """Return the conventional unit-cell volume from its six metric parameters.
+
+    The angles follow the crystallographic convention: alpha=(b,c),
+    beta=(a,c), gamma=(a,b). The function also validates that the metric is
+    finite and non-degenerate before it is used by XrayLib/CrystalPy.
+    """
+    try:
+        raw_values = tuple(parameters_A[key] for key in ("a", "b", "c")) + tuple(
+            angles_deg[key] for key in ("alpha", "beta", "gamma")
+        )
+        if any(isinstance(value, bool) for value in raw_values):
+            raise ValueError("Логические значения не являются параметрами ячейки")
+        a, b, c = (float(parameters_A[key]) for key in ("a", "b", "c"))
+        alpha_deg, beta_deg, gamma_deg = (
+            float(angles_deg[key]) for key in ("alpha", "beta", "gamma")
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Для ячейки требуются a, b, c, alpha, beta и gamma") from exc
+    values = (a, b, c, alpha_deg, beta_deg, gamma_deg)
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Параметры ячейки должны быть конечными числами")
+    if any(value <= 0.0 for value in (a, b, c)):
+        raise ValueError("Параметры a, b и c должны быть положительными")
+    if any(not 0.0 < value < 180.0 for value in (alpha_deg, beta_deg, gamma_deg)):
+        raise ValueError("Углы alpha, beta и gamma должны находиться между 0° и 180°")
+
+    alpha, beta, gamma = (math.radians(value) for value in (alpha_deg, beta_deg, gamma_deg))
+    metric_determinant = (
+        1.0
+        + 2.0 * math.cos(alpha) * math.cos(beta) * math.cos(gamma)
+        - math.cos(alpha) ** 2
+        - math.cos(beta) ** 2
+        - math.cos(gamma) ** 2
+    )
+    if not math.isfinite(metric_determinant) or metric_determinant <= 1.0e-14:
+        raise ValueError(
+            "Геометрия элементарной ячейки вырождена или физически недопустима "
+            "(неположительный определитель метрического тензора)"
+        )
+    volume = a * b * c * math.sqrt(metric_determinant)
+    if not math.isfinite(volume) or volume <= 0.0:
+        raise ValueError("Не удалось получить положительный объём элементарной ячейки")
+    return float(volume)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +150,26 @@ class XraylibCrystalModel:
         data = self.crystal_data
         return {axis: float(data[axis]) for axis in ("alpha", "beta", "gamma")}
 
+    def with_unit_cell(
+        self, parameters_A: Mapping[str, float], angles_deg: Mapping[str, float]
+    ) -> "XraylibCrystalModel":
+        """Return an isolated model using a caller-supplied cell metric.
+
+        The cached XrayLib record is never modified. The atom list (fractional
+        coordinates, occupancies, Debye parameters, etc.) is deep-copied and
+        retained unchanged; only the six metric parameters and derived volume
+        are replaced. This is a fixed-fractional-basis cell deformation, not an
+        internal-coordinate relaxation.
+        """
+        volume = unit_cell_volume_A3(parameters_A, angles_deg)
+        data = deepcopy(dict(self.crystal_data))
+        for key in ("a", "b", "c"):
+            data[key] = float(parameters_A[key])
+        for key in ("alpha", "beta", "gamma"):
+            data[key] = float(angles_deg[key])
+        data["volume"] = volume
+        return replace(self, crystal_data=data)
+
     def allowed_reflections(self, max_index: int) -> Iterator[tuple[int, int, int]]:
         maximum = _validate_max_index(max_index)
         for h in range(-maximum, maximum + 1):
@@ -118,19 +187,11 @@ class XraylibCrystalModel:
         cell = self.crystal_data
         a, b, c = (float(cell[key]) for key in ("a", "b", "c"))
         angles_deg = tuple(float(cell[key]) for key in ("alpha", "beta", "gamma"))
-        if any(not math.isfinite(value) or value <= 0.0 for value in (a, b, c)):
-            raise ValueError(f"Некорректные параметры ячейки XrayLib для {self.crystal_name}")
-        if any(not math.isfinite(value) or not 0.0 < value < 180.0 for value in angles_deg):
-            raise ValueError(f"Некорректные углы ячейки XrayLib для {self.crystal_name}: {angles_deg}")
+        parameters = {"a": a, "b": b, "c": c}
+        angles = dict(zip(("alpha", "beta", "gamma"), angles_deg))
+        volume = unit_cell_volume_A3(parameters, angles)
         alpha, beta, gamma = (math.radians(value) for value in angles_deg)
         sin_a, sin_b, sin_g = math.sin(alpha), math.sin(beta), math.sin(gamma)
-        volume_factor_sq = (
-            1.0 + 2.0 * math.cos(alpha) * math.cos(beta) * math.cos(gamma)
-            - math.cos(alpha) ** 2 - math.cos(beta) ** 2 - math.cos(gamma) ** 2
-        )
-        if min(abs(sin_a), abs(sin_b), abs(sin_g)) < 1e-12 or volume_factor_sq <= 1e-14:
-            raise ValueError(f"Вырожденная кристаллическая ячейка XrayLib для {self.crystal_name}")
-        volume = a * b * c * math.sqrt(volume_factor_sq)
         astar = b * c * sin_a / volume
         bstar = a * c * sin_b / volume
         cstar = a * b * sin_g / volume
@@ -250,3 +311,10 @@ def get_crystal_model(model_id: str) -> CrystalReflectionModel:
         if crystal_name:
             return _load_xraylib_crystal(crystal_name)
     raise ValueError(f"Неизвестная теоретическая модель кристалла: {model_id!r}")
+
+
+__all__ = [
+    "CrystalReflectionModel", "CubicFccCrystal", "XraylibCrystalModel",
+    "CA_F2_FLUORITE", "available_crystal_models", "get_crystal_model",
+    "register_crystal_model", "xraylib_available", "unit_cell_volume_A3",
+]

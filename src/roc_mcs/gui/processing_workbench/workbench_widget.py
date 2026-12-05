@@ -2117,68 +2117,175 @@ class ProcessingWorkbenchWidget(QWidget):
         default_index = crystal_selector.findData("caf2_fluorite")
         crystal_selector.setCurrentIndex(max(0, default_index))
         crystal_selector.setToolTip(
-            "CaF₂ использует встроенную модель Fm-3m. Параметры остальных материалов "
-            "читаются из выбранной записи базы XrayLib и не редактируются здесь."
+            "CaF₂ использует встроенную кубическую модель Fm-3m (изменяется только a). "
+            "Для материалов XrayLib доступны все шесть параметров метрики ячейки; "
+            "кнопка ↺ восстанавливает значения исходной записи библиотеки."
         )
         layout.addRow("Кристаллическая модель:", crystal_selector)
 
-        # The active page makes the provenance of the unit-cell constants
-        # explicit: CaF2's cubic a is editable; XrayLib constants are database-owned.
-        unit_cell_stack = QStackedWidget()
-        unit_cell_stack.setObjectName("hklUnitCellEditor")
-        builtin_cell_page = QWidget(unit_cell_stack)
-        builtin_cell_row = QHBoxLayout(builtin_cell_page)
-        builtin_cell_row.setContentsMargins(0, 0, 0, 0)
-        builtin_cell_row.setSpacing(5)
-        lattice = self._float_spin(0.1, 100.0, 5.4635, 6)
-        lattice.setSuffix(" Å")
-        lattice.setToolTip(
-            "Параметр a кубической решётки встроенной модели CaF₂; "
-            "для неё a=b=c и α=β=γ=90°."
+        # One compact two-row editor is shared by every crystal model.
+        # XrayLib materials expose all six metric parameters; the built-in
+        # CaF2 model remains cubic and therefore only its single a is editable.
+        unit_cell_widget = QWidget()
+        unit_cell_widget.setObjectName("hklUnitCellEditor")
+        unit_cell_layout = QVBoxLayout(unit_cell_widget)
+        unit_cell_layout.setContentsMargins(0, 0, 0, 0)
+        unit_cell_layout.setSpacing(2)
+
+        cell_controls: dict[str, QDoubleSpinBox] = {}
+        for key, label, suffix, minimum, maximum, decimals, step in (
+            ("a", "a", " Å", 0.000001, 10000.0, 8, 0.001),
+            ("b", "b", " Å", 0.000001, 10000.0, 8, 0.001),
+            ("c", "c", " Å", 0.000001, 10000.0, 8, 0.001),
+            ("alpha", "α", "°", 0.001, 179.999, 6, 0.01),
+            ("beta", "β", "°", 0.001, 179.999, 6, 0.01),
+            ("gamma", "γ", "°", 0.001, 179.999, 6, 0.01),
+        ):
+            control = self._float_spin(minimum, maximum, 1.0 if key in {"a", "b", "c"} else 90.0, decimals)
+            control.setSuffix(suffix)
+            control.setSingleStep(step)
+            control.setKeyboardTracking(False)
+            control.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            control.setFixedWidth(102)
+            control.setToolTip(
+                f"Параметр {label} элементарной ячейки. Значение задаётся в {('ангстремах' if suffix == ' Å' else 'градусах')}. "
+                "Используется в геометрии d(hkl); для XrayLib также передаётся в расчёт структурного фактора."
+            )
+            cell_controls[key] = control
+
+        def make_cell_row(keys: tuple[str, ...], parent: QWidget) -> QHBoxLayout:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(5)
+            for key in keys:
+                group = QWidget(parent)
+                group_layout = QHBoxLayout(group)
+                group_layout.setContentsMargins(0, 0, 0, 0)
+                group_layout.setSpacing(3)
+                caption = QLabel({
+                    "a": "a", "b": "b", "c": "c",
+                    "alpha": "α", "beta": "β", "gamma": "γ",
+                }[key], group)
+                caption.setObjectName("hklInlineFieldCaption")
+                caption.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                caption.setFixedWidth(10)
+                group_layout.addWidget(caption)
+                group_layout.addWidget(cell_controls[key])
+                row.addWidget(group, 0)
+            row.addStretch(1)
+            return row
+
+        unit_cell_layout.addLayout(make_cell_row(("a", "b", "c"), unit_cell_widget))
+        second_cell_row = make_cell_row(("alpha", "beta", "gamma"), unit_cell_widget)
+        cell_reset_button = QToolButton(unit_cell_widget)
+        cell_reset_button.setObjectName("hklUnitCellResetButton")
+        cell_reset_button.setText("↺")
+        cell_reset_button.setAutoRaise(True)
+        cell_reset_button.setFixedSize(25, 24)
+        cell_reset_button.setToolTip(
+            "Восстановить все шесть параметров ячейки из исходной записи XrayLib "
+            "для выбранного материала. Атомные координаты и состав структуры не меняются."
         )
-        lattice_caption = QLabel("a =")
-        lattice_caption.setObjectName("hklInlineFieldCaption")
-        builtin_cell_row.addWidget(lattice_caption)
-        builtin_cell_row.addWidget(lattice)
-        builtin_cell_row.addStretch(1)
-        database_cell_page = QWidget(unit_cell_stack)
-        database_cell_layout = QHBoxLayout(database_cell_page)
-        database_cell_layout.setContentsMargins(0, 0, 0, 0)
-        database_cell_layout.setSpacing(0)
-        database_cell_label = QLabel("Параметры ячейки загружаются из XrayLib")
-        database_cell_label.setObjectName("hklDatabaseCell")
-        database_cell_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        database_cell_label.setWordWrap(False)
-        database_cell_layout.addWidget(database_cell_label)
-        unit_cell_stack.addWidget(builtin_cell_page)
-        unit_cell_stack.addWidget(database_cell_page)
-        layout.addRow("Параметры ячейки:", unit_cell_stack)
+        cell_reset_button.setAccessibleName("Сбросить параметры ячейки к значениям библиотеки")
+        second_cell_row.addWidget(cell_reset_button, 0)
+        unit_cell_layout.addLayout(second_cell_row)
+        unit_cell_widget.setToolTip(
+            "Для материалов XrayLib редактируется метрика ячейки (a, b, c, α, β, γ). "
+            "Дробные координаты атомов, заселённости и параметры Дебая сохраняются из записи библиотеки; "
+            "внутренняя релаксация атомного базиса не выполняется. Для встроенной CaF₂-модели "
+            "сохраняется кубическая геометрия, поэтому доступен только параметр a."
+        )
+        layout.addRow("Параметры ячейки:", unit_cell_widget)
+
+        cell_defaults: dict[str, dict[str, float]] = {"parameters": {}, "angles": {}}
+        cell_source_by_model: dict[str, str] = {}
+
+        def current_cell_values() -> tuple[dict[str, float], dict[str, float]]:
+            return (
+                {key: float(cell_controls[key].value()) for key in ("a", "b", "c")},
+                {key: float(cell_controls[key].value()) for key in ("alpha", "beta", "gamma")},
+            )
+
+        def refresh_cell_reset_state(*_args) -> None:
+            if not cell_defaults["parameters"] or not cell_defaults["angles"]:
+                cell_reset_button.setEnabled(False)
+                return
+            parameters_now, angles_now = current_cell_values()
+            changed = any(
+                not np.isclose(parameters_now[key], cell_defaults["parameters"][key], rtol=0.0, atol=5e-10)
+                for key in ("a", "b", "c")
+            ) or any(
+                not np.isclose(angles_now[key], cell_defaults["angles"][key], rtol=0.0, atol=5e-9)
+                for key in ("alpha", "beta", "gamma")
+            )
+            cell_reset_button.setEnabled(bool(changed))
+            source = cell_source_by_model.get(str(crystal_selector.currentData()), "библиотеки")
+            cell_reset_button.setToolTip(
+                f"Восстановить исходные параметры ячейки из {source} для выбранного материала. "
+                "Атомные координаты и состав структуры не меняются."
+            )
+
+        def restore_library_cell() -> None:
+            if not cell_defaults["parameters"]:
+                return
+            controls = tuple(cell_controls.values())
+            previous_states = [control.blockSignals(True) for control in controls]
+            try:
+                for key, control in cell_controls.items():
+                    value = (
+                        cell_defaults["parameters"][key]
+                        if key in {"a", "b", "c"}
+                        else cell_defaults["angles"][key]
+                    )
+                    control.setValue(float(value))
+            finally:
+                for control, was_blocked in zip(controls, previous_states):
+                    control.blockSignals(was_blocked)
+            refresh_cell_reset_state()
 
         def update_crystal_controls(_index: int = -1) -> None:
             model_id = str(crystal_selector.currentData() or "caf2_fluorite")
-            if model_id == "caf2_fluorite":
-                unit_cell_stack.setCurrentWidget(builtin_cell_page)
-                lattice.setEnabled(True)
-                return
             try:
                 model = get_crystal_model(model_id)
-                cell = model.unit_cell_parameters_A
-                angles = model.unit_cell_angles_deg
-                database_cell_label.setText(
-                    f"a={float(cell['a']):.6g}, b={float(cell['b']):.6g}, "
-                    f"c={float(cell['c']):.6g} Å   ·   "
-                    f"α={float(angles['alpha']):.5g}°, β={float(angles['beta']):.5g}°, "
-                    f"γ={float(angles['gamma']):.5g}°   ·   XrayLib"
+                defaults_parameters = dict(model.unit_cell_parameters_A)
+                defaults_angles = dict(model.unit_cell_angles_deg)
+                if model_id == "caf2_fluorite":
+                    editable_keys = {"a"}
+                    source_label = "встроенной модели CaF₂"
+                else:
+                    editable_keys = {"a", "b", "c", "alpha", "beta", "gamma"}
+                    source_label = "XrayLib"
+                cell_defaults["parameters"] = {key: float(defaults_parameters[key]) for key in ("a", "b", "c")}
+                cell_defaults["angles"] = {key: float(defaults_angles[key]) for key in ("alpha", "beta", "gamma")}
+                cell_source_by_model[model_id] = source_label
+                controls = tuple(cell_controls.values())
+                previous_states = [control.blockSignals(True) for control in controls]
+                try:
+                    for key, control in cell_controls.items():
+                        value = (
+                            cell_defaults["parameters"][key]
+                            if key in {"a", "b", "c"}
+                            else cell_defaults["angles"][key]
+                        )
+                        control.setValue(float(value))
+                        control.setEnabled(key in editable_keys)
+                finally:
+                    for control, was_blocked in zip(controls, previous_states):
+                        control.blockSignals(was_blocked)
+                cell_reset_button.setEnabled(False)
+                cell_reset_button.setToolTip(
+                    f"Восстановить исходные параметры ячейки из {source_label} для выбранного материала."
                 )
-                # Do not overwrite the independent editable CaF2 value when
-                # switching to a database crystal. The validator takes the
-                # database cell as authoritative for this model.
             except Exception as exc:
-                database_cell_label.setText(f"Не удалось прочитать параметры ячейки: {exc}")
-            unit_cell_stack.setCurrentWidget(database_cell_page)
-            lattice.setEnabled(False)
+                cell_reset_button.setEnabled(False)
+                for control in cell_controls.values():
+                    control.setEnabled(False)
+                    control.setToolTip(f"Не удалось загрузить параметры ячейки: {exc}")
 
+        for control in cell_controls.values():
+            control.valueChanged.connect(refresh_cell_reset_state)
         crystal_selector.currentIndexChanged.connect(update_crystal_controls)
+        cell_reset_button.clicked.connect(restore_library_cell)
         update_crystal_controls()
 
         lambda_1 = self._float_spin(0.1, 10.0, 0.7093000, 7)
@@ -2254,7 +2361,18 @@ class ProcessingWorkbenchWidget(QWidget):
                 "дополнительно требуется crystalpy."
             )
         information_text = (
-            "ДОСТУПНОСТЬ РАСЧЁТНЫХ БИБЛИОТЕК\n\n"
+            "ПАРАМЕТРЫ ЭЛЕМЕНТАРНОЙ ЯЧЕЙКИ\n\n"
+            + "Для материалов XrayLib можно изменить a, b, c и α, β, γ. "
+            "Меняется метрика ячейки и её объём; дробные координаты атомов, "
+            "заселённости и параметры Дебая сохраняются из записи XrayLib. "
+            "Это не выполняет релаксацию атомного базиса. Изменённые параметры "
+            "передаются в d(hkl), структурные факторы и, если включён, CrystalPy. "
+            "↺ возвращает исходные значения выбранного материала. Проверяется "
+            "геометрическая допустимость метрики, но не её совместимость с пространственной "
+            "группой исходного кристалла: сохраняйте симметрийные соотношения, если они "
+            "физически требуются. Для встроенной модели CaF₂ сохраняется кубическая "
+            "симметрия: редактируется только a.\n\n"
+            + "ДОСТУПНОСТЬ РАСЧЁТНЫХ БИБЛИОТЕК\n\n"
             + dependency_message
             + "\n\nЧТЕНИЕ ГРАФИКА И ТАБЛИЦЫ\n\n"
             + "Интервал на графике соответствует Q10–Q90 измерений; круг отмечает "
@@ -2263,11 +2381,15 @@ class ProcessingWorkbenchWidget(QWidget):
             "геометрическое совпадение, а не вероятность и не интенсивность."
         )
         self._forms["theory.identify_hkl"].update(
-            crystal_model_id=crystal_selector, lattice_a_A=lattice,
+            crystal_model_id=crystal_selector,
+            lattice_a_A=cell_controls["a"],
+            unit_cell_parameters_A={key: cell_controls[key] for key in ("a", "b", "c")},
+            unit_cell_angles_deg={key: cell_controls[key] for key in ("alpha", "beta", "gamma")},
+            reset_unit_cell=restore_library_cell, reset_unit_cell_button=cell_reset_button,
             lambda_ka1_A=lambda_1, lambda_ka2_A=lambda_2,
             max_miller_index=max_index,
             include_crystalpy=include_crystalpy, crystal_thickness_m=thickness,
-            unit_cell_stack=unit_cell_stack, information_text=information_text,
+            information_text=information_text,
         )
 
     def _request_branch_stats(self, parent_id: str) -> None:
@@ -3026,9 +3148,19 @@ class ProcessingWorkbenchWidget(QWidget):
                 "assignment_margin": form["assignment_margin"].value(),
             }
         if operation_id == "theory.identify_hkl":
+            cell_parameters = {
+                key: control.value()
+                for key, control in form["unit_cell_parameters_A"].items()
+            }
+            cell_angles = {
+                key: control.value()
+                for key, control in form["unit_cell_angles_deg"].items()
+            }
             return {
                 "crystal_model_id": str(form["crystal_model_id"].currentData()),
-                "lattice_a_A": form["lattice_a_A"].value(),
+                "lattice_a_A": cell_parameters["a"],
+                "unit_cell_parameters_A": cell_parameters,
+                "unit_cell_angles_deg": cell_angles,
                 "lambda_ka1_A": form["lambda_ka1_A"].value(),
                 "lambda_ka2_A": form["lambda_ka2_A"].value(),
                 "max_miller_index": form["max_miller_index"].value(),

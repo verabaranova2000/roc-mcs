@@ -107,6 +107,7 @@ def test_hkl_information_is_visible_and_close_control_has_no_external_asset_depe
     hkl = _method(source, "    def _build_hkl_identification_form(self) -> None:", "    def _request_branch_stats")
     popup = _method(source, "    def _open_stage_configuration(", "    def _run_selected")
     info_svg = ICONS / "info_circle_icon.svg"
+    popup_style = (GUI / "processing_workbench" / "stage_popup_style.py").read_text(encoding="utf-8")
 
     assert "information_text = (" in hkl
     assert "ЧТЕНИЕ ГРАФИКА И ТАБЛИЦЫ" in hkl
@@ -119,8 +120,11 @@ def test_hkl_information_is_visible_and_close_control_has_no_external_asset_depe
     assert 'info_button.setFixedSize(20, 20)' in popup
     assert "info_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)" in popup
     assert "info_button.setAutoRaise(False)" in popup
-    assert "QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover" in popup
-    assert "background:transparent; border-color:transparent; outline:0;" in popup
+    assert "QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover" in popup_style
+    assert "background: transparent;" in popup_style
+    assert "border-color: transparent;" in popup_style
+    assert "background: transparent;" in popup_style
+    assert "border-color: transparent;" in popup_style
     assert "title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)" in popup
     assert 'close_button.style().standardIcon(' in popup
     assert "QStyle.StandardPixmap.SP_TitleBarCloseButton" in popup

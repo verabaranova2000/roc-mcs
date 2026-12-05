@@ -70,12 +70,16 @@ def add_crystalpy_properties(
     reflections: pd.DataFrame, *, lattice_a_A: float, lambda_ka1_A: float,
     lambda_ka2_A: float, thickness_m: float = 1e-5,
     crystal_model_id: str = "caf2_fluorite",
+    unit_cell_parameters_A: dict[str, float] | None = None,
+    unit_cell_angles_deg: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """Add CrystalPy amplitudes, susceptibilities and Darwin full widths.
 
     For CaF2 the explicitly declared fluorite basis from the old notebook is
-    retained. For XrayLib-backed crystals, CrystalPy receives the database
-    material name and loads its native unit-cell/atomic-basis record. This
+    retained. For XrayLib-backed crystals, CrystalPy receives an XrayLib-format
+    dictionary built from the selected database record. If the caller supplied
+    a cell override, the six metric parameters and derived volume are updated
+    in an isolated copy while the fractional atomic basis is preserved. This
     computes dynamical-theory quantities but does not synthesize rocking curves.
     """
     if not crystalpy_available():
@@ -95,7 +99,14 @@ def add_crystalpy_properties(
     e2 = HC_KEV_ANGSTROM / float(lambda_ka2_A) * 1000.0
     if isinstance(model, XraylibCrystalModel):
         crystal_name = model.crystal_name
-        crystal_data = None
+        if unit_cell_parameters_A is not None or unit_cell_angles_deg is not None:
+            parameters = dict(unit_cell_parameters_A or model.unit_cell_parameters_A)
+            angles = dict(unit_cell_angles_deg or model.unit_cell_angles_deg)
+            model = model.with_unit_cell(parameters, angles)
+        # crystalpy.DiffractionSetupXraylib explicitly accepts a custom
+        # XrayLib-format crystal_data dict; passing it is essential because
+        # crystal_name alone would reload the unmodified database cell.
+        crystal_data = dict(model.crystal_data)
     elif model.model_id == CA_F2_FLUORITE.model_id:
         crystal_name = "CaF2"
         crystal_data = caf2_crystal_data(lattice_a_A)

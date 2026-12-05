@@ -1418,31 +1418,69 @@ def _run_branch_correlation(
 def _validate_kalpha_hkl(parameters: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a reproducible crystal Kα-doublet identification run."""
     model_id = str(parameters.get("crystal_model_id", "caf2_fluorite")).strip()
-    from roc_mcs.theory.crystals import get_crystal_model
+    from roc_mcs.theory.crystals import (
+        get_crystal_model, unit_cell_volume_A3,
+    )
     crystal_model = get_crystal_model(model_id)
+    database_parameters = dict(crystal_model.unit_cell_parameters_A)
+    database_angles = dict(crystal_model.unit_cell_angles_deg)
+
+    def finite_float(value: Any, name: str, *, positive: bool = False) -> float:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} должен быть числом, не логическим значением")
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{name} должен быть конечным числом") from exc
+        if not np.isfinite(result) or (positive and result <= 0.0):
+            qualifier = "конечным положительным числом" if positive else "конечным числом"
+            raise ValueError(f"{name} должен быть {qualifier}")
+        return result
+
+    raw_parameters = parameters.get("unit_cell_parameters_A")
+    raw_angles = parameters.get("unit_cell_angles_deg")
+    if raw_parameters is None:
+        # Backward compatibility with old saved CaF2 operation parameters and
+        # pre-editor workflow nodes. XrayLib nodes fall back to their own DB cell.
+        cell_parameters = dict(database_parameters)
+        if model_id == "caf2_fluorite":
+            legacy_a = finite_float(parameters.get("lattice_a_A", 5.4635), "lattice_a_A", positive=True)
+            cell_parameters = {"a": legacy_a, "b": legacy_a, "c": legacy_a}
+    else:
+        if not isinstance(raw_parameters, Mapping):
+            raise ValueError("unit_cell_parameters_A должен быть словарём a/b/c")
+        cell_parameters = {
+            key: finite_float(raw_parameters.get(key), f"Параметр ячейки {key}", positive=True)
+            for key in ("a", "b", "c")
+        }
+
+    if raw_angles is None:
+        cell_angles = dict(database_angles)
+    else:
+        if not isinstance(raw_angles, Mapping):
+            raise ValueError("unit_cell_angles_deg должен быть словарём alpha/beta/gamma")
+        cell_angles = {
+            key: finite_float(raw_angles.get(key), f"Угол ячейки {key}")
+            for key in ("alpha", "beta", "gamma")
+        }
+
+    # Common metric validation is used for database-backed models. For the
+    # built-in CaF2 model the cell remains cubic by construction.
+    unit_cell_volume_A3(cell_parameters, cell_angles)
+    if model_id == "caf2_fluorite":
+        a = float(cell_parameters["a"])
+        if not (
+            np.isclose(cell_parameters["b"], a, rtol=0.0, atol=1e-10)
+            and np.isclose(cell_parameters["c"], a, rtol=0.0, atol=1e-10)
+            and all(np.isclose(cell_angles[key], 90.0, rtol=0.0, atol=1e-9)
+                    for key in ("alpha", "beta", "gamma"))
+        ):
+            raise ValueError("Встроенная модель CaF₂ остаётся кубической: a=b=c, α=β=γ=90°")
+    lattice_a = float(cell_parameters["a"])
 
     def positive_float(name: str, default: float) -> float:
-        try:
-            value = float(parameters.get(name, default))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"{name} должен быть конечным положительным числом") from exc
-        if not np.isfinite(value) or value <= 0.0:
-            raise ValueError(f"{name} должен быть конечным положительным числом")
-        return value
+        return finite_float(parameters.get(name, default), name, positive=True)
 
-    if model_id == "caf2_fluorite":
-        lattice_a = positive_float("lattice_a_A", 5.4635)
-    else:
-        # Database-backed unit-cell constants are authoritative. Persist the
-        # actual database a value rather than a stale hidden CaF2 form value.
-        try:
-            lattice_a = float(crystal_model.unit_cell_parameters_A["a"])
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(
-                f"Не удалось получить параметр a ячейки для модели {model_id!r}"
-            ) from exc
-        if not np.isfinite(lattice_a) or lattice_a <= 0.0:
-            raise ValueError(f"Некорректный параметр a ячейки для модели {model_id!r}")
     lambda_1 = positive_float("lambda_ka1_A", 0.7093000)
     lambda_2 = positive_float("lambda_ka2_A", 0.7135900)
     if lambda_2 <= lambda_1:
@@ -1457,11 +1495,24 @@ def _validate_kalpha_hkl(parameters: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "crystal_model_id": model_id, "crystal_model_label": str(crystal_model.display_name),
         "lattice_a_A": lattice_a,
+        "unit_cell_parameters_A": cell_parameters,
+        "unit_cell_angles_deg": cell_angles,
+        "unit_cell_database_parameters_A": database_parameters,
+        "unit_cell_database_angles_deg": database_angles,
+        "unit_cell_overridden": (
+            any(not np.isclose(cell_parameters[key], database_parameters[key], rtol=0.0, atol=1e-10)
+                for key in ("a", "b", "c"))
+            or any(not np.isclose(cell_angles[key], database_angles[key], rtol=0.0, atol=1e-9)
+                   for key in ("alpha", "beta", "gamma"))
+        ),
         "lambda_ka1_A": lambda_1, "lambda_ka2_A": lambda_2,
         "max_miller_index": max_index,
         "include_crystalpy": bool(include_crystalpy),
         "crystal_thickness_m": crystal_thickness,
-        "algorithm": "kalpha_doublet_raw_peak_id_pairing+database_crystal_hkl_bragg_ranking_v2",
+        "algorithm": "kalpha_doublet_raw_peak_id_pairing+user_cell_metric_xraylib_basis_v3",
+        "unit_cell_validation": (
+            "positive_lengths_and_positive_definite_metric; no space_group_symmetry_constraint"
+        ),
     }
 
 
@@ -1483,6 +1534,8 @@ def _run_kalpha_hkl(
         config=KAlphaIdentificationConfig(
             crystal_model_id=parameters["crystal_model_id"],
             lattice_a_A=parameters["lattice_a_A"],
+            unit_cell_parameters_A=parameters["unit_cell_parameters_A"],
+            unit_cell_angles_deg=parameters["unit_cell_angles_deg"],
             lambda_ka1_A=parameters["lambda_ka1_A"],
             lambda_ka2_A=parameters["lambda_ka2_A"],
             max_miller_index=parameters["max_miller_index"],
@@ -1622,5 +1675,6 @@ def default_registry() -> OperationRegistry:
         output_ports=("hkl_analysis",),
         execute=_run_kalpha_hkl,
         validate=_validate_kalpha_hkl,
+        parameter_schema_version=2,
     ))
     return registry

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Mapping
 
 import numpy as np
@@ -21,6 +22,9 @@ class KAlphaIdentificationConfig:
     max_miller_index: int = 10
     include_crystalpy: bool = False
     crystal_thickness_m: float = 1e-5
+    # Appended to preserve the established positional constructor contract.
+    unit_cell_parameters_A: Mapping[str, float] | None = None
+    unit_cell_angles_deg: Mapping[str, float] | None = None
 
 
 def _finite_series(frame: pd.DataFrame, column: str, *, label: str) -> np.ndarray:
@@ -191,17 +195,57 @@ def identify_kalpha_hkl(
     if not np.isfinite(float(config.crystal_thickness_m)) or config.crystal_thickness_m <= 0:
         raise ValueError("Толщина кристалла должна быть конечной и положительной")
     crystal = get_crystal_model(config.crystal_model_id)
+    database_cell_parameters = dict(crystal.unit_cell_parameters_A)
+    database_cell_angles = dict(crystal.unit_cell_angles_deg)
+    active_lattice_a = float(config.lattice_a_A)
+    if config.unit_cell_parameters_A is not None or config.unit_cell_angles_deg is not None:
+        parameters = dict(config.unit_cell_parameters_A or database_cell_parameters)
+        angles = dict(config.unit_cell_angles_deg or database_cell_angles)
+        if hasattr(crystal, "with_unit_cell"):
+            crystal = crystal.with_unit_cell(parameters, angles)
+            active_lattice_a = float(parameters["a"])
+        elif crystal.model_id == "caf2_fluorite":
+            # The dependency-free CaF2 model is intentionally cubic and uses
+            # the closed-form d=a/sqrt(h²+k²+l²). Its UI only exposes a.
+            from roc_mcs.theory.crystals import unit_cell_volume_A3
+
+            unit_cell_volume_A3(parameters, angles)
+            a = float(parameters["a"])
+            if not (
+                math.isclose(float(parameters["b"]), a, rel_tol=0.0, abs_tol=1.0e-10)
+                and math.isclose(float(parameters["c"]), a, rel_tol=0.0, abs_tol=1.0e-10)
+                and all(math.isclose(float(angles[key]), 90.0, rel_tol=0.0, abs_tol=1.0e-9)
+                        for key in ("alpha", "beta", "gamma"))
+            ):
+                raise ValueError(
+                    "Встроенная модель CaF₂ остаётся кубической: "
+                    "a=b=c, α=β=γ=90°"
+                )
+            active_lattice_a = a
+        else:
+            raise TypeError(
+                f"Кристаллическая модель {crystal.model_id!r} не поддерживает "
+                "переопределение параметров ячейки"
+            )
     theory_config = BraggDoubletConfig(
-        lattice_a_A=config.lattice_a_A, lambda_ka1_A=config.lambda_ka1_A,
+        lattice_a_A=active_lattice_a, lambda_ka1_A=config.lambda_ka1_A,
         lambda_ka2_A=config.lambda_ka2_A, max_miller_index=config.max_miller_index,
     ).validate()
     reflections, rejected = calculate_doublet_reflections(crystal, theory_config)
     if config.include_crystalpy:
         reflections = add_crystalpy_properties(
-            reflections, lattice_a_A=config.lattice_a_A,
+            reflections, lattice_a_A=active_lattice_a,
             lambda_ka1_A=config.lambda_ka1_A, lambda_ka2_A=config.lambda_ka2_A,
             thickness_m=config.crystal_thickness_m,
             crystal_model_id=config.crystal_model_id,
+            unit_cell_parameters_A=(
+                dict(crystal.unit_cell_parameters_A)
+                if hasattr(crystal, "crystal_data") else None
+            ),
+            unit_cell_angles_deg=(
+                dict(crystal.unit_cell_angles_deg)
+                if hasattr(crystal, "crystal_data") else None
+            ),
         )
     measurements, pair_stats = _extract_pair_measurements(
         branch_catalog, correlation_tables, theta_unit=str(branch_metadata.get("theta_unit", "")),
@@ -262,16 +306,48 @@ def identify_kalpha_hkl(
             "a={a:.6g}, b={b:.6g}, c={c:.6g} Å; "
             "α={alpha:.5g}°, β={beta:.5g}°, γ={gamma:.5g}°"
         ).format(**cell_parameters, **cell_angles)
+        cell_is_overridden = any(
+            not math.isclose(
+                float(cell_parameters[key]), float(database_cell_parameters[key]),
+                rel_tol=0.0, abs_tol=1.0e-10,
+            )
+            for key in ("a", "b", "c")
+        ) or any(
+            not math.isclose(
+                float(cell_angles[key]), float(database_cell_angles[key]),
+                rel_tol=0.0, abs_tol=1.0e-9,
+            )
+            for key in ("alpha", "beta", "gamma")
+        )
     else:
         lattice_a_metadata = float(config.lattice_a_A)
         cell_parameters = {"a": lattice_a_metadata, "b": lattice_a_metadata, "c": lattice_a_metadata}
         cell_angles = {"alpha": 90.0, "beta": 90.0, "gamma": 90.0}
+        database_cell_parameters = dict(cell_parameters)
+        database_cell_angles = dict(cell_angles)
         cell_description = f"кубическая ячейка a=b=c={lattice_a_metadata:.6g} Å"
+        cell_is_overridden = not math.isclose(
+            lattice_a_metadata, float(getattr(crystal, "lattice_a_default_A", lattice_a_metadata)),
+            rel_tol=0.0, abs_tol=1.0e-10
+        )
     metadata = {
         "theory_model": config.crystal_model_id, "crystal_name": crystal.display_name,
         "space_group": crystal.space_group, "lattice_a_A": lattice_a_metadata,
         "unit_cell_parameters_A": cell_parameters,
         "unit_cell_angles_deg": cell_angles,
+        "unit_cell_database_parameters_A": database_cell_parameters,
+        "unit_cell_database_angles_deg": database_cell_angles,
+        "unit_cell_overridden": bool(cell_is_overridden),
+        "unit_cell_motif_policy": (
+            "XrayLib fractional atomic coordinates, occupancies and Debye parameters "
+            "are retained; only a,b,c,alpha,beta,gamma and derived cell volume change"
+            if hasattr(crystal, "crystal_data") else "built-in cubic CaF2 metric; only a changes"
+        ),
+        "unit_cell_symmetry_validation": (
+            "Only geometric validity of the unit-cell metric is checked. Compatibility "
+            "with the source crystal space-group symmetry is not enforced; the user must "
+            "preserve it when physically required."
+        ),
         "unit_cell_description": cell_description,
         "crystal_database": "XrayLib" if hasattr(crystal, "crystal_data") else "встроенная модель CaF2",
         "radiation": "parameterized Kα1/Kα2", "lambda_ka1_A": float(config.lambda_ka1_A),

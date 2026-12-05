@@ -267,6 +267,7 @@ def test_database_crystal_uses_authoritative_unit_cell_a_not_stale_caf2_value(mo
     model = SimpleNamespace(
         display_name="Quartz · XrayLib",
         unit_cell_parameters_A={"a": 4.913, "b": 4.913, "c": 5.405},
+        unit_cell_angles_deg={"alpha": 90.0, "beta": 90.0, "gamma": 120.0},
     )
     monkeypatch.setattr(crystals, "get_crystal_model", lambda _model_id: model)
     validated = _validate_kalpha_hkl({
@@ -467,3 +468,289 @@ def test_hkl_measurements_are_limited_to_pairs_from_filtered_correlation():
     assert set(measurements["partner_branch_id"].tolist()) == {1}
     assert 30 not in set(measurements["source_branch_id"].tolist())
     assert 30 not in set(measurements["partner_branch_id"].tolist())
+
+def test_xraylib_cell_override_isolated_copy_updates_metric_and_volume_only():
+    from copy import deepcopy
+
+    from roc_mcs.theory.crystals import XraylibCrystalModel, unit_cell_volume_A3
+
+    atom_basis = [
+        {"Zatom": 14, "fraction": 1.0, "x": 0.125, "y": 0.25, "z": 0.375, "debye": 1.0},
+        {"Zatom": 8, "fraction": 0.5, "x": 0.5, "y": 0.5, "z": 0.5, "debye": 0.8},
+    ]
+    source_data = {
+        "name": "test quartz-like cell",
+        "a": 4.91304, "b": 4.91304, "c": 5.40463,
+        "alpha": 90.0, "beta": 90.0, "gamma": 120.0,
+        "volume": 4.91304**2 * 5.40463 * np.sin(np.deg2rad(120.0)),
+        "n_atom": len(atom_basis), "atom": deepcopy(atom_basis),
+    }
+    model = XraylibCrystalModel(
+        model_id="xraylib:TestQuartz", crystal_name="TestQuartz",
+        crystal_data=source_data, display_name="TestQuartz · XrayLib",
+    )
+    requested_parameters = {"a": 4.9142, "b": 4.9142, "c": 5.4061}
+    requested_angles = {"alpha": 90.0, "beta": 90.0, "gamma": 120.0}
+
+    modified = model.with_unit_cell(requested_parameters, requested_angles)
+
+    assert modified is not model
+    assert modified.crystal_data is not model.crystal_data
+    assert modified.unit_cell_parameters_A == requested_parameters
+    assert modified.unit_cell_angles_deg == requested_angles
+    assert modified.crystal_data["volume"] == pytest.approx(
+        unit_cell_volume_A3(requested_parameters, requested_angles)
+    )
+    assert modified.crystal_data["atom"] == atom_basis
+    assert modified.crystal_data["atom"] is not model.crystal_data["atom"]
+    assert model.crystal_data["a"] == pytest.approx(4.91304)
+    assert model.crystal_data["volume"] == pytest.approx(source_data["volume"])
+    assert model.crystal_data["atom"] == atom_basis
+    assert modified.d_spacing_A((1, 0, 0)) != pytest.approx(model.d_spacing_A((1, 0, 0)))
+
+
+def test_xraylib_structure_factor_receives_modified_record_without_mutating_database(monkeypatch):
+    from roc_mcs.theory import crystals
+
+    captured = []
+
+    class FakeXraylib:
+        @staticmethod
+        def Crystal_F_H_StructureFactor(crystal_data, energy, h, k, l, debye, rel_angle):
+            captured.append((crystal_data, energy, h, k, l, debye, rel_angle))
+            return 2.0 + 3.0j
+
+    monkeypatch.setattr(crystals, "_load_xraylib", lambda: FakeXraylib)
+    source_data = {
+        "name": "test", "a": 4.0, "b": 4.0, "c": 5.0,
+        "alpha": 90.0, "beta": 90.0, "gamma": 120.0, "volume": 80.0,
+        "n_atom": 1, "atom": [{"Zatom": 14, "fraction": 1.0, "x": 0.1, "y": 0.2, "z": 0.3}],
+    }
+    model = crystals.XraylibCrystalModel(
+        model_id="xraylib:test", crystal_name="test",
+        crystal_data=source_data, display_name="test",
+    )
+    changed = model.with_unit_cell(
+        {"a": 4.1, "b": 4.2, "c": 5.1},
+        {"alpha": 88.0, "beta": 92.0, "gamma": 119.0},
+    )
+
+    factor = changed.structure_factor((1, 2, 3), 17.5)
+
+    assert factor == pytest.approx(2.0 + 3.0j)
+    used_record = captured[0][0]
+    assert used_record["a"] == pytest.approx(4.1)
+    assert used_record["b"] == pytest.approx(4.2)
+    assert used_record["c"] == pytest.approx(5.1)
+    assert used_record["alpha"] == pytest.approx(88.0)
+    assert used_record["beta"] == pytest.approx(92.0)
+    assert used_record["gamma"] == pytest.approx(119.0)
+    assert source_data["a"] == pytest.approx(4.0)
+    assert source_data["atom"][0]["x"] == pytest.approx(0.1)
+
+
+def test_hkl_validation_accepts_full_xraylib_metric_and_rejects_invalid_cell(monkeypatch):
+    from types import SimpleNamespace
+
+    from roc_mcs.theory import crystals
+
+    model = SimpleNamespace(
+        display_name="Quartz · XrayLib",
+        unit_cell_parameters_A={"a": 4.91304, "b": 4.91304, "c": 5.40463},
+        unit_cell_angles_deg={"alpha": 90.0, "beta": 90.0, "gamma": 120.0},
+    )
+    monkeypatch.setattr(crystals, "get_crystal_model", lambda _model_id: model)
+    edited = {
+        "crystal_model_id": "xraylib:AlphaQuartz",
+        "unit_cell_parameters_A": {"a": 4.914, "b": 4.914, "c": 5.406},
+        "unit_cell_angles_deg": {"alpha": 90.0, "beta": 90.0, "gamma": 120.0},
+    }
+    validated = _validate_kalpha_hkl(edited)
+    assert validated["unit_cell_parameters_A"] == edited["unit_cell_parameters_A"]
+    assert validated["unit_cell_angles_deg"] == edited["unit_cell_angles_deg"]
+    assert validated["unit_cell_overridden"] is True
+    assert validated["unit_cell_database_parameters_A"] == model.unit_cell_parameters_A
+
+    invalid = dict(edited)
+    invalid["unit_cell_angles_deg"] = {"alpha": 20.0, "beta": 20.0, "gamma": 160.0}
+    with pytest.raises(ValueError, match="метрического тензора"):
+        _validate_kalpha_hkl(invalid)
+
+
+def test_crystalpy_xraylib_setup_receives_the_same_custom_cell(monkeypatch):
+    import sys
+    import types
+
+    from roc_mcs.theory import crystalpy_caf2
+    from roc_mcs.theory.crystals import XraylibCrystalModel
+
+    source_data = {
+        "name": "test", "a": 4.0, "b": 4.0, "c": 5.0,
+        "alpha": 90.0, "beta": 90.0, "gamma": 120.0, "volume": 80.0,
+        "n_atom": 1, "atom": [{"Zatom": 14, "fraction": 1.0, "x": 0.1, "y": 0.2, "z": 0.3}],
+    }
+    model = XraylibCrystalModel(
+        model_id="xraylib:test", crystal_name="test",
+        crystal_data=source_data, display_name="test",
+    )
+    monkeypatch.setattr(crystalpy_caf2, "get_crystal_model", lambda _model_id: model)
+    monkeypatch.setattr(crystalpy_caf2, "crystalpy_available", lambda: True)
+    setup_kwargs = []
+
+    class FakeBraggDiffraction:
+        pass
+
+    class FakeSetup:
+        def __init__(self, **kwargs):
+            setup_kwargs.append(kwargs)
+
+        def F0(self, _energy): return 2.0 + 0.1j
+        def FH(self, _energy): return 3.0 + 0.2j
+        def FH_bar(self, _energy): return 2.5 - 0.2j
+        def psiH(self, _energy): return 0.1 + 0.0j
+        def psiH_bar(self, _energy): return 0.1 + 0.0j
+        def angleBragg(self, _energy): return 0.1
+        def darwinHalfwidthS(self, _energy): return 1.0e-6
+        def darwinHalfwidthP(self, _energy): return 1.2e-6
+
+    modules = {
+        "crystalpy": types.ModuleType("crystalpy"),
+        "crystalpy.diffraction": types.ModuleType("crystalpy.diffraction"),
+        "crystalpy.diffraction.GeometryType": types.ModuleType("crystalpy.diffraction.GeometryType"),
+        "crystalpy.diffraction.DiffractionSetupXraylib": types.ModuleType(
+            "crystalpy.diffraction.DiffractionSetupXraylib"
+        ),
+    }
+    modules["crystalpy"].__path__ = []
+    modules["crystalpy.diffraction"].__path__ = []
+    modules["crystalpy.diffraction.GeometryType"].BraggDiffraction = FakeBraggDiffraction
+    modules["crystalpy.diffraction.DiffractionSetupXraylib"].DiffractionSetupXraylib = FakeSetup
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    reflections = pd.DataFrame([{"h": 1, "k": 1, "l": 1}])
+    enriched = crystalpy_caf2.add_crystalpy_properties(
+        reflections, lattice_a_A=4.1, lambda_ka1_A=0.7093, lambda_ka2_A=0.71359,
+        crystal_model_id="xraylib:test",
+        unit_cell_parameters_A={"a": 4.1, "b": 4.2, "c": 5.1},
+        unit_cell_angles_deg={"alpha": 88.0, "beta": 92.0, "gamma": 119.0},
+    )
+    passed = setup_kwargs[0]["crystal_data"]
+    assert passed["a"] == pytest.approx(4.1)
+    assert passed["b"] == pytest.approx(4.2)
+    assert passed["c"] == pytest.approx(5.1)
+    assert passed["gamma"] == pytest.approx(119.0)
+    assert passed["atom"] == source_data["atom"]
+    assert source_data["a"] == pytest.approx(4.0)
+    assert len(enriched) == 1
+
+def test_identification_uses_the_user_cell_for_bragg_geometry_and_xraylib_fh(monkeypatch):
+    from roc_mcs.processing import kalpha_identification
+    from roc_mcs.theory import crystals
+    from roc_mcs.theory.crystals import XraylibCrystalModel
+
+    seen_cells = []
+
+    class FakeXraylib:
+        @staticmethod
+        def Crystal_F_H_StructureFactor(crystal_data, energy, h, k, l, debye, rel_angle):
+            seen_cells.append((crystal_data["a"], crystal_data["b"], crystal_data["c"],
+                               crystal_data["alpha"], crystal_data["beta"], crystal_data["gamma"]))
+            return 10.0 + 0.0j if (h, k, l) == (0, 0, 0) else 1.0 + 0.0j
+
+    monkeypatch.setattr(crystals, "_load_xraylib", lambda: FakeXraylib)
+    model = XraylibCrystalModel(
+        model_id="xraylib:test", crystal_name="test",
+        display_name="Test crystal · XrayLib",
+        crystal_data={
+            "name": "test", "a": 4.0, "b": 4.0, "c": 5.0,
+            "alpha": 90.0, "beta": 90.0, "gamma": 120.0, "volume": 80.0,
+            "n_atom": 1,
+            "atom": [{"Zatom": 14, "fraction": 1.0, "x": 0.1, "y": 0.2, "z": 0.3}],
+        },
+    )
+    monkeypatch.setattr(kalpha_identification, "get_crystal_model", lambda _model_id: model)
+
+    branch_catalog = pd.DataFrame([
+        {"peak_id": 1, "branch_id": 0, "x": 0, "y": 0, "theta": 1000.0, "theta_index": 0},
+        {"peak_id": 2, "branch_id": 0, "x": 1, "y": 0, "theta": 1001.0, "theta_index": 0},
+        {"peak_id": 3, "branch_id": 1, "x": 0, "y": 1, "theta": 1100.0, "theta_index": 1},
+        {"peak_id": 4, "branch_id": 1, "x": 1, "y": 1, "theta": 1101.0, "theta_index": 1},
+    ])
+    correlations = {
+        "branch_correlation_pairs": pd.DataFrame([{
+            "source_branch_id": 0, "partner_branch_id": 1,
+            "theta_shift_final_arcsec": -100.0,
+        }]),
+        "branch_correlation_assignments": pd.DataFrame([
+            {"source_peak_id": 1, "source_branch_id": 0, "assignment_class": "partner",
+             "assigned_partner_branch_id": 1, "matched_partner_peak_id": 3},
+            {"source_peak_id": 2, "source_branch_id": 0, "assignment_class": "partner",
+             "assigned_partner_branch_id": 1, "matched_partner_peak_id": 4},
+        ]),
+    }
+    edited_parameters = {"a": 4.1, "b": 4.2, "c": 5.1}
+    edited_angles = {"alpha": 88.0, "beta": 92.0, "gamma": 119.0}
+    result = kalpha_identification.identify_kalpha_hkl(
+        branch_catalog, correlations, branch_metadata={"theta_unit": "arcsec"},
+        config=KAlphaIdentificationConfig(
+            crystal_model_id="xraylib:test",
+            unit_cell_parameters_A=edited_parameters,
+            unit_cell_angles_deg=edited_angles,
+            max_miller_index=2,
+        ),
+    )
+    metadata = result[-1]
+    assert metadata["unit_cell_parameters_A"] == edited_parameters
+    assert metadata["unit_cell_angles_deg"] == edited_angles
+    assert metadata["unit_cell_overridden"] is True
+    assert seen_cells
+    assert set(seen_cells) == {(4.1, 4.2, 5.1, 88.0, 92.0, 119.0)}
+    assert model.crystal_data["a"] == pytest.approx(4.0)
+
+
+
+def test_kalpha_config_keeps_legacy_positional_arguments_and_schema_is_bumped():
+    config = KAlphaIdentificationConfig(
+        "caf2_fluorite", 5.5, 0.7092, 0.7135, 9, False, 2.0e-5
+    )
+    assert config.crystal_model_id == "caf2_fluorite"
+    assert config.lattice_a_A == pytest.approx(5.5)
+    assert config.lambda_ka1_A == pytest.approx(0.7092)
+    assert config.lambda_ka2_A == pytest.approx(0.7135)
+    assert config.max_miller_index == 9
+    assert config.include_crystalpy is False
+    assert config.crystal_thickness_m == pytest.approx(2.0e-5)
+    assert config.unit_cell_parameters_A is None
+    assert default_registry().get("theory.identify_hkl").parameter_schema_version == 2
+
+
+def test_caf2_cell_override_is_also_passed_to_optional_crystalpy(monkeypatch):
+    from roc_mcs.processing import kalpha_identification
+
+    catalog, correlation_tables, _ = _catalog_for_reflection("(004)")
+    captured = {}
+
+    def fake_crystalpy(reflections, **kwargs):
+        captured.update(kwargs)
+        return reflections
+
+    monkeypatch.setattr(kalpha_identification, "add_crystalpy_properties", fake_crystalpy)
+    custom_a = 5.5123
+    edited_parameters = {"a": custom_a, "b": custom_a, "c": custom_a}
+    cubic_angles = {"alpha": 90.0, "beta": 90.0, "gamma": 90.0}
+
+    identify_kalpha_hkl(
+        catalog,
+        correlation_tables,
+        branch_metadata={"theta_unit": "arcsec"},
+        config=KAlphaIdentificationConfig(
+            crystal_model_id="caf2_fluorite",
+            lattice_a_A=5.4635,  # intentionally stale legacy value
+            unit_cell_parameters_A=edited_parameters,
+            unit_cell_angles_deg=cubic_angles,
+            include_crystalpy=True,
+        ),
+    )
+
+    assert captured["lattice_a_A"] == pytest.approx(custom_a)
