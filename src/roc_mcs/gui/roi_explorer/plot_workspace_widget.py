@@ -9,7 +9,9 @@ from roc_mcs.gui.roi_explorer.branch_manager_widget import BranchManagerWidget
 from roc_mcs.gui.roi_explorer.map_plot_widget import MapPlotWidget
 from roc_mcs.gui.roi_explorer.curve_plot_widget import CurvePlotWidget
 from roc_mcs.gui.roi_explorer.vtk_backend.embedded_widget import EmbeddedVTKVolumeWidget
-from roc_mcs.gui.roi_explorer.plot_display_settings import load_plot_display_settings,save_plot_display_settings
+from roc_mcs.gui.roi_explorer.plot_display_settings import (
+    load_workspace_layout_settings, save_workspace_layout_settings,
+)
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette,resolve_theme,theme_colors
 
 _LAYOUTS = ("focus", "row", "column", "map3d-top")
@@ -55,9 +57,11 @@ class _PlotMdiArea(QMdiArea):
     """Управляет геометрией/порядком MDI-панелей без пересоздания их содержимого."""
     panel_visibility_changed = pyqtSignal(str, bool)
     panel_restored = pyqtSignal(str)
+    layout_choice_changed = pyqtSignal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, settings_scope="workspace"):
         super().__init__(parent)
+        self._settings_scope = str(settings_scope or "workspace")
         self.setObjectName("plotMdiArea")
         self.setViewMode(QMdiArea.ViewMode.SubWindowView)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -133,9 +137,9 @@ class _PlotMdiArea(QMdiArea):
         win.windowStateChanged.connect(
             lambda old, new, panel_key=key: self._on_window_state_changed(panel_key, old, new)
         )
-        # Важно: стартовые карта и ROC остаются видимыми сразу при создании.
-        # Только 3D явно скрыто до нажатия кнопки. Не повторять прежнюю ошибку,
-        # когда все MDI-окна hide() зависели от успешного первого layout pass.
+        # Показываем каждый экран согласно initial_visible сразу при создании.
+        # Не скрываем все окна в ожидании первого layout pass: геометрия может
+        # быть рассчитана позже, но начальная видимость не должна от неё зависеть.
         if initial_visible:
             win.show()
         else:
@@ -289,7 +293,7 @@ class _PlotMdiArea(QMdiArea):
 
         Этот метод никогда не меняет видимость окон. Если первый Qt showEvent
         пришёл с временным размером viewport, resizeEvent запросит повторную
-        попытку; карта и ROC к этому моменту уже показаны.
+        попытку; начальная видимость MDI-окон от этого шага не зависит.
         """
         if self._initial_layout_done or not self.isVisible():
             return
@@ -298,7 +302,7 @@ class _PlotMdiArea(QMdiArea):
             return
 
         self._area_size = self.size()
-        saved = load_plot_display_settings().get("workspace", {})
+        saved = load_workspace_layout_settings(self._settings_scope)
         self._layout_choice = (
             saved.get("layout_choice", "focus")
             if saved.get("layout_choice") in _LAYOUTS
@@ -307,6 +311,7 @@ class _PlotMdiArea(QMdiArea):
 
         if int(saved.get("layout_version", 0) or 0) < _LAYOUT_VERSION:
             self._apply_layout("focus")
+            self.layout_choice_changed.emit(self._layout_choice)
             self._initial_layout_done = True
             self._viewport_size = self.viewport().size()
             self._area_size = self.size()
@@ -343,6 +348,7 @@ class _PlotMdiArea(QMdiArea):
         else:
             self._apply_layout(self._layout_choice)
 
+        self.layout_choice_changed.emit(self._layout_choice)
         self._initial_layout_done = True
         self._viewport_size = self.viewport().size()
         self._area_size = self.size()
@@ -355,6 +361,7 @@ class _PlotMdiArea(QMdiArea):
         self._layout_choice = choice
         if self._current_maximized_key() is None:
             self._apply_layout(choice)
+        self.layout_choice_changed.emit(choice)
         self._schedule_save()
 
     def _apply_layout(self, choice=None, *, windows=None):
@@ -533,8 +540,7 @@ class _PlotMdiArea(QMdiArea):
         self._save_timer.start()
 
     def save_geometry(self):
-        data = load_plot_display_settings()
-        workspace = data.setdefault("workspace", {})
+        workspace = load_workspace_layout_settings(self._settings_scope)
         for key, win in self._keys.items():
             geometry = win.normalGeometry() if (win.isMaximized() or win.isMinimized()) else win.geometry()
             workspace[f"{key}_geometry"] = list(geometry.getRect()) if not win.isHidden() else None
@@ -543,7 +549,7 @@ class _PlotMdiArea(QMdiArea):
         workspace["layout_version"] = _LAYOUT_VERSION
         workspace["viewport_size"] = [max(1, self.viewport().width()), max(1, self.viewport().height())]
         try:
-            save_plot_display_settings(data)
+            save_workspace_layout_settings(self._settings_scope, workspace)
         except Exception:
             pass
 
@@ -581,6 +587,14 @@ class _LayoutPreviewButton(QToolButton):
             for i,kind in enumerate(("2D","ROC","3D")):tile(left,top+i*(ch+gap),ww,ch,kind)
         else:tile(left,top,ww*.5-gap/2,hh*.49,"2D");tile(left+ww*.5+gap/2,top,ww*.5-gap/2,hh*.49,"3D");tile(left,top+hh*.51,ww,hh*.49,"ROC")
         p.setPen(fg);p.drawText(QRectF(96,4,56,46),int(Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignLeft|Qt.TextFlag.TextWordWrap),self.label);p.end()
+
+# Public aliases for other scientific workspaces. ROI Explorer keeps its
+# historical private class names (used by compatibility tests and tooling),
+# while sibling tools can reuse the same stable MDI behaviour without copying it.
+PlotMdiArea = _PlotMdiArea
+PlotSubWindow = _PlotSubWindow
+LayoutPreviewButton = _LayoutPreviewButton
+
 
 class PlotWorkspaceWidget(QSplitter):
     """Слева менеджер ROI; справа три независимых MDI-экрана."""

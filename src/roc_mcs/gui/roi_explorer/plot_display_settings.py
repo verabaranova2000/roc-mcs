@@ -81,10 +81,53 @@ def load_plot_display_settings()->dict:
     return result
 
 def save_plot_display_settings(values:dict)->None:
-    app=load_settings();current=load_plot_display_settings()
-    for section in current:
-        if isinstance(values.get(section),dict):current[section].update(values[section])
-    app[_SETTINGS_KEY]=current;save_settings(app)
+    app = load_settings()
+    raw = app.get(_SETTINGS_KEY, {})
+    current = load_plot_display_settings()
+    # Preserve namespaced workspaces owned by other GUI tools. The public
+    # ROI settings loader intentionally exposes only its known sections.
+    if isinstance(raw, dict):
+        for name, section in raw.items():
+            if name not in current:
+                current[name] = deepcopy(section)
+    for section in DEFAULT_PLOT_DISPLAY_SETTINGS:
+        if isinstance(values.get(section), dict):
+            current[section].update(values[section])
+    app[_SETTINGS_KEY] = current
+    save_settings(app)
+
+
+def load_workspace_layout_settings(scope: str = "workspace") -> dict:
+    """Load MDI geometry preferences for one independent visualization workspace.
+
+    The historical ``workspace`` scope remains byte-for-byte compatible with
+    ROI Explorer. Other scopes are stored alongside it under the same settings
+    root, so one tool cannot overwrite another tool's window arrangement.
+    """
+    name = str(scope or "workspace").strip() or "workspace"
+    if name == "workspace":
+        return deepcopy(load_plot_display_settings().get("workspace", {}))
+    raw = load_settings().get(_SETTINGS_KEY, {})
+    value = raw.get(name, {}) if isinstance(raw, dict) else {}
+    return deepcopy(value) if isinstance(value, dict) else {}
+
+
+def save_workspace_layout_settings(scope: str, values: dict) -> None:
+    """Persist only the selected workspace's layout, preserving sibling settings."""
+    name = str(scope or "workspace").strip() or "workspace"
+    if name == "workspace":
+        current = load_plot_display_settings()
+        workspace = current.setdefault("workspace", {})
+        workspace.update(deepcopy(values) if isinstance(values, dict) else {})
+        save_plot_display_settings(current)
+        return
+    app = load_settings()
+    root = app.setdefault(_SETTINGS_KEY, {})
+    if not isinstance(root, dict):
+        root = {}
+        app[_SETTINGS_KEY] = root
+    root[name] = deepcopy(values) if isinstance(values, dict) else {}
+    save_settings(app)
 
 def _spin(value,low,high,decimals=0,suffix="",step=None):
     w=QDoubleSpinBox() if decimals else QSpinBox();w.setRange(low,high);w.setValue(value);w.setSuffix(suffix);w.setKeyboardTracking(False)

@@ -1,4 +1,22 @@
 """Точная кинематическая геометрия рентгеновской дифракции."""
-from .kinematics import (CellGeometry, GeometryResult, MotorAxis, MotorSolution, SurfacePathResult, assess_surface_path, apply_motor_angles, build_cell_geometry, build_surface_orientation, calculate_geometry, rotation_matrix, solve_motor_angles)
+from .kinematics import (
+    CellGeometry, GeometryResult, MotorAxis, MotorSolution, SurfacePathResult,
+    assess_surface_path, apply_motor_angles, build_cell_geometry,
+    build_surface_orientation, calculate_geometry, rotation_matrix,
+    solve_motor_angles,
+)
+from .ideal_beam_simulator import (
+    BeamParameters, DetectorParameters, GoniometerParameters, SampleParameters,
+    SimulationDiagnostics, SimulationParameters, SimulationResult,
+    estimate_rotation_sensitivity, simulate_ideal_crystal_detector,
+)
 
-__all__ = ["CellGeometry", "GeometryResult", "MotorAxis", "MotorSolution", "SurfacePathResult", "assess_surface_path", "apply_motor_angles", "build_cell_geometry", "build_surface_orientation", "calculate_geometry", "rotation_matrix", "solve_motor_angles"]
+__all__ = [
+    "CellGeometry", "GeometryResult", "MotorAxis", "MotorSolution",
+    "SurfacePathResult", "assess_surface_path", "apply_motor_angles",
+    "build_cell_geometry", "build_surface_orientation", "calculate_geometry",
+    "rotation_matrix", "solve_motor_angles", "BeamParameters",
+    "DetectorParameters", "GoniometerParameters", "SampleParameters",
+    "SimulationDiagnostics", "SimulationParameters", "SimulationResult",
+    "estimate_rotation_sensitivity", "simulate_ideal_crystal_detector",
+]

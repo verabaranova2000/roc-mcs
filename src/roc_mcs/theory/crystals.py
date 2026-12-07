@@ -217,6 +217,65 @@ class XraylibCrystalModel:
         ))
 
 
+
+@dataclass(frozen=True, slots=True)
+class MetricCellCrystal:
+    """Explicit unit-cell metric without an atomic basis or structure factors.
+
+    This model is suitable for reciprocal-lattice geometry and d-spacing only.
+    It deliberately does not claim systematic absences, intensities, absorption,
+    or an absolute diffracted reflectivity.
+    """
+
+    model_id: str
+    display_name: str
+    lengths_A: tuple[float, float, float]
+    angles_deg: tuple[float, float, float]
+    space_group: str = "не задана / метрическая модель"
+    selection_rule: str = "Metric-only: candidate HKLs; extinctions and structure factors are not evaluated"
+
+    @property
+    def unit_cell_parameters_A(self) -> dict[str, float]:
+        return dict(zip(("a", "b", "c"), map(float, self.lengths_A)))
+
+    @property
+    def unit_cell_angles_deg(self) -> dict[str, float]:
+        return dict(zip(("alpha", "beta", "gamma"), map(float, self.angles_deg)))
+
+    @property
+    def metric_only(self) -> bool:
+        return True
+
+    def allowed_reflections(self, max_index: int) -> Iterator[tuple[int, int, int]]:
+        # These are reciprocal-lattice candidates only, not a claim that each
+        # reflection has non-zero structure factor.
+        maximum = _validate_max_index(max_index)
+        for h in range(-maximum, maximum + 1):
+            for k in range(-maximum, maximum + 1):
+                for l in range(-maximum, maximum + 1):
+                    if (h, k, l) != (0, 0, 0):
+                        yield (h, k, l)
+
+    def d_spacing_A(self, hkl: tuple[int, int, int], lattice_a_A: float | None = None) -> float:
+        del lattice_a_A
+        from roc_mcs.diffraction_geometry.kinematics import build_cell_geometry
+
+        cell = build_cell_geometry(self.lengths_A, self.angles_deg)
+        return cell.d_spacing_A(hkl)
+
+
+# Low-temperature alpha-quartz metric at 298 K. The metric is the same for
+# the P3_121 and P3_221 enantiomorphs; atomic coordinates/handedness are not
+# represented by this metric-only entry. Values follow the IUCr study cited
+# in the simulator documentation: a=b=4.9137 Å, c=5.4047 Å, gamma=120°.
+ALPHA_QUARTZ_METRIC = MetricCellCrystal(
+    model_id="alpha_quartz_metric",
+    display_name="α-кварц SiO₂ · метрическая модель (298 K)",
+    lengths_A=(4.9137, 4.9137, 5.4047),
+    angles_deg=(90.0, 90.0, 120.0),
+    space_group="P3₁21 / P3₂21 (энантиоморфы; атомная база не задана)",
+)
+
 def _validate_max_index(max_index: int) -> int:
     if isinstance(max_index, bool) or int(max_index) != max_index or int(max_index) < 1:
         raise ValueError("max_index должен быть целым числом не меньше 1")
@@ -261,7 +320,10 @@ CA_F2_FLUORITE = CubicFccCrystal(
     lattice_a_default_A=5.4635,
 )
 
-_CRYSTAL_MODELS: dict[str, CrystalReflectionModel] = {CA_F2_FLUORITE.model_id: CA_F2_FLUORITE}
+_CRYSTAL_MODELS: dict[str, CrystalReflectionModel] = {
+    CA_F2_FLUORITE.model_id: CA_F2_FLUORITE,
+    ALPHA_QUARTZ_METRIC.model_id: ALPHA_QUARTZ_METRIC,
+}
 
 
 def xraylib_available() -> bool:
@@ -278,7 +340,10 @@ def available_crystal_models() -> tuple[tuple[str, str], ...]:
     The built-in CaF2 model is always available. Additional entries are read
     directly from XrayLib; no list of materials is copied into this project.
     """
-    entries = [(CA_F2_FLUORITE.model_id, CA_F2_FLUORITE.display_name)]
+    entries = [
+        (CA_F2_FLUORITE.model_id, CA_F2_FLUORITE.display_name),
+        (ALPHA_QUARTZ_METRIC.model_id, ALPHA_QUARTZ_METRIC.display_name),
+    ]
     if xraylib_available():
         xraylib = _load_xraylib()
         for crystal_name in sorted(str(name) for name in xraylib.Crystal_GetCrystalsList()):
@@ -315,6 +380,7 @@ def get_crystal_model(model_id: str) -> CrystalReflectionModel:
 
 __all__ = [
     "CrystalReflectionModel", "CubicFccCrystal", "XraylibCrystalModel",
-    "CA_F2_FLUORITE", "available_crystal_models", "get_crystal_model",
+    "CA_F2_FLUORITE", "ALPHA_QUARTZ_METRIC", "MetricCellCrystal",
+    "available_crystal_models", "get_crystal_model",
     "register_crystal_model", "xraylib_available", "unit_cell_volume_A3",
 ]

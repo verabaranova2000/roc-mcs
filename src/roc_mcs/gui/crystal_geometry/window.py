@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox,
-    QSplitter, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
+    QSplitter, QSizePolicy, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.theory.crystals import available_crystal_models, get_crystal_model, CA_F2_FLUORITE
@@ -53,19 +53,40 @@ def _rebase_vtk_mouse_move(interactor, previous_position):
 class CrystalGeometryPlannerWindow(QMainWindow):
     """Планировщик использует только параметры ячейки и явно заданную кинематику."""
 
-    def __init__(self, parent=None, model_id: str = "caf2_fluorite", lattice_a_A: float = 5.4635, wavelength_A: float = 0.7093000):
-        super().__init__(parent, Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+    def __init__(
+        self, parent=None, model_id: str = "caf2_fluorite",
+        lattice_a_A: float = 5.4635, wavelength_A: float = 0.7093000,
+        *, embedded: bool = False,
+    ):
+        self._embedded = bool(embedded)
+        flags = Qt.WindowType.Widget if self._embedded else Qt.WindowType.Window
+        super().__init__(parent, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, not self._embedded)
         self._theme = resolve_theme(parent if parent is not None else self)
         self._applying_theme = False
         self.setProperty("rocMcsTheme", self._theme)
         self._scene = None
         self._qvtk = None
+        # In embedded mode the planner object remains the controller for the
+        # existing calculation/scene methods, while its central content widget
+        # is reparented into the host MDI panel.  Keeping the two references
+        # separate prevents a QMainWindow from ever being shown as a second
+        # top-level window inside another application.
+        self._embedded_root: QWidget | None = None
         self._last_export: dict | None = None
+        # Optional exact metric forwarded by the rocking-curve simulator.
+        # It is kept separate from the material registry and never mutates it.
+        self._metric_cell_override: dict | None = None
         self.setWindowTitle("Crystal Geometry Planner · ROC-MCS")
-        self.resize(1380, 900)
-        self.setMinimumSize(1080, 700)
+        if not self._embedded:
+            self.resize(1380, 900)
+            self.setMinimumSize(1080, 700)
+        else:
+            self.setMinimumSize(0, 0)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._build_ui()
+        if self._embedded:
+            self._configure_embedded_view()
         self.set_context(model_id, lattice_a_A, wavelength_A)
 
     @staticmethod
@@ -127,6 +148,7 @@ class CrystalGeometryPlannerWindow(QMainWindow):
         form_root.setContentsMargins(3, 3, 5, 3)
         form_root.setSpacing(4)
         scroll.setWidget(controls)
+        self._controls_scroll = scroll
         scroll.viewport().setAutoFillBackground(True)
         scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._build_crystal_group(form_root)
@@ -283,12 +305,63 @@ class CrystalGeometryPlannerWindow(QMainWindow):
         self.result_text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         right_layout.addWidget(self.result_text)
 
+        self._main_splitter = splitter
+        self._visualization_panel = right
         splitter.addWidget(scroll)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([325, 1000])
         self._apply_theme()
+
+    def _configure_embedded_view(self) -> None:
+        """Keep the shared VTK scene and camera tools, hide duplicate planner inputs."""
+        self._controls_scroll.hide()
+        # The embedded view is a visualization, not a second parameter editor.
+        # Collapse the hidden input pane completely so it cannot impose a
+        # minimum width on a small MDI subwindow.
+        self._controls_scroll.setMinimumWidth(0)
+        self._controls_scroll.setMaximumWidth(0)
+        self._main_splitter.setCollapsible(0, True)
+        self._main_splitter.setSizes([0, 1000])
+        for control in (self.calculate_button, self.export_button, self.theme_button):
+            control.hide()
+        self.status_label.setWordWrap(False)
+        self.result_text.setMinimumHeight(58)
+        self.result_text.setMaximumHeight(104)
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def take_embedded_widget(self, parent: QWidget | None = None) -> QWidget:
+        """Transfer the planner's visualization content into a host layout.
+
+        A ``QMainWindow`` is useful as a standalone application window but is
+        not the correct object to insert into an MDI panel.  In embedded mode
+        this method detaches its central content widget and returns that plain
+        ``QWidget``.  The planner instance remains an invisible controller for
+        the same controls, VTK scene and exact-pose synchronization methods.
+
+        The method is intentionally unavailable for standalone planner
+        instances, so callers cannot accidentally dismantle the normal window.
+        """
+        if not self._embedded:
+            raise RuntimeError("Передавать содержимое в layout можно только для embedded-планировщика")
+        if self._embedded_root is None:
+            root = self.takeCentralWidget()
+            if root is None:
+                raise RuntimeError("У планировщика отсутствует центральный виджет для встраивания")
+            self._embedded_root = root
+        root = self._embedded_root
+        root.setObjectName("embeddedCrystalGeometryRoot")
+        if parent is not None and root.parentWidget() is not parent:
+            root.setParent(parent)
+        root.setMinimumSize(0, 0)
+        root.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # Never show the QMainWindow controller itself.  Only the plain root
+        # widget returned here is added to and shown by the host MDI layout.
+        self.hide()
+        self._apply_theme(self._theme)
+        return root
 
     def _toggle_theme(self):
         self._apply_theme("dark" if self._theme == "light" else "light")
@@ -305,7 +378,14 @@ class CrystalGeometryPlannerWindow(QMainWindow):
 
             # Общая функция ROI Explorer задаёт полную Qt-палитру, типографику,
             # поля ввода, таблицы, меню, подсказки, кнопки и popup-виджеты.
-            self._theme = apply_roi_theme(self, requested)
+            if self._embedded_root is None:
+                # Preserve the standalone planner's original full-window theme path.
+                self._theme = apply_roi_theme(self, requested)
+                style_target = self
+            else:
+                # Once detached, all visible controls belong to the embedded root.
+                self._theme = apply_roi_theme(self._embedded_root, requested)
+                style_target = self._embedded_root
             app = QtWidgets.QApplication.instance()
             if app is not None:
                 app.setProperty("rocMcsTheme", self._theme)
@@ -325,6 +405,7 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             local_qss = f"""
                 QMainWindow {{ background:{colors['window']}; color:{colors['text']}; }}
                 QWidget#crystalGeometryRoot,
+                QWidget#embeddedCrystalGeometryRoot,
                 QWidget#geometryControls,
                 QWidget#geometryVisualizationPanel {{
                     background:{colors['window']}; color:{colors['text']};
@@ -407,11 +488,14 @@ class CrystalGeometryPlannerWindow(QMainWindow):
                     width:0; background:transparent;
                 }}
             """
-            self.setStyleSheet(f"{self.styleSheet()}\n{local_qss}".strip())
-            self.setAutoFillBackground(True)
-            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-            for surface in (self.centralWidget(), self.findChild(QWidget, "geometryControls"),
-                            self.findChild(QWidget, "geometryVisualizationPanel")):
+            if self._embedded_root is None:
+                self.setStyleSheet(f"{self.styleSheet()}\n{local_qss}".strip())
+            else:
+                style_target.setStyleSheet(f"{style_target.styleSheet()}\n{local_qss}".strip())
+            style_target.setAutoFillBackground(True)
+            style_target.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            for surface in (style_target, style_target.findChild(QWidget, "geometryControls"),
+                            style_target.findChild(QWidget, "geometryVisualizationPanel")):
                 if surface is not None:
                     surface.setAutoFillBackground(True)
                     surface.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -631,7 +715,12 @@ class CrystalGeometryPlannerWindow(QMainWindow):
     def _update_cell_description(self, *_):
         try:
             model = get_crystal_model(str(self.model_combo.currentData() or "caf2_fluorite")); lengths = model.unit_cell_parameters_A; angles = model.unit_cell_angles_deg
-            if model.model_id == CA_F2_FLUORITE.model_id: lengths = {"a":self.lattice_a.value(),"b":self.lattice_a.value(),"c":self.lattice_a.value()}; angles = {"alpha":90.0,"beta":90.0,"gamma":90.0}
+            override = self._metric_cell_override
+            if override is not None and override.get("model_id") == model.model_id:
+                lengths = dict(zip(("a", "b", "c"), override["lengths_A"]))
+                angles = dict(zip(("alpha", "beta", "gamma"), override["angles_deg"]))
+            elif model.model_id == CA_F2_FLUORITE.model_id:
+                lengths = {"a":self.lattice_a.value(),"b":self.lattice_a.value(),"c":self.lattice_a.value()}; angles = {"alpha":90.0,"beta":90.0,"gamma":90.0}
             self.cell_label.setText(f"a={lengths['a']:.6g}, b={lengths['b']:.6g}, c={lengths['c']:.6g} Å\nα={angles['alpha']:.5g}°, β={angles['beta']:.5g}°, γ={angles['gamma']:.5g}°")
             is_builtin_caf2 = model.model_id == CA_F2_FLUORITE.model_id
             self.lattice_a_label.setVisible(is_builtin_caf2)
@@ -649,8 +738,177 @@ class CrystalGeometryPlannerWindow(QMainWindow):
     def set_context(self, model_id: str, lattice_a_A: float = 5.4635, wavelength_A: float = 0.7093):
         index = self.model_combo.findData(str(model_id))
         if index < 0: raise ValueError(f"Модель кристалла {model_id!r} недоступна в текущем окружении")
+        self._metric_cell_override = None
         self.model_combo.setCurrentIndex(index)
         self.lattice_a.setValue(float(lattice_a_A)); self.wavelength.setValue(float(wavelength_A)); self._update_cell_description()
+
+    def set_simulator_context(
+        self, *, model_id: str, cell_lengths_A, cell_angles_deg, wavelength_A: float,
+        hkl, surface_hkl, in_plane_uvw, initial_surface_normal_lab,
+        initial_surface_u_lab, omega_axis, azimuth_axis,
+        omega_axis_frame: str = "lab", azimuth_axis_frame: str = "lab",
+        azimuth_deg: float = 0.0, omega_zero_arcsec: float = 0.0,
+        omega_current_arcsec: float | None = None, rotation_order: str = "omega_outer",
+        detector_azimuth_deg: float = 0.0, detector_two_theta_deg: float | None = None,
+        sample_width_mm: float = 20.0, sample_height_mm: float = 20.0,
+    ) -> None:
+        """Synchronize this 3D planner to the simulator's explicit pre-motor pose.
+
+        The pre-motor surface normal and in-plane direction determine the
+        initial crystal orientation. Motor axes retain their selected
+        LAB/STAGE/SAMPLE frames and are entered in the same multiplication
+        order as the simulator; no Euler-angle guess is used.
+        """
+        import numpy as np
+
+        lengths = tuple(float(v) for v in cell_lengths_A)
+        angles = tuple(float(v) for v in cell_angles_deg)
+        if len(lengths) != 3 or len(angles) != 3:
+            raise ValueError("Для синхронизации нужны три длины и три угла ячейки")
+        self.set_context(model_id, lengths[0], wavelength_A)
+        self._metric_cell_override = {"model_id": str(model_id), "lengths_A": lengths, "angles_deg": angles}
+        self._update_cell_description()
+
+        for widget, value in zip((self.h_spin, self.k_spin, self.l_spin), hkl):
+            widget.setValue(int(value))
+        for widget, value in zip(self.cut_spins, surface_hkl):
+            widget.setValue(int(value))
+        for widget, value in zip(self.ref_spins, in_plane_uvw):
+            widget.setValue(int(value))
+
+        normal = np.asarray(initial_surface_normal_lab, dtype=np.float64)
+        u_lab = np.asarray(initial_surface_u_lab, dtype=np.float64)
+        if normal.shape != (3,) or u_lab.shape != (3,) or not np.isfinite(normal).all() or not np.isfinite(u_lab).all():
+            raise ValueError("Некорректный базис поверхности из симулятора")
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm <= 1e-12:
+            raise ValueError("Нулевая нормаль поверхности из симулятора")
+        normal = normal / normal_norm
+        u_lab = u_lab - normal * float(np.dot(normal, u_lab))
+        u_norm = float(np.linalg.norm(u_lab))
+        if u_norm <= 1e-12:
+            raise ValueError("Ось поверхности коллинеарна нормали")
+        u_lab /= u_norm
+        for widget, value in zip(self.normal_spins, normal):
+            widget.setValue(float(value))
+
+        # build_surface_orientation() measures its in-plane azimuth from the
+        # projection of +X_LAB, falling back to +Y_LAB at the singularity.
+        ref = np.array([1.0, 0.0, 0.0])
+        ref -= normal * float(np.dot(ref, normal))
+        if float(np.linalg.norm(ref)) <= 1e-8:
+            ref = np.array([0.0, 1.0, 0.0])
+            ref -= normal * float(np.dot(ref, normal))
+        ref /= float(np.linalg.norm(ref))
+        phi = math.degrees(math.atan2(float(np.dot(normal, np.cross(ref, u_lab))), float(np.dot(ref, u_lab))))
+        self.surface_azimuth.setValue(phi)
+        self.miscut_x.setValue(0.0)
+        self.miscut_y.setValue(0.0)
+        self.wavelength.setValue(float(wavelength_A))
+        self.detector_azimuth.setValue(float(detector_azimuth_deg))
+        self.auto_two_theta.setChecked(detector_two_theta_deg is None)
+        if detector_two_theta_deg is not None:
+            self.two_theta.setValue(float(detector_two_theta_deg))
+        self.plate_width.setValue(float(sample_width_mm))
+        self.plate_height.setValue(float(sample_height_mm))
+        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData("reflection")))
+
+        omega_axis = tuple(float(v) for v in omega_axis)
+        azimuth_axis = tuple(float(v) for v in azimuth_axis)
+        if len(omega_axis) != 3 or len(azimuth_axis) != 3:
+            raise ValueError("Оси моторов должны быть 3-векторами")
+        omega_deg = float(omega_zero_arcsec if omega_current_arcsec is None else omega_current_arcsec) / 3600.0
+        motor_specs = (
+            [("ψ", azimuth_axis, str(azimuth_axis_frame), float(azimuth_deg)),
+             ("ω", omega_axis, str(omega_axis_frame), omega_deg)]
+            if str(rotation_order) == "omega_outer"
+            else [("ω", omega_axis, str(omega_axis_frame), omega_deg),
+                  ("ψ", azimuth_axis, str(azimuth_axis_frame), float(azimuth_deg))]
+        )
+        for i, row in enumerate(self._motor_rows):
+            enabled = i < 2
+            self.motor_table.item(i, 1).setCheckState(Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked)
+            if enabled:
+                name, axis, frame, angle = motor_specs[i]
+                row["name"].setText(name)
+                row["axis"].setText(",".join(f"{v:.9g}" for v in axis))
+                row["frame"].setCurrentIndex({"lab": 0, "stage": 1, "sample": 2}[frame])
+                row["current"].setValue(float(angle))
+                row["min"].setValue(-720.0)
+                row["max"].setValue(720.0)
+        self._update_cell_description()
+
+    def set_simulator_pose(
+        self, *, orientation_crystal_to_lab, sample_basis_crystal,
+        hkl, wavelength_A: float, surface_width_mm: float,
+        surface_height_mm: float, omega_current_arcsec: float | None = None,
+        label: str = "Кадр rocking-скана",
+    ) -> None:
+        """Display an exact pose supplied by the ray-bundle simulator.
+
+        Unlike ``calculate()``, this method does not solve or optimize motor
+        angles. The displayed orientation matrix is copied directly from the
+        simulation frame, so the 3D view cannot silently replace the simulated
+        pose with a different inverse-kinematics solution.
+        """
+        import numpy as np
+
+        model, cell = self._get_cell()
+        R = np.asarray(orientation_crystal_to_lab, dtype=np.float64)
+        C = np.asarray(sample_basis_crystal, dtype=np.float64)
+        if R.shape != (3, 3) or C.shape != (3, 3) or not np.isfinite(R).all() or not np.isfinite(C).all():
+            raise ValueError("Ориентация и базис держателя должны быть конечными матрицами 3×3")
+        if not np.allclose(R.T @ R, np.eye(3), atol=1e-8) or np.linalg.det(R) < 0.999999:
+            raise ValueError("Матрица ориентации симулятора не является правильным вращением")
+        if not np.allclose(C.T @ C, np.eye(3), atol=1e-8) or np.linalg.det(C) < 0.999999:
+            raise ValueError("Базис держателя симулятора не является правильным ортонормированным базисом")
+        hkl = tuple(int(v) for v in hkl)
+        g_lab = R @ cell.reciprocal_vector(hkl)
+        g_hat = g_lab / float(np.linalg.norm(g_lab))
+        incident = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        exit_direction = incident - 2.0 * float(np.dot(incident, g_hat)) * g_hat
+        exit_direction /= float(np.linalg.norm(exit_direction))
+        k = 2.0 * math.pi / float(wavelength_A)
+        q_lab = k * (exit_direction - incident)
+        surface_normal = R @ C[:, 2]
+        if float(np.dot(surface_normal, incident)) > 0.0:
+            surface_normal = -surface_normal
+        if omega_current_arcsec is not None:
+            for row in self._motor_rows:
+                if row["name"].text().strip() == "ω":
+                    row["current"].setValue(float(omega_current_arcsec) / 3600.0)
+        if self._scene is not None:
+            self._scene.update({
+                "cell": cell,
+                "hkl_text": str(hkl),
+                "orientation": R,
+                "sample_basis_crystal": C,
+                "plate_size_mm": (float(surface_width_mm), float(surface_height_mm), self.plate_thickness.value()),
+                "g_lab": g_lab,
+                "q_lab": q_lab,
+                "incident_lab": incident,
+                "exit_lab": exit_direction,
+                "surface_normal_lab": surface_normal,
+                "mode": "reflection · exact simulator pose",
+                "beam_attenuation": {},
+            })
+        theta_b = math.degrees(math.asin(min(1.0, float(wavelength_A) * float(np.linalg.norm(g_lab)) / (4.0 * math.pi))))
+        theta_incidence = math.degrees(math.asin(min(1.0, abs(float(np.dot(incident, g_hat))))))
+        delta = theta_incidence - theta_b
+        self.status_label.setText(f"Точная ориентация из симулятора · {label} · ΔθBragg={delta:+.5g}°")
+        self.status_label.setStyleSheet(f"color:{theme_colors(self._theme)['roi_hover']};")
+        self.result_text.setPlainText(
+            "Показана точная ориентация, переданная из Ideal Rocking-Curve Simulator.\n"
+            "Обратная задача и оптимизация положений моторов не выполнялись.\n\n"
+            f"Габариты из левой панели «ПЛАСТИНА / СРЕЗ»: "
+            f"{float(surface_width_mm):.6g} × {float(surface_height_mm):.6g} mm (u × v)\n"
+            f"Толщина 3D-эскиза: {self.plate_thickness.value():.6g} mm "
+            "(визуальная условность; в rocking-расчёте не используется)\n\n"
+            f"Материал: {model.display_name}\nРефлекс: {hkl}\nλ = {float(wavelength_A):.9g} Å\n"
+            f"θB = {theta_b:.9f}°\nθinc(центральный луч) = {theta_incidence:.9f}°\n"
+            f"Отклонение от Брэгга = {delta:+.9g}°\n"
+            "G_lab и Q_lab показаны в 3D-окне по направлению; их модули отличаются вне точного условия Брэгга."
+        )
 
     def _read_motors(self) -> list[MotorAxis]:
         result = []
@@ -664,7 +922,12 @@ class CrystalGeometryPlannerWindow(QMainWindow):
 
     def _get_cell(self):
         model_id = str(self.model_combo.currentData()); model = get_crystal_model(model_id); lengths = model.unit_cell_parameters_A; angles = model.unit_cell_angles_deg
-        if model_id == CA_F2_FLUORITE.model_id: lengths = {"a":self.lattice_a.value(),"b":self.lattice_a.value(),"c":self.lattice_a.value()}; angles = {"alpha":90.0,"beta":90.0,"gamma":90.0}
+        override = self._metric_cell_override
+        if override is not None and override.get("model_id") == model_id:
+            lengths = dict(zip(("a", "b", "c"), override["lengths_A"]))
+            angles = dict(zip(("alpha", "beta", "gamma"), override["angles_deg"]))
+        elif model_id == CA_F2_FLUORITE.model_id:
+            lengths = {"a":self.lattice_a.value(),"b":self.lattice_a.value(),"c":self.lattice_a.value()}; angles = {"alpha":90.0,"beta":90.0,"gamma":90.0}
         cell = build_cell_geometry(tuple(float(lengths[k]) for k in ("a","b","c")), tuple(float(angles[k]) for k in ("alpha","beta","gamma")))
         return model, cell
 

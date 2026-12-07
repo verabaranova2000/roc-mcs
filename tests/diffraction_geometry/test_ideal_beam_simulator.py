@@ -1,0 +1,383 @@
+"""Invariant tests for the ideal-crystal rocking-imaging ray-bundle model."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from roc_mcs.diffraction_geometry.ideal_beam_simulator import (
+    BeamParameters,
+    DetectorParameters,
+    GoniometerParameters,
+    SampleParameters,
+    SimulationParameters,
+    estimate_rotation_sensitivity,
+    simulate_ideal_crystal_detector,
+)
+from roc_mcs.diffraction_geometry.kinematics import build_cell_geometry
+
+
+@pytest.fixture(scope="module")
+def quartz_cell():
+    return build_cell_geometry(
+        (4.9137, 4.9137, 5.4047),
+        (90.0, 90.0, 120.0),
+    )
+
+
+def compact_parameters(**overrides):
+    values = dict(
+        wavelength_A=0.7093,
+        hkl=(1, 0, 1),
+        acceptance_fwhm_arcsec=20.0,
+        beam=BeamParameters(
+            divergence_h_fwhm_arcsec=30.0,
+            divergence_v_fwhm_arcsec=30.0,
+            width_fwhm_mm=3.0,
+            height_fwhm_mm=3.0,
+            angular_order=7,
+            spatial_order=5,
+            source_distance_mm=150.0,
+        ),
+        detector=DetectorParameters(
+            distance_mm=350.0,
+            pixels_x=64,
+            pixels_y=64,
+            pixel_size_mm=0.3,
+            psf_sigma_pixels=0.0,
+        ),
+        goniometer=GoniometerParameters(
+            omega_axis=(0.0, 0.0, 1.0),
+            azimuth_axis=(1.0, 0.0, 0.0),
+            omega_start_arcsec=-30.0,
+            omega_stop_arcsec=30.0,
+            omega_step_arcsec=10.0,
+        ),
+        sample=SampleParameters(
+            surface_hkl=(0, 0, 1),
+            in_plane_uvw=(1, 0, 0),
+            width_mm=20.0,
+            height_mm=20.0,
+        ),
+    )
+    values.update(overrides)
+    return SimulationParameters(**values)
+
+
+def test_quartz_metric_d_spacing_and_bragg_angle(quartz_cell):
+    assert quartz_cell.d_spacing_A((1, 0, 1)) == pytest.approx(3.343432362978386, rel=1e-12)
+    params = compact_parameters()
+    result = simulate_ideal_crystal_detector(quartz_cell, params)
+    expected = math.degrees(math.asin(params.wavelength_A / (2.0 * quartz_cell.d_spacing_A(params.hkl))))
+    assert result.diagnostics.bragg_theta_deg == pytest.approx(expected, abs=1e-12)
+
+
+def test_stack_shape_coordinates_and_nonnegative_finite_weights(quartz_cell):
+    params = compact_parameters()
+    result = simulate_ideal_crystal_detector(quartz_cell, params)
+    assert result.intensity.shape == (7, 64, 64)
+    assert result.omega_arcsec.shape == (7,)
+    assert result.detector_u_mm.shape == (64,)
+    assert result.detector_v_mm.shape == (64,)
+    assert np.isfinite(result.intensity).all()
+    assert np.all(result.intensity >= 0.0)
+    assert np.isfinite(result.integrated_intensity).all()
+    assert result.integrated_intensity.max() > 0.0
+
+
+def test_coplanar_omega_jacobian_is_unity(quartz_cell):
+    params = compact_parameters()
+    assert estimate_rotation_sensitivity(quartz_cell, params) == pytest.approx(1.0, abs=1e-7)
+
+
+def test_rotation_order_changes_omega_theta_jacobian_as_expected(quartz_cell):
+    base = compact_parameters()
+    psi = 10.0
+    from dataclasses import replace
+
+    params_omega_outer = replace(
+        base,
+        goniometer=replace(base.goniometer, azimuth_deg=psi, rotation_order="omega_outer"),
+    )
+    params_azimuth_outer = replace(
+        base,
+        goniometer=replace(base.goniometer, azimuth_deg=psi, rotation_order="azimuth_outer"),
+    )
+    j_omega_outer = estimate_rotation_sensitivity(quartz_cell, params_omega_outer)
+    j_azimuth_outer = estimate_rotation_sensitivity(quartz_cell, params_azimuth_outer)
+    assert j_omega_outer == pytest.approx(math.cos(math.radians(psi)), abs=2e-6)
+    assert j_azimuth_outer == pytest.approx(1.0, abs=2e-6)
+
+
+def test_mount_roll_preserves_reciprocal_vector_but_rotates_surface(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    rolled = replace(base, sample=replace(base.sample, mount_roll_about_G_deg=23.0))
+    result_a = simulate_ideal_crystal_detector(quartz_cell, base)
+    result_b = simulate_ideal_crystal_detector(quartz_cell, rolled)
+    R_a = np.asarray(result_a.metadata["initial_orientation_crystal_to_lab"])
+    R_b = np.asarray(result_b.metadata["initial_orientation_crystal_to_lab"])
+    g_cr = quartz_cell.reciprocal_vector(base.hkl)
+    assert R_a @ g_cr == pytest.approx(R_b @ g_cr, rel=1e-11, abs=1e-11)
+    assert not np.allclose(R_a, R_b, atol=1e-6)
+    # The reflected reciprocal vector is unchanged by a roll around G.
+    assert np.linalg.norm(result_a.intensity - result_b.intensity) > 0.0
+
+
+def test_motor_frame_is_explicit_and_validated(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    invalid = replace(base, goniometer=replace(base.goniometer, omega_axis_frame="detector"))
+    with pytest.raises(ValueError, match="[Сс]истема координат"):
+        simulate_ideal_crystal_detector(quartz_cell, invalid)
+
+
+def test_invalid_surface_direction_is_rejected(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    invalid = replace(base, sample=replace(base.sample, surface_hkl=(0, 0, 1), in_plane_uvw=(0, 0, 1)))
+    with pytest.raises(ValueError, match="лежать в поверхности"):
+        simulate_ideal_crystal_detector(quartz_cell, invalid)
+
+
+def test_beam_reference_distance_is_recorded_and_changes_transport(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    near = replace(base, beam=replace(base.beam, source_distance_mm=50.0))
+    far = replace(base, beam=replace(base.beam, source_distance_mm=500.0))
+    result_near = simulate_ideal_crystal_detector(quartz_cell, near)
+    result_far = simulate_ideal_crystal_detector(quartz_cell, far)
+    assert result_near.metadata["rotation_convention"]["beam_reference_plane_lab"] == "x=-source_distance_mm; transverse coordinates are y,z in LAB"
+    # With nonzero divergence and a finite surface, changing L changes the
+    # ray/sample intersection and hence the detector distribution.
+    assert not np.allclose(result_near.intensity, result_far.intensity, rtol=1e-8, atol=1e-12)
+
+
+def test_rotation_sensitivity_is_evaluated_at_recorded_omega_zero(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    # This axis produces a changing local derivative along the rocking scan.
+    shifted = replace(
+        base,
+        goniometer=replace(
+            base.goniometer,
+            omega_axis=(0.0, 1.0, 0.0),
+            omega_zero_arcsec=36_000.0,  # 10 degrees
+        ),
+    )
+    sensitivity_at_scan_zero = estimate_rotation_sensitivity(quartz_cell, shifted)
+    unshifted = replace(
+        shifted,
+        goniometer=replace(shifted.goniometer, omega_zero_arcsec=0.0),
+    )
+    sensitivity_at_motor_zero = estimate_rotation_sensitivity(quartz_cell, unshifted)
+    assert sensitivity_at_scan_zero > 1e-3
+    assert sensitivity_at_scan_zero != pytest.approx(sensitivity_at_motor_zero, abs=1e-5)
+
+
+def test_omega_grid_never_overshoots_requested_stop():
+    params = GoniometerParameters(
+        omega_start_arcsec=0.0,
+        omega_stop_arcsec=14.0,
+        omega_step_arcsec=6.0,
+        omega_zero_arcsec=100.0,
+    )
+    values = params.omega_values_arcsec()
+    assert values.tolist() == pytest.approx([100.0, 106.0, 112.0])
+    assert values[-1] <= params.omega_zero_arcsec + params.omega_stop_arcsec
+
+
+def test_fixed_azimuth_changes_detector_map_for_undeformed_crystal(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    rotated = replace(
+        base,
+        goniometer=replace(base.goniometer, azimuth_deg=5.0),
+    )
+    result_base = simulate_ideal_crystal_detector(quartz_cell, base)
+    result_rotated = simulate_ideal_crystal_detector(quartz_cell, rotated)
+    # G is spatially constant in both calculations. A changed map therefore
+    # comes solely from changing the rigid initial sample orientation.
+    G_a = np.asarray(result_base.metadata["initial_orientation_crystal_to_lab"]) @ quartz_cell.reciprocal_vector(base.hkl)
+    G_b = np.asarray(result_rotated.metadata["initial_orientation_crystal_to_lab"]) @ quartz_cell.reciprocal_vector(rotated.hkl)
+    assert np.linalg.norm(G_a) == pytest.approx(np.linalg.norm(G_b), rel=1e-12)
+    assert not np.allclose(result_base.intensity, result_rotated.intensity, atol=1e-12)
+
+
+def _weighted_correlation(x, y, weights):
+    weights = np.asarray(weights, dtype=float)
+    weights = weights / weights.sum()
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    mx = float(np.sum(weights * x))
+    my = float(np.sum(weights * y))
+    dx = x - mx
+    dy = y - my
+    vx = float(np.sum(weights * dx * dx))
+    vy = float(np.sum(weights * dy * dy))
+    return float(np.sum(weights * dx * dy) / math.sqrt(vx * vy))
+
+
+def test_gaussian_beam_phase_space_correlations_are_imposed(quartz_cell):
+    from dataclasses import replace
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    base = compact_parameters().beam
+    for rho_h, rho_v in ((0.0, 0.0), (0.65, -0.4), (-0.8, 0.7), (1.0, -1.0)):
+        beam = replace(base, rho_y_alpha_h=rho_h, rho_z_alpha_v=rho_v)
+        directions, origins, weights = _build_beam_bundle(beam)
+        alpha_h_arcsec = np.arctan2(directions[:, 1], directions[:, 0]) * 180.0 / math.pi * 3600.0
+        alpha_v_arcsec = np.arctan2(directions[:, 2], directions[:, 0]) * 180.0 / math.pi * 3600.0
+        assert _weighted_correlation(origins[:, 1], alpha_h_arcsec, weights) == pytest.approx(rho_h, abs=1e-10)
+        assert _weighted_correlation(origins[:, 2], alpha_v_arcsec, weights) == pytest.approx(rho_v, abs=1e-10)
+
+
+def test_nonzero_phase_space_correlation_requires_gaussian_profiles():
+    from dataclasses import replace
+
+    beam = replace(
+        compact_parameters().beam,
+        angular_profile="uniform",
+        rho_y_alpha_h=0.3,
+    )
+    with pytest.raises(ValueError, match="Gaussian-профилей"):
+        beam.validate()
+
+
+def test_phase_space_correlation_changes_ideal_crystal_detector_map(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters(
+        acceptance_fwhm_arcsec=80.0,
+        beam=BeamParameters(
+            divergence_h_fwhm_arcsec=500.0,
+            divergence_v_fwhm_arcsec=350.0,
+            width_fwhm_mm=8.0,
+            height_fwhm_mm=8.0,
+            angular_order=11,
+            spatial_order=9,
+            source_distance_mm=150.0,
+        ),
+        detector=DetectorParameters(
+            distance_mm=350.0,
+            pixels_x=96,
+            pixels_y=96,
+            pixel_size_mm=0.25,
+            psf_sigma_pixels=0.0,
+        ),
+    )
+    correlated = replace(
+        base,
+        beam=replace(base.beam, rho_y_alpha_h=0.85, rho_z_alpha_v=-0.65),
+    )
+    uncorrelated_result = simulate_ideal_crystal_detector(quartz_cell, base)
+    correlated_result = simulate_ideal_crystal_detector(quartz_cell, correlated)
+    assert np.sum(uncorrelated_result.intensity) > 0.0
+    assert np.sum(correlated_result.intensity) > 0.0
+    assert not np.allclose(
+        uncorrelated_result.intensity,
+        correlated_result.intensity,
+        rtol=1e-7,
+        atol=1e-12,
+    )
+
+
+def test_quadrature_order_101_is_supported_and_resource_budget_is_enforced(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    high_order = replace(base, beam=replace(base.beam, angular_order=101, spatial_order=5))
+    high_order.validate(quartz_cell)
+    over_budget = replace(base, beam=replace(base.beam, angular_order=101, spatial_order=101))
+    with pytest.raises(ValueError, match="2 млн лучей"):
+        over_budget.validate(quartz_cell)
+
+
+def test_sobol_qmc_is_reproducible_and_preserves_phase_space_correlation():
+    pytest.importorskip("scipy.stats.qmc")
+    from dataclasses import replace
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    base = replace(
+        compact_parameters().beam,
+        sampling_method="sobol_qmc",
+        qmc_power=16,
+        rho_y_alpha_h=0.55,
+        rho_z_alpha_v=-0.35,
+    )
+    directions_a, origins_a, weights_a = _build_beam_bundle(base)
+    directions_b, origins_b, weights_b = _build_beam_bundle(base)
+    assert directions_a.shape == (2**16, 3)
+    assert origins_a.shape == (2**16, 3)
+    assert weights_a.sum() == pytest.approx(1.0, abs=1e-14)
+    assert directions_a == pytest.approx(directions_b, abs=0.0)
+    assert origins_a == pytest.approx(origins_b, abs=0.0)
+    alpha_h = np.arctan2(directions_a[:, 1], directions_a[:, 0]) * 180.0 / math.pi * 3600.0
+    alpha_v = np.arctan2(directions_a[:, 2], directions_a[:, 0]) * 180.0 / math.pi * 3600.0
+    assert _weighted_correlation(origins_a[:, 1], alpha_h, weights_a) == pytest.approx(0.55, abs=0.025)
+    assert _weighted_correlation(origins_a[:, 2], alpha_v, weights_a) == pytest.approx(-0.35, abs=0.025)
+
+
+def test_sobol_qmc_simulation_exports_sampling_metadata(quartz_cell):
+    pytest.importorskip("scipy.stats.qmc")
+    from dataclasses import replace
+
+    base = compact_parameters()
+    beam = replace(base.beam, sampling_method="sobol_qmc", qmc_power=15, qmc_seed=91)
+    params = replace(base, beam=beam)
+    result = simulate_ideal_crystal_detector(quartz_cell, params)
+    assert result.diagnostics.incident_rays_per_frame == 2**15
+    assert result.metadata["beam_phase_space"]["sampling_method"] == "sobol_qmc"
+    assert result.metadata["beam_phase_space"]["qmc_power"] == 15
+    assert result.metadata["beam_phase_space"]["qmc_seed"] == 91
+    assert np.isfinite(result.intensity).all()
+    assert result.intensity.sum() > 0.0
+
+
+def test_ideal_crystal_sobol_map_contains_a_continuous_bragg_band(quartz_cell):
+    pytest.importorskip("scipy.stats.qmc")
+    from scipy.ndimage import label
+    from dataclasses import replace
+
+    base = compact_parameters(
+        detector=DetectorParameters(
+            distance_mm=350.0,
+            pixels_x=128,
+            pixels_y=128,
+            pixel_size_mm=0.3,
+            psf_sigma_pixels=0.0,
+        ),
+        goniometer=GoniometerParameters(
+            omega_axis=(0.0, 0.0, 1.0),
+            azimuth_axis=(1.0, 0.0, 0.0),
+            omega_start_arcsec=-20.0,
+            omega_stop_arcsec=20.0,
+            omega_step_arcsec=5.0,
+        ),
+    )
+    params = replace(base, beam=replace(base.beam, sampling_method="sobol_qmc", qmc_power=16))
+    result = simulate_ideal_crystal_detector(quartz_cell, params)
+    image = result.intensity[len(result.omega_arcsec) // 2]
+    mask = image > image.max() * 0.03
+    components, n_components = label(mask, structure=np.ones((3, 3), dtype=np.uint8))
+    component_sizes = np.bincount(components.ravel())
+    component_sizes[0] = 0
+    assert int(mask.sum()) > 100
+    assert n_components >= 1
+    assert int(component_sizes.max()) / int(mask.sum()) > 0.95
+
+
+def test_invalid_beam_profile_is_rejected_for_qmc(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    beam = replace(base.beam, sampling_method="sobol_qmc", qmc_power=15, angular_profile="triangular")
+    with pytest.raises(ValueError, match="Угловой профиль"):
+        replace(base, beam=beam).validate(quartz_cell)
