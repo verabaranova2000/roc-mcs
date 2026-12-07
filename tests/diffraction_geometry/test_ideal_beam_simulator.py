@@ -381,3 +381,61 @@ def test_invalid_beam_profile_is_rejected_for_qmc(quartz_cell):
     beam = replace(base.beam, sampling_method="sobol_qmc", qmc_power=15, angular_profile="triangular")
     with pytest.raises(ValueError, match="Угловой профиль"):
         replace(base, beam=beam).validate(quartz_cell)
+
+
+def test_thickness_is_inert_when_finite_volume_mode_is_disabled(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    thicker_but_disabled = replace(
+        base, sample=replace(base.sample, thickness_mm=4.0, finite_thickness_enabled=False)
+    )
+    result_base = simulate_ideal_crystal_detector(quartz_cell, base)
+    result_thicker = simulate_ideal_crystal_detector(quartz_cell, thicker_but_disabled)
+    # The disabled code path is the legacy surface-intersection model. The new
+    # thickness field must have no numerical effect until the explicit toggle is on.
+    np.testing.assert_array_equal(result_base.intensity, result_thicker.intensity)
+    assert result_base.diagnostics.accepted_weight_sum == result_thicker.diagnostics.accepted_weight_sum
+    assert result_base.metadata["sample_volume_model"]["enabled"] is False
+
+
+def test_finite_volume_mode_uses_seven_depth_nodes_and_reports_assumptions(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    sample = replace(
+        base.sample, width_mm=200.0, height_mm=200.0, thickness_mm=0.1,
+        finite_thickness_enabled=True,
+    )
+    result = simulate_ideal_crystal_detector(
+        quartz_cell, replace(base, sample=sample)
+    )
+    model = result.metadata["sample_volume_model"]
+    assert model["enabled"] is True
+    assert model["depth_quadrature_order"] == 7
+    assert model["event_weight_unit"] == "relative_weight·mm"
+    assert "no absorption" in " ".join(model["assumptions"])
+    assert np.isfinite(result.intensity).all()
+    assert np.all(result.intensity >= 0.0)
+    assert result.intensity.sum() > 0.0
+
+
+def test_finite_volume_integrated_weight_scales_with_thickness_in_unclipped_limit(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    # Oversize the sample so every ray traverses both broad faces rather than
+    # being clipped by a side wall. With constant local acceptance and no
+    # attenuation, the geometric path integral must then be linear in thickness.
+    base_sample = replace(
+        base.sample, width_mm=200.0, height_mm=200.0, finite_thickness_enabled=True
+    )
+    thin = replace(base, sample=replace(base_sample, thickness_mm=0.1))
+    thick = replace(base, sample=replace(base_sample, thickness_mm=0.2))
+    result_thin = simulate_ideal_crystal_detector(quartz_cell, thin)
+    result_thick = simulate_ideal_crystal_detector(quartz_cell, thick)
+    ratio = sum(result_thick.diagnostics.accepted_weight_sum) / sum(
+        result_thin.diagnostics.accepted_weight_sum
+    )
+    assert ratio == pytest.approx(2.0, rel=1e-12)
+    assert not np.allclose(result_thin.intensity, result_thick.intensity)

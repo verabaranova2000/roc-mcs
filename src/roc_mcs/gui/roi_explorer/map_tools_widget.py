@@ -1,6 +1,6 @@
 """Панель инструментов карты; вычислительная логика остаётся в MapPlotWidget."""
 from PyQt6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QComboBox,
-    QDoubleSpinBox, QPushButton, QLabel, QToolButton, QMenu, QWidgetAction, QSpinBox, QDialog, QSizePolicy)
+    QDoubleSpinBox, QPushButton, QLabel, QToolButton, QMenu, QWidgetAction, QSpinBox, QDialog, QSizePolicy, QCheckBox)
 from roc_mcs.gui.roi_explorer.theme import (
     top_level_window_owner, point_sized_font,
     apply_widget_palette, apply_popup_theme, theme_colors,
@@ -124,7 +124,7 @@ class MapToolsWidget(QWidget):
         self.contrast_dialog.setFont(point_sized_font(self, fallback=9.0))
         self.contrast_dialog.setObjectName("mapContrastDialog")
         self.destroyed.connect(self.contrast_dialog.deleteLater)
-        self.contrast_dialog.setWindowTitle("Контраст и цветовая карта"); self.contrast_dialog.setMinimumWidth(310); self.contrast_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.contrast_dialog.setWindowTitle("Контраст и цветовая карта"); self.contrast_dialog.setMinimumWidth(352); self.contrast_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         dialog_layout = QGridLayout(self.contrast_dialog); dialog_layout.setContentsMargins(10, 9, 10, 9); dialog_layout.setHorizontalSpacing(7); dialog_layout.setVerticalSpacing(6)
         self.low_pct = QDoubleSpinBox(self.contrast_dialog); self.high_pct = QDoubleSpinBox(self.contrast_dialog)
         for spin, value in ((self.low_pct, 1.0), (self.high_pct, 99.0)):
@@ -146,6 +146,33 @@ class MapToolsWidget(QWidget):
             action.triggered.connect(lambda checked=False, cmap=name: self._select_cmap(cmap)); self._cmap_actions[name] = action
         self.cmap_btn.setMenu(self.cmap_menu); self.cmap_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         dialog_layout.addWidget(self.cmap_btn, 1, 1, 1, 3)
+
+        # Общие параметры представления скалярной карты. Элементы принадлежат
+        # самому MapToolsWidget, поэтому одинаково доступны из ROI Explorer
+        # и из всех приложений, использующих MapPlotWidget.
+        display_label = QLabel("Шкала:", self.contrast_dialog)
+        display_label.setStyleSheet("font-size:9px;color:palette(window-text);")
+        self.display_scale_combo = QComboBox(self.contrast_dialog)
+        self.display_scale_combo.setObjectName("mapDisplayScaleCombo")
+        self.display_scale_combo.addItem("Линейная", "linear")
+        self.display_scale_combo.addItem("log₁₀", "log")
+        self.display_scale_combo.setFixedHeight(24)
+        self.display_scale_combo.setMinimumWidth(92)
+        self.display_scale_combo.setToolTip(
+            "Линейная шкала либо log₁₀ интенсивности. Логарифмическая шкала "
+            "недоступна для карт с отрицательными значениями."
+        )
+        self.auto_contrast_check = QCheckBox("Автоконтраст кадра", self.contrast_dialog)
+        self.auto_contrast_check.setObjectName("mapAutoContrastCurrentFrame")
+        self.auto_contrast_check.setFixedHeight(24)
+        self.auto_contrast_check.setToolTip(
+            "Пересчитывать цветовые пределы по указанным процентилям для "
+            "текущего отображаемого кадра/среза. При выключении используется "
+            "фиксированный диапазон, переданный источником данных."
+        )
+        dialog_layout.addWidget(display_label, 2, 0)
+        dialog_layout.addWidget(self.display_scale_combo, 2, 1)
+        dialog_layout.addWidget(self.auto_contrast_check, 2, 2, 1, 2)
         self.range_slider = None
         self.settings_btn = QToolButton(self); self.settings_btn.setAutoRaise(True); self.settings_btn.setIcon(svg_icon(ICON_DIR / "setting_icon.svg", widget=self.settings_btn)); self.settings_btn.setIconSize(QSize(15, 15))
         self.settings_btn.setToolTip("Настройки внешнего вида карты"); self.settings_btn.setAccessibleName("Настройки карты")

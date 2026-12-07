@@ -19,7 +19,7 @@ from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QToolButton, QMenu, QWidgetAction, QVBoxLayout, QWidget,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -35,6 +35,7 @@ from roc_mcs.gui.roi_explorer.map_plot_widget import MapPlotWidget
 from roc_mcs.gui.roi_explorer.plot_workspace_widget import (
     LayoutPreviewButton, PlotMdiArea,
 )
+from roc_mcs.gui.roi_explorer.plot_display_settings import load_plot_display_settings
 from roc_mcs.gui.roi_explorer.theme import (
     apply_theme as apply_roi_theme, resolve_theme, theme_colors,
 )
@@ -249,6 +250,14 @@ class RockingSimulatorWindow(QMainWindow):
         form.addRow("Направление [uvw]:", self._triple_row(self.uvw_spins))
         self.sample_width = self._dspin(0.05, 200.0, 20.0, 3, 0.5, " mm", 94)
         self.sample_height = self._dspin(0.05, 200.0, 20.0, 3, 0.5, " mm", 94)
+        self.sample_thickness = self._dspin(0.001, 50.0, 0.5, 4, 0.05, " mm", 94)
+        self.finite_thickness_enabled = QCheckBox("Учитывать конечную толщину в расчёте")
+        self.finite_thickness_enabled.setChecked(False)
+        self.finite_thickness_enabled.setToolTip(
+            "Включает пересечение лучей с трёхмерным объёмом образца и распределение "
+            "локальных вкладов по длине пути внутри него. Это геометрическая "
+            "некогерентная модель, не динамическая теория дифракции."
+        )
         self.mount_roll = self._dspin(-360.0, 360.0, 0.0, 4, 0.1, "°", 94)
         self.sample_width.setToolTip(
             "Полный размер прямоугольной области образца вдоль оси u, мм. "
@@ -258,19 +267,25 @@ class RockingSimulatorWindow(QMainWindow):
             "Полный размер прямоугольной области образца вдоль второй оси v в плоскости "
             "поверхности (v = n × u), мм. В расчёте используется |v| ≤ размер_v/2."
         )
+        self.sample_thickness.setToolTip(
+            "Полная толщина параллелепипеда вдоль нормали к поверхности (hₛkₛlₛ), мм. "
+            "Объём задаётся как −t ≤ nₛ ≤ 0 относительно освещаемой поверхности."
+        )
         self.mount_roll.setToolTip(
-            "Дополнительный поворот исходной ориентации образца вокруг направления "
-            "номинального вектора рассеяния Q (при брэгговской геометрии Q параллелен G). "
-            "Направление выбранного G сохраняется, а ориентация среза и контура образца "
-            "относительно пучка меняется."
+            "Дополнительный правый поворот образца вокруг номинального вектора "
+            "дифракции G (Q ∥ G при точном условии Брэгга). Это ось вращения, "
+            "а не обязательно нормаль поверхности."
         )
         form.addRow("Ширина образца, u:", self.sample_width)
         form.addRow("Высота образца, v:", self.sample_height)
+        form.addRow("Толщина образца, nₛ:", self.sample_thickness)
+        form.addRow(self.finite_thickness_enabled)
         form.addRow("Ролл монтажа вокруг G:", self.mount_roll)
         sample_note = QLabel(
-            "Образец в этой модели — прямоугольная область в плоскости поверхности. "
-            "Толщина не является параметром rocking-симуляции: объёмное прохождение "
-            "через кристалл и ослабление по толщине здесь не рассчитываются."
+            "При выключенном учёте толщины сохраняется прежняя модель пересечения "
+            "луча с прямоугольной поверхностью. При включении рассчитывается объёмный "
+            "путь луча и распределённые геометрические вклады по глубине; поглощение, "
+            "преломление, когерентность и динамическая экстинкция не моделируются."
         )
         sample_note.setWordWrap(True)
         sample_note.setObjectName("simulatorNote")
@@ -396,7 +411,13 @@ class RockingSimulatorWindow(QMainWindow):
         self.det_distance = self._dspin(1.0, 10000.0, 500.0, 2, 10.0, " mm", 94)
         self.det_nx = self._ispin(16, 2048, 256, 64)
         self.det_ny = self._ispin(16, 2048, 256, 64)
-        self.det_pitch = self._dspin(0.001, 5.0, 0.15, 4, 0.01, " mm", 94)
+        detector_pixel_um = float(load_plot_display_settings()["map"]["pixel_size_um"])
+        detector_pixel_mm = detector_pixel_um / 1000.0
+        self.det_pitch = self._dspin(0.001, 5.0, detector_pixel_mm, 4, 0.005, " mm", 94)
+        self.det_pitch.setToolTip(
+            f"Начальное значение берётся из ROI Explorer → Размер пикселя детектора: "
+            f"{detector_pixel_um:.3f} µm/пиксель. Внутренние единицы симулятора — мм/пиксель."
+        )
         self.det_auto_2theta = QCheckBox("Центрировать на точном 2θ Брэгга")
         self.det_auto_2theta.setChecked(True)
         self.det_two_theta = self._dspin(0.001, 179.999, 12.0, 5, 0.01, "°", 94)
@@ -499,7 +520,18 @@ class RockingSimulatorWindow(QMainWindow):
         self.arrange_btn.setAccessibleName("Выровнять видимые окна")
         self.arrange_btn.setAutoRaise(True)
         self.arrange_btn.setFixedHeight(25)
+        self.scalebar_btn = QToolButton(toolbar)
+        self.scalebar_btn.setObjectName("RockingMapScalebarButton")
+        self.scalebar_btn.setText("Масштаб")
+        self.scalebar_btn.setCheckable(True)
+        self.scalebar_btn.setAutoRaise(True)
+        self.scalebar_btn.setFixedHeight(25)
+        self.scalebar_btn.setToolTip(
+            "Показать или скрыть масштабный отрезок на 2D-карте; калибровка "
+            "пикселя синхронизирована с настройкой ROI Explorer."
+        )
         row.addStretch(1)
+        row.addWidget(self.scalebar_btn)
         row.addWidget(self.layout_btn)
         row.addWidget(self.arrange_btn)
         layout.addWidget(toolbar)
@@ -523,45 +555,33 @@ class RockingSimulatorWindow(QMainWindow):
             if header_label.text().strip().lower() == "mask":
                 header_label.hide()
         self.map_mode = self.map_widget.map_combo
-        self.map_mode.currentIndexChanged.connect(self._refresh_map)
+        self.map_mode.currentIndexChanged.connect(self._on_map_mode_changed)
 
         map_panel = QWidget(panel)
         map_layout = QVBoxLayout(map_panel)
         map_layout.setContentsMargins(2, 2, 2, 2)
-        map_layout.setSpacing(3)
-        display_row = QHBoxLayout()
-        display_row.setContentsMargins(2, 0, 2, 0)
-        display_row.setSpacing(6)
-        display_row.addWidget(QLabel("Отображение:"))
-        self.scale_combo = QComboBox()
-        self.scale_combo.addItem("Линейное", "linear")
-        self.scale_combo.addItem("log₁₀", "log")
-        self.scale_combo.currentIndexChanged.connect(self._refresh_map)
-        display_row.addWidget(self.scale_combo)
-        self.per_frame_scale = QCheckBox("Автоконтраст кадра")
-        self.per_frame_scale.setToolTip(
-            "Каждый кадр независимо нормируется по максимуму; при включении абсолютные "
-            "интенсивности между кадрами напрямую не сравниваются."
-        )
-        self.per_frame_scale.toggled.connect(self._refresh_map)
-        display_row.addWidget(self.per_frame_scale)
-        display_row.addStretch(1)
-        map_layout.addLayout(display_row)
+        map_layout.setSpacing(0)
 
-        self.frame_row = QHBoxLayout()
-        self.frame_row.setContentsMargins(2, 0, 2, 0)
-        self.frame_row.addWidget(QLabel("ω:"))
-        self.frame_slider = QSlider(Qt.Orientation.Horizontal)
-        self.frame_slider.setRange(0, 0)
-        self.frame_slider.setEnabled(False)
-        self.frame_slider.setToolTip("Выбор кадра rocking-скана; синхронизирован с маркером кривой и 3D-позой")
-        self.frame_slider.valueChanged.connect(self._on_frame_changed)
-        self.frame_row.addWidget(self.frame_slider, 1)
-        self.frame_label = QLabel("—")
-        self.frame_label.setMinimumWidth(110)
-        self.frame_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.frame_row.addWidget(self.frame_label)
-        map_layout.addLayout(self.frame_row)
+        # The compact in-canvas rail is the same MapPlotWidget control used by
+        # ROI Explorer for θ slices; here it represents ω in arcseconds.
+        self.frame_slider = self.map_widget.theta_slider  # compatibility alias
+        self.frame_label = self.map_widget.theta_value_label
+        self.map_widget.set_theta_axis((), axis_label="ω", axis_unit="″")
+        self.map_widget.set_theta_slice_mode(False)
+        self.scale_combo = self.map_widget.display_scale_combo
+        self.per_frame_scale = self.map_widget.auto_contrast_check
+        self.per_frame_scale.setText("Автоконтраст кадра")
+        self.per_frame_scale.setChecked(False)
+        self.map_widget.set_pixel_size_um(self.det_pitch.value() * 1000.0)
+        self.det_pitch.valueChanged.connect(
+            lambda mm: self.map_widget.set_pixel_size_um(float(mm) * 1000.0)
+        )
+        self.map_widget.display_options_changed.connect(self._refresh_map)
+        self.map_widget.low_pct.valueChanged.connect(self._refresh_map)
+        self.map_widget.high_pct.valueChanged.connect(self._refresh_map)
+        self.map_widget.theta_index_changed.connect(self._on_frame_changed)
+        self.scalebar_btn.setChecked(self.map_widget.scalebar_visible)
+        self.scalebar_btn.toggled.connect(self.map_widget.set_scalebar_visible)
 
         for attr in ("pool_btn", "theta_range_btn", "results_btn"):
             widget = getattr(self.map_widget, attr, None)
@@ -795,6 +815,8 @@ class RockingSimulatorWindow(QMainWindow):
             in_plane_uvw=uvw,
             width_mm=self.sample_width.value(),
             height_mm=self.sample_height.value(),
+            thickness_mm=self.sample_thickness.value(),
+            finite_thickness_enabled=self.finite_thickness_enabled.isChecked(),
             mount_roll_about_G_deg=self.mount_roll.value(),
         )
         parameters = SimulationParameters(
@@ -835,8 +857,14 @@ class RockingSimulatorWindow(QMainWindow):
             else int(parameters.beam.angular_order) ** 2 * int(parameters.beam.spatial_order) ** 2
         )
         sampling_label = "Sobol QMC" if parameters.beam.sampling_method == "sobol_qmc" else "тензорная квадратура"
+        depth_nodes = 7 if parameters.sample.finite_thickness_enabled else 1
+        ray_work_label = (
+            f"{rays_per_frame:,} лучей × {depth_nodes} узлов глубины"
+            if parameters.sample.finite_thickness_enabled
+            else f"{rays_per_frame:,} лучей на кадр"
+        )
         self.diagnostics_label.setText(
-            f"{rays_per_frame:,} лучей на кадр · {sampling_label} · "
+            f"{ray_work_label} · {sampling_label} · "
             f"{len(parameters.goniometer.omega_values_arcsec())} кадров · расчёт выполняется в рабочем потоке"
         )
         self._thread_pool.start(worker)
@@ -848,11 +876,12 @@ class RockingSimulatorWindow(QMainWindow):
         self.simulate_btn.setEnabled(True)
         self._result = result
         self._current_frame = int(np.argmax(result.integrated_intensity))
-        self.frame_slider.blockSignals(True)
-        self.frame_slider.setRange(0, len(result.omega_arcsec) - 1)
-        self.frame_slider.setValue(self._current_frame)
-        self.frame_slider.setEnabled(True)
-        self.frame_slider.blockSignals(False)
+        self.map_widget.set_theta_axis(
+            result.omega_arcsec, self._current_frame, axis_label="ω", axis_unit="″"
+        )
+        self.map_widget.set_theta_slice_mode(
+            str(self.map_mode.currentData()) == "frame"
+        )
         self._update_curve()
         self._refresh_map()
         try:
@@ -897,7 +926,7 @@ class RockingSimulatorWindow(QMainWindow):
 
     # --------------------------------------------------------- image display
     def _on_frame_changed(self, index: int) -> None:
-        self._current_frame = int(index)
+        self._current_frame = max(0, int(index))
         self._refresh_map()
         if self._result is not None:
             self._update_curve_marker()
@@ -908,7 +937,7 @@ class RockingSimulatorWindow(QMainWindow):
         if self._result is None or event.inaxes is not self.curve_ax or event.xdata is None:
             return
         index = int(np.argmin(np.abs(self._result.omega_arcsec - float(event.xdata))))
-        self.frame_slider.setValue(index)
+        self.map_widget.set_theta_index(index, emit=True)
 
     def _update_curve(self) -> None:
         if self._result is None:
@@ -937,66 +966,59 @@ class RockingSimulatorWindow(QMainWindow):
 
     def _refresh_map(self, *_args) -> None:
         if self._result is None:
+            self.map_widget.set_theta_slice_mode(False)
+            self.frame_slider.setEnabled(False)
             return
         result = self._result
         mode = str(self.map_mode.currentData())
         if mode == "frame":
             raw = result.intensity[self._current_frame]
             title = f"ω = {result.omega_arcsec[self._current_frame]:.3f} arcsec"
-            self.frame_slider.setEnabled(True)
+            self.map_widget.set_theta_slice_mode(True)
+            self.frame_slider.setEnabled(len(result.omega_arcsec) > 1)
         elif mode == "max":
             raw = np.max(result.intensity, axis=0)
             title = "Максимум по диапазону ω"
-            self.frame_slider.setEnabled(False)
+            self.map_widget.set_theta_slice_mode(False)
         elif mode == "sum":
             raw = np.sum(result.intensity, axis=0)
             title = "Сумма по диапазону ω"
-            self.frame_slider.setEnabled(False)
+            self.map_widget.set_theta_slice_mode(False)
         else:
             raw = np.mean(result.intensity, axis=0)
             title = "Среднее по диапазону ω"
-            self.frame_slider.setEnabled(False)
+            self.map_widget.set_theta_slice_mode(False)
 
         raw = np.asarray(raw, dtype=np.float64)
-        scale = str(self.scale_combo.currentData())
         global_max = float(np.max(result.intensity)) if result.intensity.size else 0.0
-        frame_max = float(np.max(raw)) if raw.size else 0.0
-        if scale == "log":
-            floor = max(global_max * 1.0e-8, np.finfo(float).tiny)
-            image = np.log10(np.maximum(raw, floor))
-            vmin = math.log10(floor)
-            vmax = math.log10(max(frame_max, floor)) if self.per_frame_scale.isChecked() else math.log10(max(global_max, floor))
-            if not self.per_frame_scale.isChecked() and mode in {"sum", "mean"}:
-                vmax += math.log10(max(1, len(result.omega_arcsec))) if mode == "sum" else 0.0
-        else:
-            image = raw
-            vmin = 0.0
-            vmax = frame_max if self.per_frame_scale.isChecked() else global_max
-        if not math.isfinite(vmax) or vmax <= vmin:
-            vmax = vmin + 1.0
-
+        # The fixed scale compares frames quantitatively. Sum mode may accumulate
+        # at most N times the maximum single-frame intensity.
+        vmax = global_max * (len(result.omega_arcsec) if mode == "sum" else 1.0)
+        if not np.isfinite(vmax) or vmax <= 0.0:
+            vmax = 1.0
         self.map_widget.draw_map(
-            image,
-            title,
-            self.map_widget.current_cmap,
-            float(vmin),
-            float(vmax),
-            x_coords=result.detector_u_mm,
-            y_coords=result.detector_v_mm,
+            raw, title, self.map_widget.current_cmap, 0.0, vmax,
+            # No physical-mm axes here: the map is indexed in detector pixels,
+            # as in ROI Explorer. Millimetres remain in the geometry model.
         )
-        self.map_widget.ax.set_xlabel("uдет [mm]")
-        self.map_widget.ax.set_ylabel("vдет [mm]")
-        self.map_widget.ax.set_title(title, fontsize=9, loc="left")
         if self.map_widget.cbar is not None:
-            self.map_widget.cbar.set_label("log₁₀(weight)" if scale == "log" else "Вес лучей [отн. ед.]")
-        self.map_widget.canvas.draw_idle()
-        self.frame_label.setText(
-            f"{result.omega_arcsec[self._current_frame]:.2f} arcsec"
-            if mode == "frame" else mode.upper()
+            unit = str(result.metadata["sample_volume_model"]["event_weight_unit"])
+            log_prefix = (
+                "log₁₀(" if self.map_widget.display_scale_combo.currentData() == "log"
+                else ""
+            )
+            log_suffix = ")" if log_prefix else ""
+            self.map_widget.cbar.set_label(f"{log_prefix}I [{unit}]{log_suffix}", labelpad=3)
+
+    def _on_map_mode_changed(self, *_args) -> None:
+        self.map_widget.set_theta_slice_mode(
+            str(self.map_mode.currentData()) == "frame"
         )
+        self._refresh_map()
 
     # --------------------------------------------------------- embedded 3D view
     def _ensure_geometry_view(self) -> None:
+        """Create the existing VTK planner once and embed its plain content widget."""
         if self._geometry_view is not None:
             return
         if self._result is None:
@@ -1011,28 +1033,26 @@ class RockingSimulatorWindow(QMainWindow):
             wavelength_A=float(self._result.metadata["wavelength_A"]),
             embedded=True,
         )
-        # Embed only the planner's central visualization widget.  Inserting
-        # the QMainWindow itself into a QWidget layout is platform/window
-        # manager dependent and can surface it as a separate Planner window.
-        # The controller is kept hidden; its ordinary QWidget content is the
-        # actual child of the MDI panel.
         planner.setObjectName("embeddedCrystalGeometryController")
         try:
             geometry_widget = planner.take_embedded_widget(self.crystal_panel)
         except Exception:
-            # Do not leave a half-created controller/root in the MDI host.
+            # Roll back a partially transferred widget/controller before the
+            # next attempt. Numerical results remain available and exportable.
             embedded_root = getattr(planner, "_embedded_root", None)
             if embedded_root is not None:
                 embedded_root.deleteLater()
             try:
                 planner.close()
             except Exception:
-                _LOGGER.debug("Cannot clean up failed embedded geometry planner", exc_info=True)
+                _LOGGER.debug(
+                    "Cannot clean up failed embedded geometry planner", exc_info=True
+                )
             planner.deleteLater()
             raise
 
-        # Commit the controller and the visible widget only after transfer
-        # succeeded; subsequent calls can then safely reuse this scene.
+        # Commit only after the transfer succeeds: planner is a hidden scene
+        # controller, while its ordinary QWidget is the visible MDI content.
         self._geometry_view = planner
         self._geometry_view_widget = geometry_widget
         self.geometry_placeholder.hide()
@@ -1041,7 +1061,7 @@ class RockingSimulatorWindow(QMainWindow):
         self._geometry_view_widget.show()
 
     def open_geometry_companion(self) -> None:
-        """Reveal the embedded 3D MDI view (legacy action name kept for compatibility)."""
+        """Reveal the embedded 3D MDI view (keep the historic action name)."""
         if self._result is None:
             QMessageBox.information(
                 self, "3D-геометрия", "Сначала выполните расчёт детекторной карты."
@@ -1087,6 +1107,7 @@ class RockingSimulatorWindow(QMainWindow):
             detector_two_theta_deg=detector_two_theta,
             sample_width_mm=self._parameters.sample.width_mm,
             sample_height_mm=self._parameters.sample.height_mm,
+            sample_thickness_mm=self._parameters.sample.thickness_mm,
         )
         if update_pose:
             self._sync_geometry_pose()
@@ -1101,6 +1122,8 @@ class RockingSimulatorWindow(QMainWindow):
             wavelength_A=float(self._result.metadata["wavelength_A"]),
             surface_width_mm=self._parameters.sample.width_mm,
             surface_height_mm=self._parameters.sample.height_mm,
+            surface_thickness_mm=self._parameters.sample.thickness_mm,
+            finite_thickness_enabled=self._parameters.sample.finite_thickness_enabled,
             omega_current_arcsec=float(self._result.omega_arcsec[self._current_frame]),
             label=f"ω={self._result.omega_arcsec[self._current_frame]:.3f} arcsec",
         )

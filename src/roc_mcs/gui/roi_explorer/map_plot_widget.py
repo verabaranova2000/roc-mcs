@@ -71,6 +71,11 @@ MASK_OVERLAY_ZORDER = 5.0
 PINNED_ROI_ZORDER = MASK_OVERLAY_ZORDER + 0.5
 
 
+def math_log10(value: float) -> float:
+    """Safe base-10 logarithm for already validated positive display limits."""
+    return float(np.log10(max(float(value), np.finfo(np.float64).tiny)))
+
+
 class _ElidedLabel(QLabel):
     """Single-line label that preserves its full value in the tooltip.
 
@@ -203,6 +208,7 @@ class MapPlotWidget(QWidget):
     preview_roi_changed = pyqtSignal(object) # Геометрия ROI при движении селектора.
     preview_roi_finished = pyqtSignal(object) # Финальная геометрия после отпускания мыши.
     theta_index_changed = pyqtSignal(int)
+    display_options_changed = pyqtSignal()
     cursor_position_changed = pyqtSignal(object)  # (x, y) в координатах детектора либо None при выходе
 
     # =========================================================================
@@ -287,6 +293,11 @@ class MapPlotWidget(QWidget):
         self._mask_overlay_image = None
         # Scalar source for hover readout; categorical masks remain display-only.
         self._cursor_intensity_map = None
+        # Keep raw detector values separate from the transformed display array.
+        # Hover readout and quantitative tools always consume the unmodified data.
+        self._display_source_image = None
+        self._display_base_limits = (None, None)
+        self._display_symmetric_autocontrast = False
         self.roi_right_click_callback = None
         self.cax = None
         self._divider = None
@@ -324,8 +335,15 @@ class MapPlotWidget(QWidget):
         for name in ("home_btn", "roi_btn", "roi_menu", "roi_action_group", "roi_tool_buttons", "pool_btn", "pool_menu",
                      "pool_size_spin", "pool_stride_spin", "pool_apply_btn", "pool_preview_label", "pin_roi_btn",
                      "theta_range_btn", "theta_range_menu", "results_btn", "cmap_btn",
-                     "cmap_menu", "auto_contrast_btn", "low_pct", "high_pct", "settings_btn"):
+                     "cmap_menu", "auto_contrast_btn", "low_pct", "high_pct",
+                     "display_scale_combo", "auto_contrast_check", "settings_btn"):
             setattr(self, name, getattr(self.tools, name))
+        self.display_scale_combo.currentIndexChanged.connect(
+            lambda *_args: self.display_options_changed.emit()
+        )
+        self.auto_contrast_check.toggled.connect(
+            lambda *_args: self.display_options_changed.emit()
+        )
         self.range_slider = QRangeSlider(low=1.0, high=99.0, orientation=Qt.Orientation.Vertical, parent=self.canvas)
         self.range_slider.setObjectName("mapContrastRangeSlider"); self.range_slider.setToolTip("Перетащите верхнюю и нижнюю засечки, чтобы изменить контраст")
         self.tools.bind_range_slider(self.range_slider)
@@ -790,6 +808,26 @@ class MapPlotWidget(QWidget):
             # into the scale's reserved column in the empty state.
             divider.set_position(divider_position)
 
+    @property
+    def scalebar_visible(self) -> bool:
+        """Whether the optional physical scale bar is currently enabled."""
+        return bool(self._display_settings.get("show_scalebar", False))
+
+    def set_scalebar_visible(self, visible: bool) -> None:
+        """Show/hide the physical scale bar without changing detector data."""
+        self._display_settings["show_scalebar"] = bool(visible)
+        self._update_scalebar()
+        self.canvas.draw_idle()
+
+    def set_pixel_size_um(self, pixel_size_um: float) -> None:
+        """Set the detector calibration used by the optional scale bar."""
+        value = float(pixel_size_um)
+        if not np.isfinite(value) or value <= 0.0:
+            raise ValueError("Размер пикселя должен быть положительным и конечным")
+        self._display_settings["pixel_size_um"] = value
+        self._update_scalebar()
+        self.canvas.draw_idle()
+
     def apply_display_settings(self, settings: dict | None = None) -> None:
         if settings is not None:
             self._display_settings = dict(settings)
@@ -926,24 +964,33 @@ class MapPlotWidget(QWidget):
         self.contrast_popup_btn.set_visual_width(bw); self.contrast_popup_btn.setGeometry(bx,by,hit_w,hit_h); self.contrast_popup_btn.setPalette(self.canvas.palette()); self.contrast_popup_btn.show()
         self._raise_canvas_overlays()
 
-    def set_theta_axis(self, values, current_index=None) -> None:
-        """Устанавливает угловую ось без лишних сигналов обновления карты."""
+    def set_theta_axis(
+        self, values, current_index=None, *, axis_label: str = "θ", axis_unit: str = "°"
+    ) -> None:
+        """Set the physical axis represented by the compact in-map rail.
+
+        ROI Explorer uses θ in degrees; the rocking simulator reuses the exact
+        same rail for ω in arcseconds. The label is metadata only and does not
+        alter the underlying scan coordinate.
+        """
         axis = np.asarray(values, dtype=float).reshape(-1) if values is not None else np.empty(0, dtype=float)
+        if axis.size and not np.isfinite(axis).all():
+            raise ValueError("Ось среза должна содержать только конечные значения")
         self._theta_values = axis
+        self._theta_axis_label = str(axis_label or "θ")
+        self._theta_axis_unit = str(axis_unit or "")
         slider = self.theta_slider
-        slider.blockSignals(True); slider.setRange(0, max(0, axis.size - 1))
+        slider.blockSignals(True)
+        slider.setRange(0, max(0, axis.size - 1))
         slider.setTickInterval(max(1, (axis.size - 1) // 4))
         slider.setEnabled(axis.size > 1)
         index = int(np.clip(current_index if current_index is not None else slider.value(), 0, max(0, axis.size - 1)))
-        slider.setValue(index); slider.blockSignals(False)
+        slider.setValue(index)
+        slider.blockSignals(False)
         self._update_theta_label(index)
 
     def set_theta_index(self, index: int, *, emit: bool = True) -> int:
-        """Установить положение θ-рейки; вернуть фактически выбранный индекс.
-
-        ``emit=False`` предназначен для обратной синхронизации из 3D:
-        значение обновляется без повторного сигнала в сторону VTK.
-        """
+        """Set the compact slice rail and return the selected frame index."""
         maximum = max(0, int(self._theta_values.size) - 1)
         value = max(0, min(int(index), maximum))
         slider = self.theta_slider
@@ -959,13 +1006,11 @@ class MapPlotWidget(QWidget):
         return int(slider.value())
 
     def theta_axis_values(self) -> np.ndarray:
-        """Копия физической θ-оси, соответствующей положению 2D-слайдера."""
+        """Return a copy of the physical axis shown by the slice rail."""
         return self._theta_values.copy()
 
     def set_theta_slice_mode(self, enabled: bool) -> None:
         enabled = bool(enabled)
-        # Родительский overlay и 10 px резерва существуют всегда; видимы только
-        # засечка/рейка и значение — строго в режиме «срез по θ».
         self.theta_row.show()
         self.theta_slider.setVisible(enabled)
         self.theta_value_label.setVisible(enabled)
@@ -976,13 +1021,16 @@ class MapPlotWidget(QWidget):
         self.theta_index_changed.emit(int(index))
 
     def _update_theta_label(self, index: int) -> None:
+        axis_label = getattr(self, "_theta_axis_label", "θ")
+        axis_unit = getattr(self, "_theta_axis_unit", "°")
+        suffix = f" {axis_unit}" if axis_unit else ""
         if self._theta_values.size and 0 <= int(index) < self._theta_values.size:
-            label_text = f"θ={self._theta_values[int(index)]:.4g}°"
-            tooltip = f"Срез по углу θ = {self._theta_values[int(index)]:.7g}°"
+            value = float(self._theta_values[int(index)])
+            label_text = f"{axis_label}={value:.4g}{suffix}"
+            tooltip = f"Текущий срез: {axis_label} = {value:.7g}{suffix}"
         else:
-            label_text = "θ —"
-            tooltip = "Положение среза по углу θ"
-        # Не инициируем перерисовку QLabel при каждом draw_event с тем же текстом.
+            label_text = f"{axis_label} —"
+            tooltip = f"Положение среза по {axis_label}"
         if self.theta_value_label.text() != label_text:
             self.theta_value_label.setText(label_text)
         if self.theta_slider.toolTip() != tooltip:
@@ -1221,6 +1269,9 @@ class MapPlotWidget(QWidget):
         self.map_image = None
         self._mask_overlay_image = None
         self._cursor_intensity_map = None
+        self._display_source_image = None
+        self._display_base_limits = (None, None)
+        self._display_symmetric_autocontrast = False
         self._x_coords = None
         self._y_coords = None
         self._peak_map_active = False
@@ -1412,11 +1463,93 @@ class MapPlotWidget(QWidget):
         self._update_scalebar()
         self.canvas.draw_idle()
 
+    def _set_log_scale_available(self, available: bool) -> None:
+        """Disable log10 for signed maps instead of clipping negative values."""
+        model = self.display_scale_combo.model()
+        item = model.item(self.display_scale_combo.findData("log")) if hasattr(model, "item") else None
+        if item is not None:
+            item.setEnabled(bool(available))
+        if not available and self.display_scale_combo.currentData() == "log":
+            blocked = self.display_scale_combo.blockSignals(True)
+            try:
+                self.display_scale_combo.setCurrentIndex(
+                    max(0, self.display_scale_combo.findData("linear"))
+                )
+            finally:
+                self.display_scale_combo.blockSignals(blocked)
+
+    def _prepare_display_image(self, source, vmin, vmax):
+        """Prepare only the presentation array; source values remain untouched."""
+        image = np.asarray(source, dtype=np.float64)
+        finite = image[np.isfinite(image)]
+        scale = str(self.display_scale_combo.currentData() or "linear")
+        log_available = bool(
+            finite.size and np.all(finite >= 0.0) and np.any(finite > 0.0)
+        )
+        self._set_log_scale_available(log_available)
+        if scale == "log" and not log_available:
+            scale = "linear"
+
+        if finite.size == 0:
+            low, high = 0.0, 1.0
+        elif self.auto_contrast_check.isChecked():
+            p_low = float(self.low_pct.value())
+            p_high = float(self.high_pct.value())
+            if p_high <= p_low:
+                p_high = min(100.0, p_low + 1.0)
+            if self._display_symmetric_autocontrast:
+                limit = float(np.percentile(np.abs(finite), p_high))
+                if not np.isfinite(limit) or limit <= 0.0:
+                    limit = max(float(np.max(np.abs(finite))), 1.0e-12)
+                low, high = -limit, limit
+            else:
+                low, high = (float(v) for v in np.percentile(finite, [p_low, p_high]))
+        else:
+            base_low, base_high = self._display_base_limits
+            low = float(np.min(finite)) if base_low is None or not np.isfinite(base_low) else float(base_low)
+            high = float(np.max(finite)) if base_high is None or not np.isfinite(base_high) else float(base_high)
+
+        if scale == "log":
+            positive = finite[finite > 0.0]
+            positive_max = float(np.max(positive)) if positive.size else 1.0
+            floor = max(positive_max * 1.0e-8, np.finfo(np.float64).tiny)
+            display = np.full(image.shape, np.nan, dtype=np.float64)
+            finite_mask = np.isfinite(image)
+            display[finite_mask] = np.log10(np.maximum(image[finite_mask], floor))
+            low = math_log10(max(float(low), floor))
+            high = math_log10(max(float(high), floor))
+        else:
+            display = image
+
+        if not np.isfinite(low):
+            low = float(np.nanmin(display)) if np.isfinite(display).any() else 0.0
+        if not np.isfinite(high):
+            high = float(np.nanmax(display)) if np.isfinite(display).any() else low + 1.0
+        if high <= low:
+            high = low + max(abs(low) * 1.0e-9, 1.0e-12)
+        return display, Normalize(vmin=low, vmax=high, clip=False)
+
+    def _apply_display_options_to_current_map(self, *_args) -> None:
+        """Re-render the existing scalar artist without destroying ROI/mask overlays."""
+        if self.map_image is None or self._display_source_image is None:
+            return
+        display, norm = self._prepare_display_image(
+            self._display_source_image, *self._display_base_limits
+        )
+        self.map_image.set_data(display)
+        self.map_image.set_cmap(mpl_colormap(self.current_cmap))
+        self.map_image.set_norm(norm)
+        if self.cbar is not None:
+            self.cbar.update_normal(self.map_image)
+            self._configure_colorbar()
+        self.canvas.draw_idle()
+
     def draw_map(
-        self, img, title: str, cmap: str, vmin: float, vmax: float, *,
+        self, img, title: str, cmap: str, vmin: float | None, vmax: float | None, *,
         x_coords=None, y_coords=None, colorbar_mode: str = "continuous",
+        symmetric_autocontrast: bool = False,
     ) -> None:
-        """Обновляет карту detector-grid без наследования старой нормировки."""
+        """Draw a detector map while retaining raw values for readout/analysis."""
         self.clear_branch_footprints(draw=False)
         self.clear_mask_overlay(hide_legend=False, draw=False)
         self._peak_map_active = False
@@ -1424,15 +1557,21 @@ class MapPlotWidget(QWidget):
         if mode not in {"continuous", "quantitative"}:
             raise ValueError(f"Неизвестный режим цветовой шкалы: {colorbar_mode!r}")
         self._colorbar_mode = mode
-        norm = Normalize(vmin=vmin, vmax=vmax, clip=False)
         self.peak_count_legend.hide_on_canvas()
-        img = np.asarray(img)
-        if img.ndim != 2:
-            raise ValueError(f"Ожидалась 2D-карта, получена форма {img.shape}")
-        self._cursor_intensity_map = img
+        source = np.asarray(img, dtype=np.float64)
+        if source.ndim != 2:
+            raise ValueError(f"Ожидалась 2D-карта, получена форма {source.shape}")
+        self._display_source_image = source.copy()
+        self._display_base_limits = (vmin, vmax)
+        self._display_symmetric_autocontrast = bool(symmetric_autocontrast)
+        self._cursor_intensity_map = source
         self.map_title_label.setText(str(title))
-        self._x_coords, x_edges = self._axis_centers(x_coords, img.shape[1], "x_coords")
-        self._y_coords, y_edges = self._axis_centers(y_coords, img.shape[0], "y_coords")
+        self.current_cmap = str(cmap or self.current_cmap)
+        display, norm = self._prepare_display_image(
+            self._display_source_image, vmin, vmax
+        )
+        self._x_coords, x_edges = self._axis_centers(x_coords, source.shape[1], "x_coords")
+        self._y_coords, y_edges = self._axis_centers(y_coords, source.shape[0], "y_coords")
         extent = (x_edges[0], x_edges[1], y_edges[0], y_edges[1])
         first_draw = self.map_image is None
 
@@ -1445,21 +1584,18 @@ class MapPlotWidget(QWidget):
             self.ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True)); self.ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
             self.ax.set_aspect("equal", adjustable="box"); self.ax.set_anchor("N")
             self.map_image = self.ax.imshow(
-                img, origin="lower", cmap=mpl_colormap(cmap), interpolation="nearest",
+                display, origin="lower", cmap=mpl_colormap(self.current_cmap), interpolation="nearest",
                 extent=extent, norm=norm,
             )
             self.ax.set_xlim(x_edges)
             self.ax.set_ylim(y_edges)
         else:
-            # Обновляем artist на месте: оси не очищаются, поэтому ROI и handles селектора остаются на месте.
             old_xlim, old_ylim = self.ax.get_xlim(), self.ax.get_ylim()
-            self.map_image.set_data(img)
+            self.map_image.set_data(display)
             self.map_image.set_extent(extent)
-            self.map_image.set_cmap(mpl_colormap(cmap))
+            self.map_image.set_cmap(mpl_colormap(self.current_cmap))
             self.map_image.set_norm(norm)
             self.map_image.set_visible(True)
-            if vmin is None or vmax is None:
-                self.map_image.autoscale()
             self.ax.set_xlabel("Detector X (source pixels)")
             self.ax.set_ylabel("Detector Y (source pixels)")
             self.ax.set_title("")
@@ -1475,8 +1611,6 @@ class MapPlotWidget(QWidget):
             self._set_colorbar_visible(True)
             self._configure_colorbar()
         else:
-            # The hidden colorbar Axes remains in the divider to keep the
-            # detector viewport stationary across Map → no-Map transitions.
             self._set_colorbar_visible(False)
         self._apply_axes_theme(); self._configure_colorbar(); self._update_scalebar()
         if first_draw and self.roi_btn.isChecked() and not self._pixel_pick_mode:
@@ -1486,36 +1620,30 @@ class MapPlotWidget(QWidget):
     def update_theta_preview_image(
         self, img, title: str, *, clim: tuple[float, float] | None = None
     ) -> None:
-        """Update only the scalar image for an interactive θ-range preview.
-
-        Unlike :meth:`draw_map`, this hot path does not rebuild axes, recalculate
-        coordinate extents, restyle the colorbar, touch ROI artists, or schedule
-        multiple redraws. Existing color limits are intentionally retained while
-        the user drags a range handle; ``clim`` may be supplied once on release.
-        """
-        image = np.asarray(img)
+        """Update a θ-range preview while preserving its existing overlays."""
+        image = np.asarray(img, dtype=np.float64)
         if image.ndim != 2:
             raise ValueError(
                 f"Ожидалась 2D-карта для предпросмотра θ, получена форма {image.shape}"
             )
         if self.map_image is None:
             self.draw_map(
-                image, title, self.current_cmap, None, None,
+                image, title, self.current_cmap,
+                None if clim is None else clim[0], None if clim is None else clim[1],
                 x_coords=self._x_coords, y_coords=self._y_coords,
             )
             return
-
+        self._display_source_image = image.copy()
         self._cursor_intensity_map = image
-        self.map_image.set_data(image)
         if clim is not None:
-            low, high = (float(clim[0]), float(clim[1]))
-            if np.isfinite(low) and np.isfinite(high) and low < high:
-                self.map_image.set_clim(low, high)
-                if self.cbar is not None:
-                    self.cbar.update_normal(self.map_image)
-                    # Contrast is finalized only once per drag gesture, so it
-                    # is safe to refresh the colorbar's numeric tick policy here.
-                    self._configure_colorbar()
+            self._display_base_limits = (float(clim[0]), float(clim[1]))
+        display, norm = self._prepare_display_image(
+            self._display_source_image, *self._display_base_limits
+        )
+        self.map_image.set_data(display)
+        self.map_image.set_norm(norm)
+        if self.cbar is not None:
+            self.cbar.update_normal(self.map_image)
         label = str(title)
         if self.map_title_label.text() != label:
             self.map_title_label.setText(label)

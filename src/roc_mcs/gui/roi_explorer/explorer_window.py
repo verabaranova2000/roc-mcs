@@ -286,6 +286,10 @@ class RockingCurveExplorerWindow(QMainWindow):
         self.roi_manager = self.plot_workspace.roi_manager
         self.roi_table = self.plot_workspace.roi_table
         self.map_widget = self.plot_workspace.map_widget
+        # ROI Explorer historically adapts the contrast to each selected map/θ-slice.
+        # Keep that behaviour as the default while exposing the same shared control
+        # used by the rocking simulator.
+        self.map_widget.auto_contrast_check.setChecked(True)
         self.curve_widget = self.plot_workspace.curve_widget
         self.volume_widget = self.plot_workspace.volume_widget
         self.branch_manager = self.plot_workspace.branch_manager
@@ -516,6 +520,7 @@ class RockingCurveExplorerWindow(QMainWindow):
         # --- Сигналы тулбара над картой ---
         self.map_widget.low_pct.valueChanged.connect(self.refresh_map)
         self.map_widget.high_pct.valueChanged.connect(self.refresh_map)
+        self.map_widget.display_options_changed.connect(self.refresh_map)
         self.map_widget.auto_contrast_btn.clicked.connect(self.reset_contrast_defaults)
 
         # Сигнал для включения/выключения рисования ROI
@@ -2737,7 +2742,10 @@ class RockingCurveExplorerWindow(QMainWindow):
         # Блокируем сигналы, чтобы карта не перерисовывалась дважды
         self.map_widget.low_pct.blockSignals(True)
         self.map_widget.high_pct.blockSignals(True)
-        
+        self.map_widget.auto_contrast_check.blockSignals(True)
+        self.map_widget.auto_contrast_check.setChecked(True)
+        self.map_widget.auto_contrast_check.blockSignals(False)
+
         low, high = (0.0, 100.0) if self._analysis_quantitative_contrast else (1.0, 99.0)
         self.map_widget.low_pct.setValue(low)
         self.map_widget.high_pct.setValue(high)
@@ -3173,22 +3181,38 @@ class RockingCurveExplorerWindow(QMainWindow):
                 )
                 p_lo = float(self.map_widget.low_pct.value())
                 p_hi = float(self.map_widget.high_pct.value())
+                auto_contrast = self.map_widget.auto_contrast_check.isChecked()
                 display_cmap = self.map_widget.current_cmap
+                is_hkl_residual = (
+                    not self._theta_slice_mode
+                    and str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
+                )
                 try:
-                    finite = np.asarray(img, dtype=float)
-                    finite = finite[np.isfinite(finite)]
-                    is_hkl_residual = (
-                        not self._theta_slice_mode
-                        and str(self._analysis_map_key or "").startswith("hkl.delta_theta.")
-                    )
+                    level_source = np.asarray(img, dtype=float)
+                    if not auto_contrast and self._theta_slice_mode:
+                        # A fixed colour scale for an analysis θ-slice must be
+                        # derived from the same cube that supplied the slice.
+                        # Do not reference curve-refresh locals here: refresh_map
+                        # may run independently when the display popup changes.
+                        level_source = np.asarray(state.data_yxt, dtype=float)
+                        analysis_valid_mask = state.valid_mask_yxt
+                        if analysis_valid_mask is not None:
+                            level_source = np.where(
+                                np.asarray(analysis_valid_mask, dtype=bool),
+                                level_source,
+                                np.nan,
+                            )
+                    finite = level_source[np.isfinite(level_source)]
                     if is_hkl_residual:
                         absolute = np.abs(finite)
-                        limit = float(np.percentile(absolute, np.clip(p_hi, 0.0, 100.0))) if absolute.size else 1.0
+                        limit = float(np.percentile(absolute, np.clip(p_hi, 0.0, 100.0))) if absolute.size and auto_contrast else (float(np.max(absolute)) if absolute.size else 1.0)
                         if not np.isfinite(limit) or limit <= 0.0:
                             limit = max(float(np.max(absolute)) if absolute.size else 0.0, 1e-12)
                         vmin, vmax = -limit, limit
-                    else:
+                    elif auto_contrast:
                         vmin, vmax = np.percentile(finite, [p_lo, p_hi]) if finite.size else (None, None)
+                    else:
+                        vmin, vmax = (float(np.min(finite)), float(np.max(finite))) if finite.size else (None, None)
                     if quantitative and self._analysis_map_key in {
                         "spikes.count", "branches.count", "fit.n_detected", "fit.n_fitted", "fit.n_fitted_map",
                     }:
@@ -3203,6 +3227,7 @@ class RockingCurveExplorerWindow(QMainWindow):
                     img, title, display_cmap, vmin, vmax,
                     x_coords=x_coords, y_coords=y_coords,
                     colorbar_mode="quantitative" if quantitative else "continuous",
+                    symmetric_autocontrast=is_hkl_residual,
                 )
                 if self.map_widget.cbar is not None:
                     if branch_parameter_active and self._branch_parameter_layer is not None:
@@ -3288,12 +3313,22 @@ class RockingCurveExplorerWindow(QMainWindow):
                 )
         p_lo = float(self.map_widget.low_pct.value()); p_hi = float(self.map_widget.high_pct.value())
         if p_hi <= p_lo:p_hi=min(100.0,p_lo+1.0)
+        auto_contrast = self.map_widget.auto_contrast_check.isChecked()
         try:
-            level_key=(str(getattr(self.repo,"h5_path",self.current_file or "")),str(self.selected_scan),repr(getattr(self.repo,"pool",None)),int(self._theta_index),round(p_lo,2),round(p_hi,2)) if self._theta_slice_mode else None
+            level_key=(str(getattr(self.repo,"h5_path",self.current_file or "")),str(self.selected_scan),repr(getattr(self.repo,"pool",None)),int(self._theta_index),round(p_lo,2),round(p_hi,2),bool(auto_contrast)) if self._theta_slice_mode and auto_contrast else None
             cached=self._theta_levels_cache.get(level_key) if level_key is not None else None
             if cached is not None:vmin,vmax=cached
             else:
-                values=np.asarray(img);finite=values[np.isfinite(values)];vmin,vmax=np.percentile(finite,[p_lo,p_hi]) if finite.size else (None,None)
+                level_values = np.asarray(img)
+                if self._theta_slice_mode and not auto_contrast:
+                    # Fixed limits across the whole θ stack prevent apparent
+                    # intensity changes caused only by rescaling each frame.
+                    level_values = np.asarray(data)
+                finite=level_values[np.isfinite(level_values)]
+                if auto_contrast:
+                    vmin,vmax=np.percentile(finite,[p_lo,p_hi]) if finite.size else (None,None)
+                else:
+                    vmin,vmax=(float(np.min(finite)),float(np.max(finite))) if finite.size else (None,None)
                 if vmin is not None and vmax is not None and vmin>=vmax:vmax=vmin+max(abs(float(vmin))*1e-9,1e-12)
                 if level_key is not None:
                     if len(self._theta_levels_cache)>=256:self._theta_levels_cache.pop(next(iter(self._theta_levels_cache)))

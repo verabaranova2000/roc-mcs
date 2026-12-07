@@ -13,10 +13,15 @@ from typing import Literal
 import numpy as np
 
 from .kinematics import CellGeometry, MotorAxis, apply_motor_angles, build_cell_geometry, rotation_matrix
+from .sample_volume import (
+    gauss_legendre_path_quadrature,
+    intersect_rays_with_sample_slab,
+)
 
 _PROFILE = Literal["gaussian", "uniform"]
 _SAMPLING_METHOD = Literal["tensor_gauss", "sobol_qmc"]
 _ROTATION_ORDER = Literal["omega_outer", "azimuth_outer"]
+FINITE_THICKNESS_QUADRATURE_ORDER = 7
 _AXIS_FRAME = Literal["lab", "stage", "sample"]
 _ARCSEC_PER_RAD = 180.0 * 3600.0 / math.pi
 _TOL = 1.0e-12
@@ -212,6 +217,8 @@ class SampleParameters:
     in_plane_uvw: tuple[int, int, int] = (1, 0, 0)
     width_mm: float = 20.0
     height_mm: float = 20.0
+    thickness_mm: float = 0.5
+    finite_thickness_enabled: bool = False
     mount_roll_about_G_deg: float = 0.0
 
     def validate(self) -> None:
@@ -219,8 +226,13 @@ class SampleParameters:
         values = tuple(self.in_plane_uvw)
         if len(values) != 3 or any(isinstance(v, bool) or int(v) != v for v in values) or values == (0, 0, 0):
             raise ValueError("[uvw] должен быть ненулевым целочисленным направлением")
-        if not all(math.isfinite(float(v)) and float(v) > 0.0 for v in (self.width_mm, self.height_mm)):
-            raise ValueError("Размеры образца должны быть положительными")
+        if not all(
+            math.isfinite(float(v)) and float(v) > 0.0
+            for v in (self.width_mm, self.height_mm, self.thickness_mm)
+        ):
+            raise ValueError("Ширина, высота и толщина образца должны быть положительными")
+        if not isinstance(self.finite_thickness_enabled, (bool, np.bool_)):
+            raise ValueError("finite_thickness_enabled должен быть логическим значением")
         if not math.isfinite(float(self.mount_roll_about_G_deg)):
             raise ValueError("Монтажный ролл вокруг G должен быть конечным")
 
@@ -251,14 +263,22 @@ class SimulationParameters:
                 f"Для λ={self.wavelength_A:g} Å и d={d:g} Å условие Брэгга не имеет решения (λ≥2d)"
             )
         n_frames = len(self.goniometer.omega_values_arcsec())
-        rays_per_frame = (
+        incident_rays_per_frame = (
             2 ** int(self.beam.qmc_power)
             if self.beam.sampling_method == "sobol_qmc"
             else int(self.beam.angular_order) ** 2 * int(self.beam.spatial_order) ** 2
         )
+        # The volume mode projects a deterministic set of Gauss–Legendre
+        # scattering-depth nodes for each ray crossing the slab. Budget this
+        # extra event work before the worker starts to bound memory use.
+        volume_node_count = (
+            FINITE_THICKNESS_QUADRATURE_ORDER if self.sample.finite_thickness_enabled else 1
+        )
+        rays_per_frame = incident_rays_per_frame * volume_node_count
         if rays_per_frame > 2_000_000:
             raise ValueError(
-                "Один кадр потребовал бы более 2 млн лучей и превысил бы безопасный "
+                "Один кадр потребовал бы более 2 млн лучей (расчётных событий с учётом узлов глубины) "
+                "и превысил бы безопасный "
                 "предел памяти. Уменьшите порядок угловой и/или пространственной квадратуры."
             )
         if rays_per_frame * n_frames > 40_000_000:
@@ -534,11 +554,15 @@ def simulate_ideal_crystal_detector(
       * each incident ray is reflected specularly by the selected lattice planes;
       * the exact scalar Bragg deviation is computed from asin(|s_i·Ghat|)-theta_B;
       * a user-specified Gaussian rocking-acceptance envelope weights rays;
+      * an optional finite-volume mode distributes incoherent geometric scattering
+        events along each ray's exact chord through the rectangular sample slab;
       * no spatial lattice strain, mosaic spread, or crystal bending is included.
 
-    The model is a deterministic incoherent ray-bundle approximation. It does
-    not calculate structure factors, dynamical diffraction, extinction, refraction,
-    polarization, absorption, or coherent speckle/interference.
+    The model is a deterministic incoherent ray-bundle approximation. The
+    optional finite-volume path is a geometric source-distribution model, not a
+    coherent kinematic volume integral or a dynamical-diffraction calculation.
+    Structure factors, extinction, refraction, polarization, absorption and
+    coherent interference are not calculated.
     """
     parameters.validate(cell)
     hkl = _validate_hkl(parameters.hkl)
@@ -618,54 +642,113 @@ def simulate_ideal_crystal_detector(
             surface_n = -surface_n
             surface_v = -surface_v
 
-        denom_in = si @ surface_n
-        valid_in = denom_in < -1.0e-12
-        t_sample = np.full(len(si), np.nan, dtype=np.float64)
-        t_sample[valid_in] = -np.einsum("ij,j->i", origins[valid_in], surface_n) / denom_in[valid_in]
-        valid_in &= t_sample > 0.0
-        hit_positions = np.full_like(origins, np.nan)
-        hit_positions[valid_in] = origins[valid_in] + t_sample[valid_in, None] * si[valid_in]
-        local_u = np.einsum("ij,j->i", hit_positions[valid_in], surface_u)
-        local_v = np.einsum("ij,j->i", hit_positions[valid_in], surface_v)
-        in_plate = (
-            (np.abs(local_u) <= 0.5 * parameters.sample.width_mm)
-            & (np.abs(local_v) <= 0.5 * parameters.sample.height_mm)
-        )
-        valid_indices = np.flatnonzero(valid_in)
-        valid_in[valid_indices[~in_plate]] = False
-        sample_fraction = float(np.sum(ray_weights[valid_in]))
-        sample_fractions.append(sample_fraction)
-        if not np.any(valid_in):
-            accepted_weights.append(0.0)
-            detector_fractions.append(0.0)
-            continue
+        if parameters.sample.finite_thickness_enabled:
+            sample_basis_lab = np.column_stack((surface_u, surface_v, surface_n))
+            entry_mm, exit_mm, valid_in = intersect_rays_with_sample_slab(
+                origins, si, sample_basis_lab,
+                parameters.sample.width_mm,
+                parameters.sample.height_mm,
+                parameters.sample.thickness_mm,
+            )
+            sample_fraction = float(np.sum(ray_weights[valid_in]))
+            sample_fractions.append(sample_fraction)
+            if not np.any(valid_in):
+                accepted_weights.append(0.0)
+                detector_fractions.append(0.0)
+                continue
 
-        si_hit = si[valid_in]
-        r_hit = hit_positions[valid_in]
-        w_hit = ray_weights[valid_in]
+            valid_indices = np.flatnonzero(valid_in)
+            si_hit = si[valid_indices]
+            w_hit = ray_weights[valid_indices]
+            path_entry = entry_mm[valid_indices]
+            path_exit = exit_mm[valid_indices]
+            cos_incidence = np.clip(np.abs(si_hit @ g_hat), 0.0, 1.0)
+            theta_incidence = np.arcsin(cos_incidence)
+            delta_theta = theta_incidence - theta_b
+            reflectivity = np.exp(
+                -4.0 * math.log(2.0) * (delta_theta / acceptance_rad) ** 2
+            )
+            sf = si_hit - 2.0 * (si_hit @ g_hat)[:, None] * g_hat[None, :]
+            sf /= np.linalg.norm(sf, axis=1)[:, None]
 
-        # Exact specular outgoing direction for a reciprocal-lattice plane
-        # normal. q=k(sf-si) is parallel to G; exact Bragg occurs when |q|=|G|.
-        cos_incidence = np.clip(np.abs(si_hit @ g_hat), 0.0, 1.0)
-        theta_incidence = np.arcsin(cos_incidence)
-        delta_theta = theta_incidence - theta_b
-        reflectivity = np.exp(-4.0 * math.log(2.0) * (delta_theta / acceptance_rad) ** 2)
-        reflected_weight = w_hit * reflectivity
-        accepted_sum = float(np.sum(reflected_weight))
+            # The finite-volume model treats each infinitesimal path element as
+            # an incoherent source with dW ∝ incident ray weight × R(Δθ) × dℓ.
+            # Seven-point Gauss–Legendre quadrature resolves the depth/parallax
+            # distribution without introducing a stochastic depth sampler.
+            event_distances, path_weights = gauss_legendre_path_quadrature(
+                path_entry, path_exit, order=FINITE_THICKNESS_QUADRATURE_ORDER
+            )
+            scatter_positions = (
+                origins[valid_indices, None, :]
+                + event_distances[:, :, None] * si_hit[:, None, :]
+            ).reshape(-1, 3)
+            scatter_directions = np.repeat(
+                sf, FINITE_THICKNESS_QUADRATURE_ORDER, axis=0
+            )
+            scatter_weights = (
+                (w_hit * reflectivity)[:, None] * path_weights
+            ).reshape(-1)
+            accepted_sum = float(np.sum(scatter_weights))
+        else:
+            # Keep the legacy zero-thickness-surface path unchanged: this branch
+            # preserves the previous numerical result when the new option is off.
+            denom_in = si @ surface_n
+            valid_in = denom_in < -1.0e-12
+            t_sample = np.full(len(si), np.nan, dtype=np.float64)
+            t_sample[valid_in] = -np.einsum("ij,j->i", origins[valid_in], surface_n) / denom_in[valid_in]
+            valid_in &= t_sample > 0.0
+            hit_positions = np.full_like(origins, np.nan)
+            hit_positions[valid_in] = origins[valid_in] + t_sample[valid_in, None] * si[valid_in]
+            local_u = np.einsum("ij,j->i", hit_positions[valid_in], surface_u)
+            local_v = np.einsum("ij,j->i", hit_positions[valid_in], surface_v)
+            in_plate = (
+                (np.abs(local_u) <= 0.5 * parameters.sample.width_mm)
+                & (np.abs(local_v) <= 0.5 * parameters.sample.height_mm)
+            )
+            valid_indices = np.flatnonzero(valid_in)
+            valid_in[valid_indices[~in_plate]] = False
+            sample_fraction = float(np.sum(ray_weights[valid_in]))
+            sample_fractions.append(sample_fraction)
+            if not np.any(valid_in):
+                accepted_weights.append(0.0)
+                detector_fractions.append(0.0)
+                continue
+
+            si_hit = si[valid_in]
+            r_hit = hit_positions[valid_in]
+            w_hit = ray_weights[valid_in]
+
+            # Exact specular outgoing direction for a reciprocal-lattice plane
+            # normal. q=k(sf-si) is parallel to G; exact Bragg occurs when |q|=|G|.
+            cos_incidence = np.clip(np.abs(si_hit @ g_hat), 0.0, 1.0)
+            theta_incidence = np.arcsin(cos_incidence)
+            delta_theta = theta_incidence - theta_b
+            reflectivity = np.exp(-4.0 * math.log(2.0) * (delta_theta / acceptance_rad) ** 2)
+            reflected_weight = w_hit * reflectivity
+            accepted_sum = float(np.sum(reflected_weight))
+            sf = si_hit - 2.0 * (si_hit @ g_hat)[:, None] * g_hat[None, :]
+            sf /= np.linalg.norm(sf, axis=1)[:, None]
+            scatter_positions = r_hit
+            scatter_directions = sf
+            scatter_weights = reflected_weight
+
         accepted_weights.append(accepted_sum)
         if accepted_sum <= 0.0:
             detector_fractions.append(0.0)
             continue
-        sf = si_hit - 2.0 * (si_hit @ g_hat)[:, None] * g_hat[None, :]
-        sf /= np.linalg.norm(sf, axis=1)[:, None]
 
-        denom_det = sf @ detector_normal
+        denom_det = scatter_directions @ detector_normal
         valid_det = denom_det > 1.0e-12
-        t_det = np.full(len(sf), np.nan, dtype=np.float64)
-        t_det[valid_det] = ((detector_centre - r_hit[valid_det]) @ detector_normal) / denom_det[valid_det]
+        t_det = np.full(len(scatter_directions), np.nan, dtype=np.float64)
+        t_det[valid_det] = (
+            (detector_centre - scatter_positions[valid_det]) @ detector_normal
+        ) / denom_det[valid_det]
         valid_det &= t_det > 0.0
-        hit_det = np.full_like(r_hit, np.nan)
-        hit_det[valid_det] = r_hit[valid_det] + t_det[valid_det, None] * sf[valid_det]
+        hit_det = np.full_like(scatter_positions, np.nan)
+        hit_det[valid_det] = (
+            scatter_positions[valid_det]
+            + t_det[valid_det, None] * scatter_directions[valid_det]
+        )
         rel = hit_det[valid_det] - detector_centre
         u_mm = rel @ detector_u
         v_mm = rel @ detector_v
@@ -675,10 +758,13 @@ def simulate_ideal_crystal_detector(
             (x_pix >= 0.0) & (x_pix <= nx - 1)
             & (y_pix >= 0.0) & (y_pix <= ny - 1)
         )
-        detector_weight = reflected_weight[valid_det]
+        detector_weight = scatter_weights[valid_det]
         detector_fractions.append(float(np.sum(detector_weight[within])))
         if np.any(within):
-            _bilinear_splat(stack[frame_index], x_pix[within], y_pix[within], detector_weight[within])
+            _bilinear_splat(
+                stack[frame_index], x_pix[within], y_pix[within],
+                detector_weight[within],
+            )
 
     if detector.psf_sigma_pixels > 0.0:
         try:
@@ -694,7 +780,14 @@ def simulate_ideal_crystal_detector(
     note = (
         "Идеальный однородный кристалл; единичный HKL; один монохроматический λ; "
         "неинтерферирующий пучок лучей. Ширина acceptance задана пользователем. "
-        "Абсолютная отражательная способность не рассчитывается."
+        + (
+            "Конечная толщина учтена геометрически: вклады распределены по длине "
+            "пути в параллелепипеде (7-точечная квадратура); поглощение и "
+            "динамическая дифракция не включены. "
+            if parameters.sample.finite_thickness_enabled else
+            "Использована прежняя модель пересечения с поверхностью (без объёмного пути). "
+        )
+        + "Абсолютная отражательная способность не рассчитывается."
     )
     diagnostics = SimulationDiagnostics(
         bragg_theta_deg=math.degrees(theta_b),
@@ -724,6 +817,36 @@ def simulate_ideal_crystal_detector(
     sample_v_reference = R_reference @ sv_cr
     metadata = {
         "model": "ideal_crystal_incoherent_ray_bundle",
+        "sample_volume_model": {
+            "enabled": bool(parameters.sample.finite_thickness_enabled),
+            "width_mm": float(parameters.sample.width_mm),
+            "height_mm": float(parameters.sample.height_mm),
+            "thickness_mm": float(parameters.sample.thickness_mm),
+            "local_bounds_mm": {
+                "u": [-0.5 * float(parameters.sample.width_mm), 0.5 * float(parameters.sample.width_mm)],
+                "v": [-0.5 * float(parameters.sample.height_mm), 0.5 * float(parameters.sample.height_mm)],
+                "n_surface": [-float(parameters.sample.thickness_mm), 0.0],
+            },
+            "depth_quadrature_order": (
+                FINITE_THICKNESS_QUADRATURE_ORDER
+                if parameters.sample.finite_thickness_enabled else 0
+            ),
+            "weighting": (
+                "ray_weight * rocking_acceptance * d_path_mm; relative_weight_mm"
+                if parameters.sample.finite_thickness_enabled
+                else "surface_hit_weight * rocking_acceptance; relative_weight"
+            ),
+            "event_weight_unit": (
+                "relative_weight·mm" if parameters.sample.finite_thickness_enabled
+                else "relative_weight"
+            ),
+            "assumptions": [
+                "straight incident and outgoing rays",
+                "incoherent addition of local scattering-event weights",
+                "constant material and rocking acceptance through the sample depth",
+                "no absorption, refraction, polarization, extinction or multiple scattering",
+            ],
+        },
         "initial_orientation_crystal_to_lab": R0.tolist(),
         "sample_basis_crystal": sample_basis_crystal.tolist(),
         "initial_surface_normal_lab": initial_surface_normal.tolist(),

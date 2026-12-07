@@ -751,6 +751,7 @@ class CrystalGeometryPlannerWindow(QMainWindow):
         omega_current_arcsec: float | None = None, rotation_order: str = "omega_outer",
         detector_azimuth_deg: float = 0.0, detector_two_theta_deg: float | None = None,
         sample_width_mm: float = 20.0, sample_height_mm: float = 20.0,
+        sample_thickness_mm: float = 0.5,
     ) -> None:
         """Synchronize this 3D planner to the simulator's explicit pre-motor pose.
 
@@ -811,6 +812,7 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             self.two_theta.setValue(float(detector_two_theta_deg))
         self.plate_width.setValue(float(sample_width_mm))
         self.plate_height.setValue(float(sample_height_mm))
+        self.plate_thickness.setValue(float(sample_thickness_mm))
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData("reflection")))
 
         omega_axis = tuple(float(v) for v in omega_axis)
@@ -841,7 +843,9 @@ class CrystalGeometryPlannerWindow(QMainWindow):
     def set_simulator_pose(
         self, *, orientation_crystal_to_lab, sample_basis_crystal,
         hkl, wavelength_A: float, surface_width_mm: float,
-        surface_height_mm: float, omega_current_arcsec: float | None = None,
+        surface_height_mm: float, surface_thickness_mm: float | None = None,
+        finite_thickness_enabled: bool = False,
+        omega_current_arcsec: float | None = None,
         label: str = "Кадр rocking-скана",
     ) -> None:
         """Display an exact pose supplied by the ray-bundle simulator.
@@ -862,6 +866,11 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             raise ValueError("Матрица ориентации симулятора не является правильным вращением")
         if not np.allclose(C.T @ C, np.eye(3), atol=1e-8) or np.linalg.det(C) < 0.999999:
             raise ValueError("Базис держателя симулятора не является правильным ортонормированным базисом")
+        if surface_thickness_mm is not None:
+            thickness = float(surface_thickness_mm)
+            if not math.isfinite(thickness) or thickness <= 0.0:
+                raise ValueError("Толщина образца должна быть положительной и конечной")
+            self.plate_thickness.setValue(thickness)
         hkl = tuple(int(v) for v in hkl)
         g_lab = R @ cell.reciprocal_vector(hkl)
         g_hat = g_lab / float(np.linalg.norm(g_lab))
@@ -901,9 +910,9 @@ class CrystalGeometryPlannerWindow(QMainWindow):
             "Показана точная ориентация, переданная из Ideal Rocking-Curve Simulator.\n"
             "Обратная задача и оптимизация положений моторов не выполнялись.\n\n"
             f"Габариты из левой панели «ПЛАСТИНА / СРЕЗ»: "
-            f"{float(surface_width_mm):.6g} × {float(surface_height_mm):.6g} mm (u × v)\n"
-            f"Толщина 3D-эскиза: {self.plate_thickness.value():.6g} mm "
-            "(визуальная условность; в rocking-расчёте не используется)\n\n"
+            f"{float(surface_width_mm):.6g} × {float(surface_height_mm):.6g} × "
+            f"{self.plate_thickness.value():.6g} mm (u × v × nₛ)\n"
+            f"Конечная толщина в расчёте: {'учитывается' if finite_thickness_enabled else 'выключена'}\n\n"
             f"Материал: {model.display_name}\nРефлекс: {hkl}\nλ = {float(wavelength_A):.9g} Å\n"
             f"θB = {theta_b:.9f}°\nθinc(центральный луч) = {theta_incidence:.9f}°\n"
             f"Отклонение от Брэгга = {delta:+.9g}°\n"
