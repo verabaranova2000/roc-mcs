@@ -34,9 +34,8 @@ if not defined PYEXE goto PYTHON_ERROR
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo.
-    echo The instrument geometry application returned error code %RC%.
-    echo Required packages: numpy, matplotlib, PyQt6.
-    echo Diagnostic command: launch_instrument_kinematics_4view.bat --self-test
+    echo ERROR: The instrument kinematics application exited with code %RC%.
+    echo Read the Python diagnostic above. A nonzero exit code does not necessarily mean a missing package.
     pause
 )
 popd

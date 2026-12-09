@@ -1,0 +1,640 @@
+from __future__ import annotations
+
+"""Main window for the four-view ROC-MCS instrument-kinematics planner."""
+
+import json
+import os
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+import sys
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QAction, QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication, QAbstractSpinBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QToolButton, QVBoxLayout, QWidget,
+)
+
+from roc_mcs.diffraction_geometry.instrument_kinematics import (
+    InstrumentGeometry, arm_endpoints, state,
+)
+from roc_mcs.gui.app_settings import load_settings
+from roc_mcs.gui.components.collapsible_section import CollapsibleSection
+from roc_mcs.gui.instrument_kinematics.workspace import InstrumentWorkspaceWidget
+from roc_mcs.gui.roi_explorer.plot_display_settings import (
+    load_workspace_layout_settings,
+    save_workspace_layout_settings,
+)
+from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
+
+
+PARAMETER_GROUP_KEYS = ("kinematics", "angular_pose", "receiving_ring", "table", "specimen", "omega_stage")
+
+PARAMETER_GROUPS = (
+    (
+        "КИНЕМАТИКА И ПОЛОЖЕНИЕ ОСЕЙ", True,
+        (
+            ("ring_to_sample_mm", "D1 · образец—кольцо", 1, 2000, 1, 1, " мм",
+             "Расстояние вдоль горизонтального продольного звена от центра посадки образца до точки крепления к кольцу."),
+            ("psi_axis_height_mm", "D2 · высота оси ψ", 1, 1000, 1, 1, " мм",
+             "Высота горизонтальной оси азимута над плоскостью падающего пучка в номинальной конфигурации."),
+            ("ring_radius_mm", "D3 · радиус кольца", 5, 1000, 1, 1, " мм",
+             "Радиус приёмного кольца; в данной параметризации задаёт вертикальное расстояние от оси ψ до посадочной плоскости."),
+            ("psi_bearing_deg", "βψ · азимут оси ψ", -180, 180, 0.1, 2, "°",
+             "Направление горизонтальной оси ψ в плоскости XY относительно +X."),
+            ("omega_eccentricity_x_mm", "eωX · смещение ω по X", -500, 500, 0.1, 2, " мм",
+             "Эксцентриситет линии вертикальной оси ω относительно номинального центра посадки образца."),
+            ("omega_eccentricity_y_mm", "eωY · смещение ω по Y", -500, 500, 0.1, 2, " мм",
+             "Поперечная составляющая эксцентриситета вертикальной оси ω."),
+        ),
+    ),
+    (
+        "УГЛОВОЕ ПОЛОЖЕНИЕ", True,
+        (
+            ("omega_deg", "ω · поворот внешней ступени", -180, 180, 0.1, 2, "°",
+             "Поворот всей сборки вокруг вертикальной оси ω в LAB."),
+            ("psi_deg", "ψ · поворот кольца", -180, 180, 0.1, 2, "°",
+             "Поворот жёсткой сборки кольцо–столик–образец вокруг горизонтальной оси ψ."),
+        ),
+    ),
+    (
+        "ПРИЁМНОЕ КОЛЬЦО", False,
+        (
+            ("ring_radial_width_mm", "Радиальная ширина", 0.1, 100, 0.1, 2, " мм",
+             "Условная толщина кольца в радиальном направлении."),
+            ("ring_axial_thickness_mm", "Толщина по оси ψ", 0.1, 100, 0.1, 2, " мм",
+             "Размер кольца вдоль оси его вращения ψ."),
+        ),
+    ),
+    (
+        "СТОЛИК И КРЕПЛЕНИЕ", False,
+        (
+            ("table_width_mm", "Ширина столика", 1, 200, 0.5, 1, " мм",
+             "Полная ширина площадки поперёк продольной оси столика."),
+            ("table_thickness_mm", "Толщина столика", 0.1, 50, 0.1, 2, " мм",
+             "Толщина площадки по нормали к её верхней поверхности."),
+        ),
+    ),
+    (
+        "ОБРАЗЕЦ", True,
+        (
+            ("specimen_x_mm", "X · основание вдоль столика", 1, 100, 0.5, 1, " мм",
+             "Размер прямоугольного основания вдоль продольной оси столика."),
+            ("specimen_y_mm", "Y · основание поперёк", 1, 100, 0.5, 1, " мм",
+             "Размер прямоугольного основания поперёк столика."),
+            ("specimen_z_mm", "Z · высота кирпичика", 1, 200, 0.5, 1, " мм",
+             "Высота образца от нижней грани, лежащей на верхней поверхности столика."),
+        ),
+    ),
+    (
+        "КОРПУС ВЕРТИКАЛЬНОЙ СТУПЕНИ ω", False,
+        (
+            ("omega_stage_radius_mm", "Радиус корпуса", 5, 1000, 1, 1, " мм",
+             "Условный внешний радиус корпуса. Это габарит визуализации, не измерение прибора."),
+            ("omega_stage_height_mm", "Высота корпуса", 1, 500, 1, 1, " мм",
+             "Условная высота корпуса вертикальной ступени."),
+            ("omega_stage_top_clearance_mm", "Зазор до столика", 0, 500, 0.5, 1, " мм",
+             "Зазор между верхом условного корпуса ω и нижней плоскостью столика."),
+        ),
+    ),
+)
+
+
+class InstrumentKinematicsWindow(QMainWindow):
+    """Scientific workbench: parameter sidebar + four independent MDI views."""
+
+    def __init__(self, geometry: InstrumentGeometry, config_path: Path, parent=None):
+        super().__init__(parent)
+        geometry.validate()
+        self.geometry_model = InstrumentGeometry(**asdict(geometry))
+        self.config_path = Path(config_path).expanduser().resolve()
+        self._theme = resolve_theme(self)
+        self._controls: dict[str, QDoubleSpinBox] = {}
+        self._sections: dict[str, CollapsibleSection] = {}
+        self._updating_controls = False
+        self._restoring_ui_preferences = False
+        self._sidebar_width = 350
+        self._ui_preferences: dict = {}
+        self._rendered_model = InstrumentGeometry(**asdict(self.geometry_model))
+        try:
+            self._ui_preferences = load_workspace_layout_settings("instrument_kinematics")
+        except Exception:
+            # User-interface preferences are optional; a broken settings file
+            # must not prevent the geometry tool from starting.
+            self._ui_preferences = {}
+
+        self.setObjectName("InstrumentKinematicsMainWindow")
+        self.setWindowTitle("ROC-MCS · Геометрия установки и кинематика")
+        self.setMinimumSize(900, 600)
+        self.setProperty("rocMcsTheme", self._theme)
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(35)
+        self._refresh_timer.timeout.connect(self._refresh_views)
+
+        self._preferences_timer = QTimer(self)
+        self._preferences_timer.setSingleShot(True)
+        self._preferences_timer.setInterval(350)
+        self._preferences_timer.timeout.connect(self._save_ui_preferences)
+
+        self._build_ui()
+        self._build_shortcuts()
+        self._restore_ui_preferences()
+        self._update_diagnostics()
+        apply_widget_palette(self, self._theme)
+        self._apply_styles()
+
+    def closeEvent(self, event):  # noqa: N802 - Qt override
+        self._refresh_timer.stop()
+        self._preferences_timer.stop()
+        try:
+            self.workspace.mdi_area.save_geometry()
+            self._save_ui_preferences()
+        except Exception:
+            # Closing the instrument workbench must not be blocked by settings I/O.
+            pass
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------ layout
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        central.setObjectName("instrumentKinematicsCentral")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(7, 6, 7, 7)
+        root.setSpacing(5)
+
+        header = QHBoxLayout()
+        title = QLabel("INSTRUMENT GEOMETRY · KINEMATICS WORKBENCH", central)
+        title.setObjectName("instrumentKinematicsTitle")
+        title.setStyleSheet("font-weight:700; letter-spacing:0.45px; font-size:11px;")
+        header.addWidget(title)
+        header.addStretch(1)
+        self.sidebar_toggle_button = QToolButton(central)
+        self.sidebar_toggle_button.setObjectName("instrumentSidebarToggle")
+        self.sidebar_toggle_button.setCheckable(True)
+        self.sidebar_toggle_button.setChecked(True)
+        self.sidebar_toggle_button.setText("Скрыть параметры ◂")
+        self.sidebar_toggle_button.setToolTip(
+            "Свернуть левую панель параметров, чтобы увеличить рабочую область. Ctrl+Alt+P"
+        )
+        self.sidebar_toggle_button.toggled.connect(self._set_sidebar_visible)
+        header.addWidget(self.sidebar_toggle_button)
+        self.status_label = QLabel("Геометрия подготовлена", central)
+        self.status_label.setObjectName("instrumentKinematicsStatus")
+        self.status_label.setWordWrap(False)
+        header.addWidget(self.status_label)
+        root.addLayout(header)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self.main_splitter.setObjectName("instrumentKinematicsMainSplitter")
+        self.main_splitter.setChildrenCollapsible(False)
+        root.addWidget(self.main_splitter, 1)
+
+        # QSplitter has no child at index 0 until the sidebar is inserted.
+        # Set per-child collapsibility only after both splitter widgets exist.
+        self._build_parameter_sidebar()
+        self.workspace = InstrumentWorkspaceWidget(self.geometry_model, self.main_splitter)
+        self.main_splitter.addWidget(self.workspace)
+        self.main_splitter.setCollapsible(0, True)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setSizes([self._sidebar_width, 1120])
+        self.main_splitter.splitterMoved.connect(lambda *_: self._schedule_ui_preferences_save())
+
+    def _build_parameter_sidebar(self) -> None:
+        scroll = QScrollArea(self.main_splitter)
+        self.sidebar_scroll = scroll
+        scroll.setObjectName("instrumentKinematicsSidebarScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMinimumWidth(300)
+        scroll.setMaximumWidth(420)
+
+        body = QWidget(scroll)
+        body.setObjectName("instrumentKinematicsSidebar")
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(4, 3, 5, 5)
+        layout.setSpacing(5)
+        scroll.setWidget(body)
+
+        for section_key, (title, expanded, specs) in zip(PARAMETER_GROUP_KEYS, PARAMETER_GROUPS):
+            section = CollapsibleSection(title, expanded=expanded, parent=body)
+            self._sections[section_key] = section
+            section.expandedChanged.connect(self._schedule_ui_preferences_save)
+            form_host = QWidget(section.body)
+            form = QFormLayout(form_host)
+            form.setContentsMargins(2, 1, 2, 1)
+            form.setHorizontalSpacing(7)
+            form.setVerticalSpacing(4)
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+            for key, label, low, high, step, decimals, suffix, tooltip in specs:
+                spin = QDoubleSpinBox(form_host)
+                spin.setRange(float(low), float(high))
+                spin.setDecimals(int(decimals))
+                spin.setSingleStep(float(step))
+                spin.setKeyboardTracking(False)
+                spin.setAccelerated(True)
+                spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+                spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                spin.setFixedWidth(112)
+                spin.setSuffix(suffix)
+                spin.setValue(float(getattr(self.geometry_model, key)))
+                spin.setToolTip(tooltip)
+                spin.setObjectName(f"instrumentParameter_{key}")
+                spin.valueChanged.connect(lambda value, parameter=key: self._on_parameter_changed(parameter, value))
+                self._controls[key] = spin
+                label_widget = QLabel(label, form_host)
+                label_widget.setToolTip(tooltip)
+                form.addRow(label_widget, spin)
+            section.content_layout.addWidget(form_host)
+            layout.addWidget(section)
+
+        actions = CollapsibleSection("ФАЙЛЫ И ДЕЙСТВИЯ", expanded=True, parent=body)
+        self._sections["actions"] = actions
+        actions.expandedChanged.connect(self._schedule_ui_preferences_save)
+        actions_grid = QVBoxLayout()
+        actions_grid.setContentsMargins(2, 2, 2, 2)
+        actions_grid.setSpacing(4)
+        row1 = QHBoxLayout()
+        self.open_button = QPushButton("Открыть JSON", actions.body)
+        self.save_button = QPushButton("Сохранить", actions.body)
+        row1.addWidget(self.open_button)
+        row1.addWidget(self.save_button)
+        row2 = QHBoxLayout()
+        self.save_as_button = QPushButton("Сохранить как…", actions.body)
+        self.export_button = QPushButton("Экспорт 4 видов…", actions.body)
+        row2.addWidget(self.save_as_button)
+        row2.addWidget(self.export_button)
+        actions_grid.addLayout(row1)
+        actions_grid.addLayout(row2)
+        self.reset_button = QPushButton("Вернуть номинальные параметры", actions.body)
+        actions_grid.addWidget(self.reset_button)
+        actions.content_layout.addLayout(actions_grid)
+        layout.addWidget(actions)
+
+        self.diagnostics_label = QLabel("", body)
+        self.diagnostics_label.setObjectName("instrumentKinematicsDiagnostics")
+        self.diagnostics_label.setWordWrap(True)
+        self.diagnostics_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.diagnostics_label)
+        note = QLabel(
+            "Примечание: размеры, не измеренные на сборочном чертеже, являются настраиваемыми "
+            "предположениями модели. Сохранение компоновки окон не изменяет геометрию.", body
+        )
+        note.setWordWrap(True)
+        note.setObjectName("instrumentKinematicsNote")
+        layout.addWidget(note)
+        layout.addStretch(1)
+
+        self.open_button.clicked.connect(self.open_config)
+        self.save_button.clicked.connect(lambda: self.save_config(save_as=False))
+        self.save_as_button.clicked.connect(lambda: self.save_config(save_as=True))
+        self.export_button.clicked.connect(self.export_views)
+        self.reset_button.clicked.connect(self.reset_nominal)
+
+        self.main_splitter.addWidget(scroll)
+        # Sidebar is inserted first in the splitter even though the workspace
+        # widget is created later; the visual order is fixed explicitly below.
+
+    def _build_shortcuts(self) -> None:
+        actions = [
+            ("Сохранить параметры", QKeySequence.StandardKey.Save,
+             lambda: self.save_config(save_as=False)),
+            ("Сохранить параметры как", QKeySequence("Ctrl+Shift+S"),
+             lambda: self.save_config(save_as=True)),
+            ("Открыть конфигурацию", QKeySequence.StandardKey.Open, self.open_config),
+            ("Вернуть номинальные параметры", QKeySequence("Ctrl+0"), self.reset_nominal),
+            ("Показать/скрыть панель параметров", QKeySequence("Ctrl+Alt+P"),
+             self._toggle_sidebar),
+        ]
+        self._shortcuts = []
+        for text, shortcut, callback in actions:
+            action = QAction(text, self)
+            action.setShortcut(shortcut)
+            action.triggered.connect(lambda _checked=False, slot=callback: slot())
+            self.addAction(action)
+            self._shortcuts.append(action)
+
+    # --------------------------------------------------------------- parameters
+    def _on_parameter_changed(self, key: str, value: float) -> None:
+        if self._updating_controls:
+            return
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        setattr(candidate, key, float(value))
+        try:
+            candidate.validate()
+        except (ValueError, TypeError) as exc:
+            old = float(getattr(self.geometry_model, key))
+            control = self._controls[key]
+            control.blockSignals(True)
+            control.setValue(old)
+            control.blockSignals(False)
+            self.status_label.setText("Параметр отклонён; прежняя геометрия сохранена")
+            self.status_label.setToolTip(str(exc))
+            return
+
+        self.geometry_model = candidate
+        self.status_label.setText("Обновление четырёх видов…")
+        self._refresh_timer.start()
+
+    def _refresh_views(self) -> None:
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        try:
+            self.workspace.update_geometry(candidate)
+        except Exception as exc:
+            # The geometry model and all four canvases behave transactionally:
+            # if any renderer fails, roll controls/model back to the last fully
+            # rendered configuration instead of showing values that disagree
+            # with the visible plots.
+            self.geometry_model = InstrumentGeometry(**asdict(self._rendered_model))
+            self._sync_parameter_controls(self.geometry_model)
+            self._update_diagnostics()
+            self.status_label.setText(f"Обновление отменено: {type(exc).__name__}")
+            self.status_label.setToolTip(str(exc))
+            return
+        self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self.geometry_model = candidate
+        self._update_diagnostics()
+
+    def _sync_parameter_controls(self, geometry: InstrumentGeometry) -> None:
+        self._updating_controls = True
+        try:
+            for key, control in self._controls.items():
+                control.blockSignals(True)
+                control.setValue(float(getattr(geometry, key)))
+                control.blockSignals(False)
+        finally:
+            self._updating_controls = False
+
+    def _update_diagnostics(self) -> None:
+        endpoints = arm_endpoints(self.geometry_model)
+        dz = float(endpoints[1, 2] - endpoints[0, 2])
+        current_state = state(self.geometry_model)
+        self.diagnostics_label.setText(
+            "ГЕОМЕТРИЧЕСКИЙ КОНТРОЛЬ\n"
+            f"ΔZ продольного звена: {dz:+.3e} мм\n"
+            f"Норма площадки: ({current_state.table_normal[0]:+.3f}, "
+            f"{current_state.table_normal[1]:+.3f}, {current_state.table_normal[2]:+.3f})\n"
+            "Посадка образца: нижняя грань совпадает с верхней плоскостью столика\n"
+            "Габарит основания проверен методом InstrumentGeometry.validate()."
+        )
+        self.status_label.setText(
+            f"ΔZ = {dz:+.2e} мм   |   ω = {self.geometry_model.omega_deg:+.2f}°   "
+            f"|   ψ = {self.geometry_model.psi_deg:+.2f}°"
+        )
+        self.status_label.setToolTip(
+            "Это контроль геометрических инвариантов принятой модели, а не измерение реального прибора."
+        )
+
+    def _set_model(self, geometry: InstrumentGeometry) -> None:
+        geometry.validate()
+        self._refresh_timer.stop()
+        candidate = InstrumentGeometry(**asdict(geometry))
+        # Render before committing the model and controls. A rendering exception
+        # leaves the currently displayed geometry and its parameter values intact.
+        self.workspace.update_geometry(candidate)
+        self.geometry_model = candidate
+        self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self._sync_parameter_controls(candidate)
+        self._update_diagnostics()
+
+    # ------------------------------------------------------------------ files
+    def open_config(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть конфигурацию геометрии", str(self.config_path), "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            candidate = InstrumentGeometry(**data)
+            candidate.validate()
+            self._set_model(candidate)
+            self.config_path = Path(path).expanduser().resolve()
+        except Exception as exc:
+            QMessageBox.critical(self, "Не удалось открыть конфигурацию", str(exc))
+
+    def save_config(self, *, save_as: bool = False) -> None:
+        path = self.config_path
+        if save_as:
+            selected, _ = QFileDialog.getSaveFileName(
+                self, "Сохранить параметры геометрии", str(path), "JSON (*.json)"
+            )
+            if not selected:
+                return
+            path = Path(selected)
+            if path.suffix.lower() != ".json":
+                path = path.with_suffix(".json")
+        try:
+            if self._refresh_timer.isActive():
+                self._refresh_timer.stop()
+                self._refresh_views()
+            self.geometry_model.validate()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(asdict(self.geometry_model), ensure_ascii=False, indent=2) + "\n"
+            fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(payload)
+                Path(temp_name).replace(path)
+            except Exception:
+                Path(temp_name).unlink(missing_ok=True)
+                raise
+            self.config_path = path.resolve()
+            self.status_label.setText(f"Параметры сохранены: {self.config_path.name}")
+            self.status_label.setToolTip(str(self.config_path))
+        except Exception as exc:
+            QMessageBox.critical(self, "Не удалось сохранить конфигурацию", str(exc))
+
+    def export_views(self) -> None:
+        default_path = self.config_path.with_name("instrument_kinematics_4views.png")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Экспортировать четыре вида", str(default_path), "PNG (*.png)"
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".png":
+            target = target.with_suffix(".png")
+        try:
+            if self._refresh_timer.isActive():
+                self._refresh_timer.stop()
+                self._refresh_views()
+            self.workspace.export_composite(self.geometry_model, target)
+            self.status_label.setText(f"Экспортировано: {target.name}")
+            self.status_label.setToolTip(str(target.resolve()))
+        except Exception as exc:
+            QMessageBox.critical(self, "Не удалось экспортировать виды", str(exc))
+
+    def reset_nominal(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Вернуть номинальную конфигурацию",
+            "Вернуть все параметры геометрии к демонстрационным номинальным значениям?\n"
+            "Текущая конфигурация не будет перезаписана на диске до команды «Сохранить».",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._set_model(InstrumentGeometry())
+        except Exception as exc:
+            QMessageBox.critical(self, "Не удалось обновить геометрию", str(exc))
+
+    # ------------------------------------------------------- workspace prefs
+    def _schedule_ui_preferences_save(self, *_args) -> None:
+        if not self._restoring_ui_preferences:
+            self._preferences_timer.start()
+
+    def _set_sidebar_visible(self, visible: bool, *, persist: bool = True) -> None:
+        if not hasattr(self, "sidebar_scroll"):
+            return
+        visible = bool(visible)
+        if visible:
+            self.sidebar_scroll.show()
+            total = max(1, self.main_splitter.width())
+            width = max(280, min(420, int(self._sidebar_width)))
+            self.main_splitter.setSizes([width, max(1, total-width)])
+            self.sidebar_toggle_button.setText("Скрыть параметры ◂")
+            self.sidebar_toggle_button.setToolTip("Свернуть левую панель параметров. Ctrl+Alt+P")
+        else:
+            current = self.main_splitter.sizes()
+            if current and current[0] >= 100:
+                self._sidebar_width = int(current[0])
+            self.sidebar_scroll.hide()
+            self.main_splitter.setSizes([0, max(1, self.main_splitter.width())])
+            self.sidebar_toggle_button.setText("Параметры ▸")
+            self.sidebar_toggle_button.setToolTip("Показать левую панель параметров. Ctrl+Alt+P")
+        self.sidebar_toggle_button.blockSignals(True)
+        self.sidebar_toggle_button.setChecked(visible)
+        self.sidebar_toggle_button.blockSignals(False)
+        if persist:
+            self._schedule_ui_preferences_save()
+
+    def _toggle_sidebar(self) -> None:
+        self._set_sidebar_visible(not self.sidebar_scroll.isVisible())
+
+    def _restore_ui_preferences(self) -> None:
+        self._restoring_ui_preferences = True
+        try:
+            preferences = self._ui_preferences if isinstance(self._ui_preferences, dict) else {}
+            width = preferences.get("sidebar_width", 350)
+            try:
+                self._sidebar_width = max(280, min(420, int(width)))
+            except (TypeError, ValueError):
+                self._sidebar_width = 350
+            states = preferences.get("parameter_sections_expanded", {})
+            if isinstance(states, dict):
+                for key, section in self._sections.items():
+                    if key in states:
+                        section.setExpanded(bool(states[key]))
+            visible = bool(preferences.get("sidebar_visible", True))
+            self._set_sidebar_visible(visible, persist=False)
+        finally:
+            self._restoring_ui_preferences = False
+
+    def restore_main_window_bounds(self, available_geometry) -> None:
+        """Restore the last normal window rectangle, clamped to the current screen."""
+        value = self._ui_preferences.get("main_window_geometry") if isinstance(self._ui_preferences, dict) else None
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            return
+        try:
+            x, y, width, height = map(int, value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        bounds = available_geometry
+        # A previously saved 900x600 minimum must not make the application
+        # impossible to restore on a smaller laptop/display. Temporarily adapt
+        # the main-window minimum to the actual available screen rectangle.
+        min_width = min(self.minimumWidth(), max(1, bounds.width()))
+        min_height = min(self.minimumHeight(), max(1, bounds.height()))
+        self.setMinimumSize(min_width, min_height)
+        width = max(min_width, min(width, bounds.width()))
+        height = max(min_height, min(height, bounds.height()))
+        x = max(bounds.x(), min(x, bounds.right()-width+1))
+        y = max(bounds.y(), min(y, bounds.bottom()-height+1))
+        self.setGeometry(x, y, width, height)
+
+    def _save_ui_preferences(self) -> None:
+        try:
+            preferences = load_workspace_layout_settings("instrument_kinematics")
+            if self.sidebar_scroll.isVisible():
+                sizes = self.main_splitter.sizes()
+                if sizes and sizes[0] >= 100:
+                    self._sidebar_width = int(sizes[0])
+            preferences["sidebar_width"] = int(self._sidebar_width)
+            preferences["sidebar_visible"] = bool(self.sidebar_toggle_button.isChecked())
+            preferences["parameter_sections_expanded"] = {
+                key: section.isExpanded() for key, section in self._sections.items()
+            }
+            normal_geometry = (
+                self.normalGeometry()
+                if self.isMaximized() or self.isMinimized()
+                else self.geometry()
+            )
+            preferences["main_window_geometry"] = list(normal_geometry.getRect())
+            preferences["ui_preferences_version"] = 1
+            save_workspace_layout_settings("instrument_kinematics", preferences)
+        except Exception:
+            # UI preferences are non-critical and must not interrupt interaction.
+            pass
+
+    # ------------------------------------------------------------------ style
+    def _apply_styles(self) -> None:
+        colors = theme_colors(self._theme)
+        self.setStyleSheet(
+            f"QWidget#instrumentKinematicsCentral{{background:{colors['window']};}}"
+            f"QWidget#instrumentKinematicsSidebar{{background:{colors['window']};}}"
+            f"QLabel#instrumentKinematicsTitle{{color:{colors['text']};}}"
+            f"QLabel#instrumentKinematicsStatus{{color:{colors['muted']};font-size:10px;}}"
+            f"QLabel#instrumentKinematicsDiagnostics{{color:{colors['text']};"
+            f"background:{colors['base']};border:1px solid {colors['border']};"
+            f"border-radius:3px;padding:6px;font-size:10px;}}"
+            f"QLabel#instrumentKinematicsNote{{color:{colors['muted']};font-size:9px;}}"
+            f"QDoubleSpinBox{{background:{colors['base']};color:{colors['text']};"
+            f"border:1px solid {colors['border']};border-radius:3px;padding:2px 4px;min-height:20px;}}"
+            f"QPushButton{{padding:4px 6px;min-height:22px;font-size:9px;}}"
+            f"QToolButton#instrumentSidebarToggle{{color:{colors['text']};"
+            f"background:{colors['base']};border:1px solid {colors['border']};"
+            f"border-radius:3px;padding:3px 7px;font-size:9px;}}"
+            f"QToolButton#instrumentSidebarToggle:hover{{border-color:{colors['highlight']};}}"
+            f"QSplitter::handle{{background:{colors['border']};}}"
+            f"QSplitter::handle:hover{{background:{colors['highlight']};}}"
+        )
+        self.workspace.apply_theme(self._theme)
+
+
+def run_window(geometry: InstrumentGeometry, config_path: Path, argv=None) -> int:
+    """Create and run the Qt application, respecting the global ROC-MCS theme."""
+    app = QApplication.instance() or QApplication(list(argv or sys.argv[:1]))
+    app.setApplicationName("ROC-MCS Instrument Kinematics")
+    app.setOrganizationName("ROC-MCS")
+    theme = str(load_settings().get("theme", "dark")).strip().lower()
+    if theme not in {"dark", "light"}:
+        theme = "dark"
+    app.setProperty("rocMcsTheme", theme)
+    window = InstrumentKinematicsWindow(geometry, config_path)
+
+    screen = app.primaryScreen()
+    if screen is not None:
+        available = screen.availableGeometry()
+        window.setMinimumSize(
+            min(window.minimumWidth(), max(1, available.width())),
+            min(window.minimumHeight(), max(1, available.height())),
+        )
+        width = min(max(1080, int(available.width() * 0.88)), available.width())
+        height = min(max(700, int(available.height() * 0.86)), available.height())
+        window.resize(width, height)
+        window.move(
+            available.x() + max(0, (available.width()-width)//2),
+            available.y() + max(0, (available.height()-height)//2),
+        )
+        window.restore_main_window_bounds(available)
+    window.show()
+    return app.exec()

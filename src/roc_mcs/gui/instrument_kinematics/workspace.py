@@ -1,0 +1,922 @@
+from __future__ import annotations
+
+"""Four-panel MDI workspace for the instrument-kinematics GUI.
+
+The component intentionally has its own settings namespace and layout policies.
+It follows the proven ROI Explorer/rocking-simulator interaction model without
+changing the existing three-panel PlotMdiArea implementation.
+"""
+
+from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QHBoxLayout, QMenu, QMdiArea, QMdiSubWindow, QSizePolicy,
+    QToolButton, QVBoxLayout, QWidget,
+)
+
+from roc_mcs.gui.roi_explorer.plot_display_settings import (
+    load_workspace_layout_settings,
+    save_workspace_layout_settings,
+)
+from roc_mcs.gui.roi_explorer.theme import resolve_theme, theme_colors
+
+
+LAYOUTS = ("grid", "row", "column", "focus_3d", "focus_a")
+LAYOUT_VERSION = 1
+PANEL_ORDER = ("a", "b", "c", "d")
+PANEL_TITLES = {
+    "a": "A · ВИД СБОКУ · X–Z",
+    "b": "B · ВИД ПО ОСИ ПУЧКА · Y–Z",
+    "c": "C · ВИД СВЕРХУ · X–Y",
+    "d": "D · 3D · ИНТЕРАКТИВНАЯ СЦЕНА",
+}
+
+
+class _InstrumentSubWindow(QMdiSubWindow):
+    """Closing a panel hides it; the Matplotlib canvas remains reusable."""
+
+    def __init__(self, area: "InstrumentMdiArea", key: str, title: str):
+        super().__init__()
+        self._area = area
+        self.panel_key = key
+        self.setWindowTitle(title)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.setOption(QMdiSubWindow.SubWindowOption.RubberBandMove, True)
+        # Matplotlib must receive live resize events rather than only the final
+        # resize rectangle on mouse release.
+        self.setOption(QMdiSubWindow.SubWindowOption.RubberBandResize, False)
+        self.setWindowFlags(
+            Qt.WindowType.SubWindow
+            | Qt.WindowType.CustomizeWindowHint
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
+        )
+
+    def closeEvent(self, event):  # noqa: N802 - Qt override
+        event.accept()
+        self.hide()
+        self._area._on_subwindow_closed(self.panel_key)
+
+
+class InstrumentMdiArea(QMdiArea):
+    """Independent, persistent MDI window manager for views A/B/C/D."""
+
+    panel_visibility_changed = pyqtSignal(str, bool)
+    layout_choice_changed = pyqtSignal(str)
+    panel_restored = pyqtSignal(str)
+
+    def __init__(self, parent=None, *, settings_scope: str = "instrument_kinematics"):
+        super().__init__(parent)
+        self.setObjectName("instrumentKinematicsMdiArea")
+        self._settings_scope = str(settings_scope or "instrument_kinematics")
+        self.setViewMode(QMdiArea.ViewMode.SubWindowView)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setActivationOrder(QMdiArea.WindowOrder.ActivationHistoryOrder)
+        self.setOption(QMdiArea.AreaOption.DontMaximizeSubWindowOnActivation, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(420, 360)
+
+        self._windows: dict[str, _InstrumentSubWindow] = {}
+        self._layout_choice = "grid"
+        self._initial_layout_done = False
+        self._initial_layout_pending = False
+        self._maximized_key: str | None = None
+        self._viewport_size = QSize()
+        self._area_size = QSize()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(450)
+        self._save_timer.timeout.connect(self.save_geometry)
+
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(24)
+        self._resize_timer.timeout.connect(self._fit_after_viewport_resize)
+
+        self.panel_visibility_changed.connect(self._schedule_save)
+
+    # ------------------------------------------------------------------ panels
+    def add_panel(self, key: str, widget: QWidget, *, title: str | None = None,
+                  initial_visible: bool = True) -> _InstrumentSubWindow:
+        key = str(key).lower()
+        if key not in PANEL_ORDER:
+            raise ValueError(f"Неизвестный ключ панели {key!r}.")
+        if key in self._windows:
+            raise ValueError(f"Панель {key!r} уже добавлена.")
+
+        window = _InstrumentSubWindow(self, key, title or PANEL_TITLES[key])
+        window.setWidget(widget)
+        hint = widget.minimumSizeHint()
+        minimum = widget.minimumSize()
+        window.setMinimumSize(
+            QSize(max(218, minimum.width(), hint.width()) + 2,
+                  max(176, minimum.height(), hint.height()) + 24)
+        )
+        self.addSubWindow(window)
+        self._windows[key] = window
+        window.installEventFilter(self)
+        window.windowStateChanged.connect(
+            lambda old, new, panel_key=key: self._on_window_state_changed(panel_key, old, new)
+        )
+        if initial_visible:
+            window.show()
+        else:
+            window.hide()
+        return window
+
+    def panel_window(self, key: str) -> _InstrumentSubWindow | None:
+        return self._windows.get(str(key).lower())
+
+    def visible_panel_keys(self) -> tuple[str, ...]:
+        return tuple(key for key in PANEL_ORDER if self.is_panel_visible(key))
+
+    def is_panel_visible(self, key: str) -> bool:
+        window = self._windows.get(str(key).lower())
+        return bool(window is not None and not window.isHidden() and not window.isMinimized())
+
+    def show_panel(self, key: str, visible: bool) -> None:
+        key = str(key).lower()
+        window = self._windows.get(key)
+        if window is None:
+            return
+        visible = bool(visible)
+        if visible:
+            if window.isMinimized():
+                window.showNormal()
+            target = [item for item in self._visible_windows() if item is not window]
+            target.append(window)
+            if self._current_maximized_key() is None:
+                self._apply_layout(self._layout_choice, windows=target)
+            window.show()
+            if self._current_maximized_key() is None:
+                window.raise_()
+                self.setActiveSubWindow(window)
+        else:
+            if window.isMaximized():
+                window.showNormal()
+            window.hide()
+            if self._maximized_key == key:
+                self._maximized_key = None
+            if self._current_maximized_key() is None:
+                self._apply_layout(self._layout_choice, windows=self._visible_windows())
+        self.panel_visibility_changed.emit(key, visible)
+
+    def show_all(self) -> None:
+        for key in PANEL_ORDER:
+            self.show_panel(key, True)
+
+    def hide_all(self) -> None:
+        for key in PANEL_ORDER:
+            self.show_panel(key, False)
+
+    def minimize_all(self) -> None:
+        for window in self._visible_windows():
+            window.showMinimized()
+        self._schedule_save()
+
+    def restore_all(self) -> None:
+        # Use the same geometry-before-show path as an individual panel toggle.
+        for window in self._windows.values():
+            if window.isMaximized() or window.isMinimized():
+                window.showNormal()
+        self._maximized_key = None
+        for key in PANEL_ORDER:
+            self.show_panel(key, True)
+        self._apply_layout(self._layout_choice)
+
+    # ------------------------------------------------------------------ layout
+    def set_layout_choice(self, choice: str) -> None:
+        choice = str(choice)
+        if choice not in LAYOUTS:
+            return
+        self._layout_choice = choice
+        if self._current_maximized_key() is None:
+            self._apply_layout(choice)
+        self.layout_choice_changed.emit(choice)
+        self._schedule_save()
+
+    @property
+    def layout_choice(self) -> str:
+        return self._layout_choice
+
+    def arrange(self) -> None:
+        """Reapply the selected layout to all currently visible, non-minimized panels."""
+        if self._current_maximized_key() is not None:
+            active = self._current_maximized_key()
+            if active and self._windows[active].isMaximized():
+                self._windows[active].showNormal()
+                self._maximized_key = None
+        self._apply_layout(self._layout_choice)
+        self._schedule_save()
+
+    def cascade(self) -> None:
+        visible = self._visible_windows()
+        if not visible:
+            return
+        for window in visible:
+            if window.isMaximized() or window.isMinimized():
+                window.showNormal()
+        self.cascadeSubWindows()
+        self._schedule_save()
+
+    def maximize_active(self) -> None:
+        active = self.activeSubWindow()
+        if active is None:
+            visible = self._visible_windows()
+            active = visible[-1] if visible else None
+        if active is not None:
+            active.showMaximized()
+            self.setActiveSubWindow(active)
+
+    def restore_active(self) -> None:
+        active = self.activeSubWindow()
+        if active is not None and (active.isMaximized() or active.isMinimized()):
+            active.showNormal()
+            self._maximized_key = None
+            self._apply_layout(self._layout_choice)
+            self._restack_panel(active.panel_key)
+            self._schedule_save()
+
+    def _visible_windows(self) -> list[_InstrumentSubWindow]:
+        return [window for window in self._windows.values()
+                if not window.isHidden() and not window.isMinimized()]
+
+    def _current_maximized_key(self) -> str | None:
+        for key, window in self._windows.items():
+            if not window.isHidden() and not window.isMinimized() and window.isMaximized():
+                return key
+        return None
+
+    def _bounds(self) -> QRect:
+        return self.viewport().rect().adjusted(3, 3, -3, -3)
+
+    @staticmethod
+    def _rectangles(bounds: QRect, weights: list[float], minimums: list[int],
+                    orientation: str, gap: int = 7) -> list[QRect]:
+        """Allocate non-overlapping rectangles with min-size-aware weighted splits."""
+        n = len(weights)
+        if n == 0:
+            return []
+        horizontal = orientation == "horizontal"
+        total = bounds.width() if horizontal else bounds.height()
+        cross = bounds.height() if horizontal else bounds.width()
+        available = max(n, total - gap * (n - 1))
+        mins = [max(1, int(value)) for value in minimums]
+        if sum(mins) > available:
+            mins = [max(1, available // n)] * n
+        weights = [max(0.01, float(value)) for value in weights]
+        weight_sum = sum(weights)
+        sizes = [max(mins[i], int(available * weights[i] / weight_sum)) for i in range(n)]
+        while sum(sizes) > available:
+            candidates = [i for i in range(n) if sizes[i] > mins[i]]
+            if not candidates:
+                break
+            idx = max(candidates, key=lambda i: sizes[i] - mins[i])
+            sizes[idx] -= 1
+        while sum(sizes) < available:
+            idx = max(range(n), key=lambda i: weights[i])
+            sizes[idx] += 1
+        rects = []
+        offset = bounds.x() if horizontal else bounds.y()
+        for size in sizes:
+            if horizontal:
+                rects.append(QRect(offset, bounds.y(), size, cross))
+            else:
+                rects.append(QRect(bounds.x(), offset, cross, size))
+            offset += size + gap
+        return rects
+
+    def _apply_layout(self, choice: str | None = None, *, windows=None) -> None:
+        if choice in LAYOUTS:
+            self._layout_choice = str(choice)
+        # An explicit list is a target set, not a visibility query. In
+        # particular show_panel() passes the just-restored (still hidden)
+        # subwindow so its geometry can be assigned before show(). Filtering
+        # isHidden() here caused reopened panels to keep Qt's default rect and
+        # overlap their neighbours. Automatic calls still use only visible
+        # windows via _visible_windows().
+        if windows is None:
+            wins = self._visible_windows()
+        else:
+            wins = [w for w in windows if w is not None and not w.isMinimized()]
+        if not wins or any(w.isMaximized() for w in wins):
+            return
+        bounds = self._bounds()
+        if bounds.width() < 140 or bounds.height() < 120:
+            return
+        if len(wins) == 1:
+            wins[0].setGeometry(bounds)
+            self._after_layout()
+            return
+        by_key = {w.panel_key: w for w in wins}
+        mode = self._layout_choice
+        gap = 7
+        min_w = {key: max(220, w.minimumWidth()) for key, w in by_key.items()}
+        min_h = {key: max(180, w.minimumHeight()) for key, w in by_key.items()}
+
+        if mode == "row":
+            if bounds.width() >= sum(min_w.values()) + gap * (len(wins)-1):
+                rects = self._rectangles(bounds, [1.0]*len(wins),
+                                         [min_w[w.panel_key] for w in wins], "horizontal", gap)
+            else:
+                rects = self._grid_rectangles(bounds, wins, gap, min_w, min_h)
+            for window, rect in zip(wins, rects):
+                window.setGeometry(rect)
+
+        elif mode == "column":
+            if bounds.height() >= sum(min_h.values()) + gap * (len(wins)-1):
+                rects = self._rectangles(bounds, [1.0]*len(wins),
+                                         [min_h[w.panel_key] for w in wins], "vertical", gap)
+            else:
+                rects = self._grid_rectangles(bounds, wins, gap, min_w, min_h)
+            for window, rect in zip(wins, rects):
+                window.setGeometry(rect)
+
+        elif mode == "focus_3d" and "d" in by_key and len(wins) > 1:
+            d_window = by_key["d"]
+            others = [by_key[k] for k in ("a", "b", "c") if k in by_key]
+            left_stack_min = sum(min_h[w.panel_key] for w in others) + gap * (len(others)-1)
+            left_w = max(min_w.get(others[0].panel_key, 220), round((bounds.width()-gap)*0.34))
+            left_w = min(left_w, bounds.width()-gap-min_w["d"])
+            if (left_w < min_w.get(others[0].panel_key, 220)
+                    or bounds.height() < left_stack_min
+                    or bounds.width() < min_w.get(others[0].panel_key, 220) + gap + min_w["d"]):
+                rects = self._grid_rectangles(bounds, wins, gap, min_w, min_h)
+                for window, rect in zip(wins, rects):
+                    window.setGeometry(rect)
+            else:
+                right = QRect(bounds.x()+left_w+gap, bounds.y(), bounds.width()-left_w-gap, bounds.height())
+                left = QRect(bounds.x(), bounds.y(), left_w, bounds.height())
+                rects = self._rectangles(left, [1.0]*len(others),
+                                         [min_h[w.panel_key] for w in others], "vertical", gap)
+                for window, rect in zip(others, rects):
+                    window.setGeometry(rect)
+                d_window.setGeometry(right)
+
+        elif mode == "focus_a" and "a" in by_key and len(wins) > 1:
+            a_window = by_key["a"]
+            others = [by_key[k] for k in ("b", "c", "d") if k in by_key]
+            right_stack_min = sum(min_h[w.panel_key] for w in others) + gap * (len(others)-1)
+            left_w = max(min_w["a"], round((bounds.width()-gap)*0.60))
+            left_w = min(left_w, bounds.width()-gap-min_w[others[0].panel_key])
+            if (left_w < min_w["a"]
+                    or bounds.height() < right_stack_min
+                    or bounds.width() < min_w["a"] + gap + min_w[others[0].panel_key]):
+                rects = self._grid_rectangles(bounds, wins, gap, min_w, min_h)
+                for window, rect in zip(wins, rects):
+                    window.setGeometry(rect)
+            else:
+                a_window.setGeometry(QRect(bounds.x(), bounds.y(), left_w, bounds.height()))
+                right = QRect(bounds.x()+left_w+gap, bounds.y(), bounds.width()-left_w-gap, bounds.height())
+                rects = self._rectangles(right, [1.0]*len(others),
+                                         [min_h[w.panel_key] for w in others], "vertical", gap)
+                for window, rect in zip(others, rects):
+                    window.setGeometry(rect)
+
+        else:
+            rects = self._grid_rectangles(bounds, wins, gap, min_w, min_h)
+            for window, rect in zip(wins, rects):
+                window.setGeometry(rect)
+
+        self._after_layout()
+
+    @classmethod
+    def _grid_rectangles(cls, bounds: QRect, wins: list[_InstrumentSubWindow], gap: int,
+                         min_w: dict[str, int], min_h: dict[str, int]) -> list[QRect]:
+        """Stable 2×2 placement in A/B/C/D order; partial layouts use the same slots."""
+        if len(wins) == 2:
+            return cls._rectangles(bounds, [1, 1],
+                                   [min_w[w.panel_key] for w in wins], "horizontal", gap)
+        half_w = max(1, (bounds.width()-gap)//2)
+        half_h = max(1, (bounds.height()-gap)//2)
+        slot = {
+            "a": QRect(bounds.x(), bounds.y(), half_w, half_h),
+            "b": QRect(bounds.x()+half_w+gap, bounds.y(), bounds.width()-half_w-gap, half_h),
+            "c": QRect(bounds.x(), bounds.y()+half_h+gap, half_w, bounds.height()-half_h-gap),
+            "d": QRect(bounds.x()+half_w+gap, bounds.y()+half_h+gap,
+                       bounds.width()-half_w-gap, bounds.height()-half_h-gap),
+        }
+        return [slot[w.panel_key] for w in wins]
+
+    def _after_layout(self) -> None:
+        self._viewport_size = self.viewport().size()
+        self._area_size = self.size()
+        self._schedule_save()
+
+    # --------------------------------------------------------------- lifecycle
+    def _queue_initial_layout(self) -> None:
+        if self._initial_layout_done or self._initial_layout_pending:
+            return
+        self._initial_layout_pending = True
+        QTimer.singleShot(0, self._run_initial_layout)
+
+    def _run_initial_layout(self) -> None:
+        self._initial_layout_pending = False
+        self._layout_initial()
+
+    def showEvent(self, event):  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self._queue_initial_layout()
+
+    def _layout_initial(self) -> None:
+        if self._initial_layout_done or not self.isVisible():
+            return
+        bounds = self._bounds()
+        if bounds.width() < 140 or bounds.height() < 120:
+            return
+        try:
+            saved = load_workspace_layout_settings(self._settings_scope)
+        except Exception:
+            # Persisted layout is optional; a damaged settings entry must not
+            # prevent the instrument geometry editor from opening.
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        choice = saved.get("layout_choice", "grid")
+        self._layout_choice = choice if choice in LAYOUTS else "grid"
+
+        visibility = saved.get("panel_visibility", {})
+        if isinstance(visibility, dict):
+            for key, visible in visibility.items():
+                if key in self._windows:
+                    self._windows[key].setVisible(bool(visible))
+
+        restored = {}
+        old_size = saved.get("viewport_size") or [bounds.width(), bounds.height()]
+        try:
+            sx = bounds.width() / max(1, int(old_size[0]))
+            sy = bounds.height() / max(1, int(old_size[1]))
+        except (ValueError, TypeError, IndexError, ZeroDivisionError):
+            sx = sy = 1.0
+        for key in self._windows:
+            value = saved.get(f"{key}_geometry")
+            if isinstance(value, (list, tuple)) and len(value) == 4:
+                try:
+                    x, y, width, height = map(int, value)
+                    restored[key] = self._clamp(
+                        QRect(round(x*sx), round(y*sy), round(width*sx), round(height*sy)), bounds
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        visible = [w for w in self._visible_windows()]
+        if (int(saved.get("layout_version", 0) or 0) == LAYOUT_VERSION
+                and visible and all(w.panel_key in restored for w in visible)):
+            for key, rect in restored.items():
+                if key in self._windows:
+                    self._windows[key].setGeometry(rect)
+        else:
+            self._apply_layout(self._layout_choice, windows=visible)
+
+        self._initial_layout_done = True
+        self._viewport_size = self.viewport().size()
+        self._area_size = self.size()
+        self.layout_choice_changed.emit(self._layout_choice)
+        # Synchronize the A/B/C/D check buttons with persisted visibility.
+        for key in PANEL_ORDER:
+            self.panel_visibility_changed.emit(key, self.is_panel_visible(key))
+        self._schedule_save()
+
+    def _on_subwindow_closed(self, key: str) -> None:
+        if self._maximized_key == key:
+            self._maximized_key = None
+        self._apply_layout(self._layout_choice, windows=self._visible_windows())
+        self.panel_visibility_changed.emit(key, False)
+
+    def _on_window_state_changed(self, key: str, old_state, new_state) -> None:
+        window = self._windows.get(key)
+        if window is None:
+            return
+        minimized = Qt.WindowState.WindowMinimized
+        maximized = Qt.WindowState.WindowMaximized
+        if new_state & maximized:
+            self._maximized_key = key
+            QTimer.singleShot(0, lambda panel_key=key: self._restack_panel(panel_key))
+        elif old_state & maximized:
+            if self._maximized_key == key:
+                self._maximized_key = None
+            QTimer.singleShot(0, lambda panel_key=key: self._restack_panel(panel_key))
+        if bool(new_state & minimized) != bool(old_state & minimized):
+            QTimer.singleShot(0, lambda panel_key=key: self._on_minimize_transition(panel_key))
+        if bool(old_state & minimized) and not bool(new_state & minimized):
+            QTimer.singleShot(0, lambda panel_key=key: self.panel_restored.emit(panel_key))
+
+    def _on_minimize_transition(self, key: str) -> None:
+        self.panel_visibility_changed.emit(key, self.is_panel_visible(key))
+        if self._current_maximized_key() is None:
+            self._apply_layout(self._layout_choice, windows=self._visible_windows())
+
+    def _restack_panel(self, key: str) -> None:
+        window = self._windows.get(key)
+        if window is None or window.isHidden() or window.isMinimized():
+            return
+        for other in self._windows.values():
+            if other is not window and not other.isHidden() and not other.isMinimized():
+                other.lower()
+        window.raise_()
+        self.setActiveSubWindow(window)
+
+    def _fit_after_viewport_resize(self) -> None:
+        bounds = self._bounds()
+        for window in self._visible_windows():
+            if window.isMaximized():
+                continue
+            window.setGeometry(self._clamp(window.geometry(), bounds))
+        self._viewport_size = self.viewport().size()
+        self._area_size = self.size()
+        self._schedule_save()
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        old = QSize(self._area_size)
+        super().resizeEvent(event)
+        new = QSize(self.size())
+        if not self._initial_layout_done and self.isVisible():
+            self._queue_initial_layout()
+        elif old.isValid() and old.width() > 0 and old.height() > 0 and new != old:
+            self._resize_timer.start()
+        else:
+            self._area_size = new
+            self._viewport_size = self.viewport().size()
+
+    def eventFilter(self, watched, event):  # noqa: N802 - Qt override
+        if watched in self._windows.values() and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._schedule_save()
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _clamp(rect: QRect, bounds: QRect) -> QRect:
+        width = max(1, min(rect.width(), bounds.width()))
+        height = max(1, min(rect.height(), bounds.height()))
+        return QRect(
+            max(bounds.x(), min(rect.x(), bounds.right()-width+1)),
+            max(bounds.y(), min(rect.y(), bounds.bottom()-height+1)),
+            width, height,
+        )
+
+    def _schedule_save(self, *_args) -> None:
+        self._save_timer.start()
+
+    def save_geometry(self) -> None:
+        try:
+            workspace = load_workspace_layout_settings(self._settings_scope)
+            if not isinstance(workspace, dict):
+                workspace = {}
+            for key, window in self._windows.items():
+                geometry = (
+                    window.normalGeometry()
+                    if (window.isMaximized() or window.isMinimized())
+                    else window.geometry()
+                )
+                workspace[f"{key}_geometry"] = (
+                    list(geometry.getRect()) if not window.isHidden() else None
+                )
+            workspace["panel_visibility"] = {
+                key: self.is_panel_visible(key) for key in self._windows
+            }
+            workspace["layout_choice"] = self._layout_choice
+            workspace["layout_version"] = LAYOUT_VERSION
+            workspace["viewport_size"] = [
+                max(1, self.viewport().width()), max(1, self.viewport().height())
+            ]
+            save_workspace_layout_settings(self._settings_scope, workspace)
+        except Exception:
+            # Layout persistence must never interrupt interaction or shutdown.
+            pass
+
+
+class LayoutPreviewButton(QToolButton):
+    """Compact four-panel schematic for the workspace-layout popup."""
+
+    def __init__(self, mode: str, label: str, parent=None):
+        super().__init__(parent)
+        self.mode = str(mode)
+        self.label = str(label)
+        self._selected = False
+        self.setFixedSize(178, 62)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(self.label)
+
+    def set_selected(self, value: bool) -> None:
+        self._selected = bool(value)
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt override
+        painter = QPainter(self)
+        if not painter.isActive():
+            return
+        palette = self.palette()
+        foreground = palette.color(palette.ColorRole.Text)
+        background = palette.color(palette.ColorRole.Base)
+        border = palette.color(palette.ColorRole.Highlight if self._selected else palette.ColorRole.Mid)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(border, 1.5 if self._selected else 0.8))
+        painter.setBrush(background)
+        painter.drawRoundedRect(1, 1, self.width()-2, self.height()-2, 4, 4)
+
+        x0, y0, width, height, gap = 7, 7, 88, 46, 3
+        tile_fill = QColor(80, 145, 190, 62)
+
+        def tile(x, y, w, h, letter):
+            painter.setPen(QPen(QColor(80, 145, 190, 180), 0.75))
+            painter.setBrush(tile_fill)
+            painter.drawRoundedRect(int(x), int(y), max(1, int(w)), max(1, int(h)), 2, 2)
+            painter.setPen(foreground)
+            painter.drawText(int(x), int(y), max(1, int(w)), max(1, int(h)),
+                             int(Qt.AlignmentFlag.AlignCenter), letter)
+
+        if self.mode == "row":
+            w = (width - 3*gap)/4
+            for i, label in enumerate("ABCD"):
+                tile(x0+i*(w+gap), y0, w, height, label)
+        elif self.mode == "column":
+            h = (height - 3*gap)/4
+            for i, label in enumerate("ABCD"):
+                tile(x0, y0+i*(h+gap), width, h, label)
+        elif self.mode == "focus_3d":
+            left_w = width*0.34-gap/2
+            h = (height-2*gap)/3
+            for i, label in enumerate("ABC"):
+                tile(x0, y0+i*(h+gap), left_w, h, label)
+            tile(x0+left_w+gap, y0, width-left_w-gap, height, "3D")
+        elif self.mode == "focus_a":
+            left_w = width*0.60-gap/2
+            tile(x0, y0, left_w, height, "A")
+            h = (height-2*gap)/3
+            for i, label in enumerate(("B", "C", "D")):
+                tile(x0+left_w+gap, y0+i*(h+gap), width-left_w-gap, h, label)
+        else:  # balanced 2x2 grid
+            w = (width-gap)/2
+            h = (height-gap)/2
+            for i, label in enumerate("ABCD"):
+                tile(x0+(i%2)*(w+gap), y0+(i//2)*(h+gap), w, h, label)
+
+        painter.setPen(foreground)
+        painter.drawText(101, 5, 73, 52,
+                         int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+                         self.label)
+        painter.end()
+
+
+class InstrumentWorkspaceWidget(QWidget):
+    """Toolbar + four independent MDI views; parameter controls live in main window."""
+
+    def __init__(self, geometry, parent=None):
+        super().__init__(parent)
+        self.setObjectName("InstrumentWorkspaceWidget")
+        self._theme = resolve_theme(self)
+        self._view_panels: dict[str, QWidget] = {}
+        self._window_buttons: dict[str, QToolButton] = {}
+        self._layout_previews: dict[str, LayoutPreviewButton] = {}
+
+        # Create the MDI area before wiring toolbar actions to its bound methods.
+        # Accessing self.mdi_area in clicked.connect(...) evaluates the attribute
+        # immediately (unlike the deferred lambda used for panel visibility).
+        self.mdi_area = InstrumentMdiArea(self)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(3)
+
+        toolbar = QWidget(self)
+        toolbar.setObjectName("InstrumentWorkspaceToolbar")
+        row = QHBoxLayout(toolbar)
+        row.setContentsMargins(3, 1, 3, 1)
+        row.setSpacing(3)
+
+        for key, label, tooltip in (
+            ("a", "A", "Показать или скрыть боковой вид X–Z"),
+            ("b", "B", "Показать или скрыть вид по оси пучка Y–Z"),
+            ("c", "C", "Показать или скрыть вид сверху X–Y"),
+            ("d", "3D", "Показать или скрыть интерактивную трёхмерную сцену"),
+        ):
+            button = QToolButton(toolbar)
+            button.setText(label)
+            button.setCheckable(True)
+            button.setChecked(True)
+            button.setAutoRaise(True)
+            button.setFixedHeight(25)
+            button.setToolTip(tooltip)
+            button.toggled.connect(lambda visible, panel_key=key: self.mdi_area.show_panel(panel_key, visible))
+            row.addWidget(button)
+            self._window_buttons[key] = button
+
+        self.layout_button = QToolButton(toolbar)
+        self.layout_button.setText("Схема ▦")
+        self.layout_button.setToolTip("Выбрать схему расположения четырёх окон")
+        self.layout_button.setAutoRaise(True)
+        self.layout_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.layout_menu = QMenu(self.layout_button)
+        self.layout_button.setMenu(self.layout_menu)
+        row.addWidget(self.layout_button)
+
+        self.arrange_button = QToolButton(toolbar)
+        self.arrange_button.setText("Выровнять")
+        self.arrange_button.setAutoRaise(True)
+        self.arrange_button.setToolTip("Расположить видимые окна по выбранной схеме")
+        self.arrange_button.clicked.connect(self.mdi_arrange)
+        row.addWidget(self.arrange_button)
+
+        self.maximize_button = QToolButton(toolbar)
+        self.maximize_button.setText("Макс.")
+        self.maximize_button.setAutoRaise(True)
+        self.maximize_button.setToolTip("Развернуть активный вид на всю рабочую область")
+        self.maximize_button.clicked.connect(self.mdi_area.maximize_active)
+        row.addWidget(self.maximize_button)
+
+        self.restore_button = QToolButton(toolbar)
+        self.restore_button.setText("Восст.")
+        self.restore_button.setAutoRaise(True)
+        self.restore_button.setToolTip("Восстановить обычный размер активного окна")
+        self.restore_button.clicked.connect(self.mdi_area.restore_active)
+        row.addWidget(self.restore_button)
+
+        self.windows_button = QToolButton(toolbar)
+        self.windows_button.setText("Окна ▾")
+        self.windows_button.setAutoRaise(True)
+        self.windows_menu = QMenu(self.windows_button)
+        self.windows_button.setMenu(self.windows_menu)
+        self.windows_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.windows_button.setToolTip(
+            "Показать/скрыть окна, свернуть, восстановить, развернуть активный вид или разложить каскадом. "
+            "Окна перемещаются внутри правой рабочей области."
+        )
+        row.addWidget(self.windows_button)
+        row.addStretch(1)
+
+        from PyQt6.QtWidgets import QWidgetAction
+        for mode, label in (
+            ("grid", "2 × 2 · все виды"),
+            ("focus_3d", "3D крупно · A/B/C слева"),
+            ("focus_a", "Вид A крупно · остальные справа"),
+            ("row", "Все окна в один ряд"),
+            ("column", "Все окна в один столбец"),
+        ):
+            preview = LayoutPreviewButton(mode, label, self.layout_menu)
+            action = QWidgetAction(self.layout_menu)
+            action.setDefaultWidget(preview)
+            self.layout_menu.addAction(action)
+            preview.clicked.connect(lambda _checked=False, choice=mode: self.choose_layout(choice))
+            self._layout_previews[mode] = preview
+
+        root.addWidget(toolbar)
+        root.addWidget(self.mdi_area, 1)
+        self._create_view_panels(geometry)
+        self._create_windows_menu()
+
+        self.mdi_area.panel_visibility_changed.connect(self._sync_window_button)
+        self.mdi_area.layout_choice_changed.connect(self._sync_layout_previews)
+        self._style_toolbar()
+        self._sync_layout_previews(self.mdi_area.layout_choice)
+
+    def _create_view_panels(self, geometry) -> None:
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+        from PyQt6.QtWidgets import QSizePolicy, QVBoxLayout
+        from .plotting import make_panel_figure
+
+        specs = (("a", "A · ВИД СБОКУ"), ("b", "B · ПО ОСИ ПУЧКА"),
+                 ("c", "C · ВИД СВЕРХУ"), ("d", "D · ИНТЕРАКТИВНАЯ 3D-СЦЕНА"))
+        for key, title in specs:
+            panel = QWidget(self.mdi_area)
+            panel.setObjectName(f"instrumentViewPanel_{key}")
+            layout = QVBoxLayout(panel)
+            layout.setContentsMargins(3, 2, 3, 2)
+            layout.setSpacing(1)
+            figure = make_panel_figure(geometry, key)
+            canvas = FigureCanvasQTAgg(figure)
+            canvas.setObjectName(f"instrumentCanvas_{key}")
+            canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            nav = NavigationToolbar2QT(canvas, panel)
+            nav.setObjectName(f"instrumentNavigationToolbar_{key}")
+            nav.setMaximumHeight(24)
+            nav.setIconSize(QSize(14, 14))
+            nav.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            nav.setMovable(False)
+            nav.setFloatable(False)
+            layout.addWidget(nav)
+            layout.addWidget(canvas, 1)
+            panel.figure = figure
+            panel.canvas = canvas
+            panel.navigation_toolbar = nav
+            panel.panel_title = title
+            panel.setMinimumSize(200, 145)
+            self._view_panels[key] = panel
+            self.mdi_area.add_panel(key, panel, title=title, initial_visible=True)
+
+    def _create_windows_menu(self) -> None:
+        self.windows_menu.clear()
+        actions = (
+            ("Показать все окна", self.mdi_area.show_all),
+            ("Скрыть все окна", self.mdi_area.hide_all),
+            ("Свернуть все окна", self.mdi_area.minimize_all),
+            ("Восстановить все окна и выровнять", self.mdi_area.restore_all),
+            ("Развернуть активное окно", self.mdi_area.maximize_active),
+            ("Восстановить активное окно", self.mdi_area.restore_active),
+            ("Разложить каскадом", self.mdi_area.cascade),
+        )
+        for text, callback in actions:
+            action = QAction(text, self.windows_menu)
+            action.triggered.connect(lambda _checked=False, slot=callback: slot())
+            self.windows_menu.addAction(action)
+
+    def choose_layout(self, mode: str) -> None:
+        self.mdi_area.set_layout_choice(mode)
+        self._sync_layout_previews(mode)
+        self.layout_menu.close()
+
+    def mdi_arrange(self) -> None:
+        self.mdi_area.arrange()
+
+    def update_geometry(self, geometry) -> None:
+        from .plotting import (
+            apply_panel_view_limits, capture_panel_view_limits, make_panel_figure,
+            panel_view_was_adjusted,
+        )
+
+        prepared = {}
+        # Build every figure first. If one renderer raises, the visible workspace
+        # remains a coherent set of the previous four views rather than a mix.
+        for key, panel in self._view_panels.items():
+            old_figure = panel.figure
+            camera = None
+            saved_view_limits = None
+            if old_figure.axes:
+                old_ax = old_figure.axes[0]
+                old_limits = capture_panel_view_limits(old_ax, key)
+                old_defaults = getattr(old_ax, "_instrument_default_view_limits", None)
+                if panel_view_was_adjusted(old_limits, old_defaults):
+                    saved_view_limits = old_limits
+                if key == "d":
+                    camera = (
+                        float(old_ax.elev), float(old_ax.azim),
+                        float(getattr(old_ax, "roll", 0.0)),
+                    )
+
+            new_figure = make_panel_figure(geometry, key)
+            if new_figure.axes and key == "d" and camera is not None:
+                new_ax = new_figure.axes[0]
+                try:
+                    new_ax.view_init(elev=camera[0], azim=camera[1], roll=camera[2])
+                except TypeError:
+                    new_ax.view_init(elev=camera[0], azim=camera[1])
+            prepared[key] = (panel, old_figure, new_figure, saved_view_limits)
+
+        for panel, old_figure, new_figure, _saved_view_limits in prepared.values():
+            panel.canvas.figure = new_figure
+            new_figure.set_canvas(panel.canvas)
+            panel.figure = new_figure
+
+        for key, (panel, old_figure, new_figure, saved_view_limits) in prepared.items():
+            # Rebind navigation history to the replacement Axes. The first
+            # entry is the new automatic view (Home); the optional second entry
+            # is the user's preserved pan/zoom, so Back/Home remain meaningful.
+            panel.navigation_toolbar.update()
+            panel.navigation_toolbar.push_current()
+            if saved_view_limits is not None:
+                apply_panel_view_limits(new_figure.axes[0], key, saved_view_limits)
+                panel.navigation_toolbar.push_current()
+            panel.canvas.draw_idle()
+            old_figure.clear()
+
+    def export_composite(self, geometry, path) -> None:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from .plotting import make_figure
+        figure = make_figure(geometry)
+        FigureCanvasAgg(figure)
+        figure.savefig(path, dpi=180, facecolor="white")
+        figure.clear()
+
+    def _sync_window_button(self, key: str, visible: bool) -> None:
+        button = self._window_buttons.get(key)
+        if button is not None:
+            button.blockSignals(True)
+            button.setChecked(bool(visible))
+            button.blockSignals(False)
+
+    def _sync_layout_previews(self, mode: str) -> None:
+        for key, preview in self._layout_previews.items():
+            preview.set_selected(key == mode)
+
+    def _style_toolbar(self) -> None:
+        colors = theme_colors(self._theme)
+        self.setStyleSheet(
+            f"QWidget#InstrumentWorkspaceWidget{{background:{colors['window']};}}"
+            f"QWidget#InstrumentWorkspaceToolbar QToolButton{{color:{colors['text']};"
+            f"background:transparent;border:1px solid transparent;border-radius:3px;"
+            f"padding:2px 6px;font-size:10px;}}"
+            f"QWidget#InstrumentWorkspaceToolbar QToolButton:hover{{background:{colors['hover']};"
+            f"border-color:{colors['border']};}}"
+            f"QWidget#InstrumentWorkspaceToolbar QToolButton:checked{{background:{colors['button']};"
+            f"border-color:{colors['border']};}}"
+            f"QMdiSubWindow{{background:{colors['window']};border:2px solid {colors['border']};"
+            f"border-radius:2px;}}"
+            f"QMdiSubWindow:hover{{border-color:{colors['highlight']};}}"
+        )
+        self.mdi_area.setBackground(self.palette().window())
+
+    def apply_theme(self, theme: str | None = None) -> None:
+        self._theme = str(theme or resolve_theme(self))
+        self._style_toolbar()
