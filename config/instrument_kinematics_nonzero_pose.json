@@ -1,0 +1,20 @@
+{
+  "ring_to_sample_mm": 120.0,
+  "psi_axis_height_mm": 75.0,
+  "ring_radius_mm": 75.0,
+  "psi_bearing_deg": 32.0,
+  "omega_eccentricity_x_mm": 2.0,
+  "omega_eccentricity_y_mm": -1.2,
+  "omega_stage_radius_mm": 96.0,
+  "omega_stage_height_mm": 42.0,
+  "omega_deg": 37.0,
+  "psi_deg": 24.0,
+  "ring_radial_width_mm": 4.0,
+  "ring_axial_thickness_mm": 5.0,
+  "table_width_mm": 18.0,
+  "table_thickness_mm": 3.0,
+  "specimen_x_mm": 8.0,
+  "specimen_y_mm": 8.0,
+  "specimen_z_mm": 20.0,
+  "omega_stage_top_clearance_mm": 0.0
+}
