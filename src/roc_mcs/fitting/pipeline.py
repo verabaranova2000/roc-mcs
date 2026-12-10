@@ -14,7 +14,7 @@ from roc_mcs.gui.resource_monitor.activity import tracked_activity
 @tracked_activity(lambda *args, **kwargs: f"{str(kwargs.get('backend', 'jax')).upper()} · подгонка всех пикселей")
 def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=None, allow_center_shift=True,
              center_window=40.0, add_background=True, noise_sigma=None, B=128, solver_config=None,
-             progress=False, metadata=None, progress_callback=None):
+             progress=False, metadata=None, progress_callback=None, compute_center_uncertainty=False):
     """Фитирует все пиксели и возвращает общий FitScanResult для JAX или LMFit."""
     def report_progress(label, current=None, total=None) -> None:
         if progress_callback is None:
@@ -35,6 +35,8 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
     backend = str(backend).lower()
     if backend not in {"jax", "lmfit"}:
         raise ValueError("backend должен быть 'jax' или 'lmfit'")
+    # LMFit всегда пытается получить covariance/Parameter.stderr; опция относится только к JAX.
+    compute_center_uncertainty = True if backend == "lmfit" else bool(compute_center_uncertainty)
     ny, nx, _ = data_yxt.shape
     if "theta0" not in spec.param_names:
         raise ValueError(f"Модель {spec.name!r} должна содержать центральный параметр 'theta0'")
@@ -72,7 +74,8 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
         raw = fit_jax(data_yxt, theta, source_catalog, spec, valid_mask=fit_mask, B=B,
                       solver_config=solver_cfg, allow_center_shift=allow_center_shift,
                       center_window=center_window, add_background=add_background, progress=progress,
-                      prepared_fit=prepared, progress_callback=report_progress)
+                      prepared_fit=prepared, progress_callback=report_progress,
+                      compute_center_uncertainty=compute_center_uncertainty)
         report_progress("Формирование карт и метрик Fit", None, None)
         decoded = _decode_jax_results(raw, data_yxt, theta, source_catalog, spec, prepared_fit=prepared,
                                       add_background=add_background, valid_mask=fit_mask, noise_sigma=noise_sigma)
@@ -103,7 +106,8 @@ def fit_scan(data_yxt, theta, peak_catalog, spec, *, backend="jax", valid_mask=N
     fit_config = {"allow_center_shift": bool(allow_center_shift), "center_window": float(center_window),
                   "add_background": bool(add_background), "noise_sigma": noise_sigma,
                   "valid_mask_shape": None if input_valid_mask is None else tuple(input_valid_mask.shape),
-                  "batch_size": int(B) if backend == "jax" else None, **solver_cfg}
+                  "batch_size": int(B) if backend == "jax" else None,
+                  "compute_center_uncertainty": bool(compute_center_uncertainty), **solver_cfg}
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_id = f"{spec.name}_{backend}_{stamp}"
     return FitScanResult(

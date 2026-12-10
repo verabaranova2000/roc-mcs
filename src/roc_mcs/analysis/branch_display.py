@@ -27,6 +27,7 @@ _PARAMETER_INFO: dict[str, tuple[str, str]] = {
     # Keep units explicit in the map menu/colorbar instead of using a bare θ.
     "theta": ("Положение центра θ", "″"),
     "theta0": ("Положение центра θ₀", "″"),
+    "theta_se_arcsec": ("Стандартная ошибка центра θ₀", "″"),
     "theta_fit": ("Fitted-центр θ", "″"),
     "center_theta": ("Центр θ", "″"),
     "theta_detected": ("Обнаруженный центр θ", "″"),
@@ -300,6 +301,7 @@ def fitted_branch_parameter_columns() -> tuple[str, ...]:
         "x", "y", "component_id", "peak_id", "pixel_id", "n_components",
         "model", "fit_success", "prominence", "height",
         "theta0", "theta_fit", "center_theta", "theta", "theta_detected",
+        "theta_se_arcsec", "theta_se_status", "theta_se_method", "theta_se_dof", "theta_se_condition",
         *model_columns,
     )))
 

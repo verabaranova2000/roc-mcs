@@ -73,8 +73,9 @@ def test_spatial_pooling_form_is_compact_icon_only_and_restores_canonical_layout
 
 def test_tree_wheel_is_captured_at_inner_scroll_limits_and_bubbles_only_without_range():
     source = GRAPH.read_text(encoding="utf-8")
-    start = source.index("    def wheelEvent(self, event) -> None:")
-    wheel = source[start:]
+    graph_view = source[source.index("class ProcessingGraphView"):]
+    start = graph_view.index("    def wheelEvent(self, event) -> None:")
+    wheel = graph_view[start:]
     assert "if self._vertical_scroll_enabled:" in wheel
     assert "has_internal_range = bar.maximum() > bar.minimum()" in wheel
     assert "if has_internal_range:" in wheel
@@ -176,16 +177,16 @@ def test_embedded_restore_action_is_an_icon_toolbutton_in_the_left_toolbar():
     ET.parse(icon)
 
 
-def test_determinate_progress_is_painted_as_a_continuous_fraction():
+def test_progress_bar_uses_native_qt_painting_without_reentrant_qpainter():
     source = WORKBENCH.read_text(encoding="utf-8")
     start = source.index("class _WorkflowProgressBar(QProgressBar):")
     end = source.index("\n\nclass _PopupDragTitle", start)
     progress = source[start:end]
 
-    assert "if minimum == 0 and maximum == 0:" in progress
-    assert "super().paintEvent(event)" in progress
-    assert "QPainter(self)" in progress
-    assert "fraction = (float(self.value()) - minimum) / float(span)" in progress
-    assert "fill_width = int(round(rect.width() * fraction))" in progress
-    assert "painter.drawRoundedRect(filled_rect, radius, radius)" in progress
+    # QProgressBar owns its paint lifecycle. A custom QPainter(self) here can
+    # re-enter QWidget painting; determinate stability belongs in state updates.
+    assert "def paintEvent(" not in progress
+    assert "QPainter" not in progress
     assert "self.progress = _WorkflowProgressBar()" in source
+    assert 'QProgressBar#workflowProgressBar::chunk' in source
+    assert 'self.progress.setTextVisible(False)' in source

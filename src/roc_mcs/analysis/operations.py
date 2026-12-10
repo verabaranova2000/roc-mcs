@@ -900,6 +900,14 @@ def _validate_fit(parameters: Mapping[str, Any]) -> dict[str, Any]:
     solver_max_iter = _integer_parameter(parameters, "solver_max_iter", 200) if backend == "jax" else None
     if solver_max_iter is not None and solver_max_iter < 1:
         raise ValueError("solver_max_iter должен быть >= 1")
+    requested_uncertainty = parameters.get("compute_center_uncertainty", False)
+    if backend == "jax":
+        if not isinstance(requested_uncertainty, (bool, np.bool_)):
+            raise ValueError("compute_center_uncertainty должен быть bool")
+        compute_center_uncertainty = bool(requested_uncertainty)
+    else:
+        # LMFit всегда пытается оценить covariance. Пользовательская галочка его не выключает.
+        compute_center_uncertainty = True
     return {
         "model": model,
         "backend": backend,
@@ -909,6 +917,7 @@ def _validate_fit(parameters: Mapping[str, Any]) -> dict[str, Any]:
         "add_background": bool(parameters.get("add_background", True)),
         "batch_size": batch_size,
         "solver_max_iter": solver_max_iter,
+        "compute_center_uncertainty": compute_center_uncertainty,
     }
 
 
@@ -974,6 +983,7 @@ def _run_fit(
             {"max_iter": parameters["solver_max_iter"]}
             if parameters["solver_max_iter"] is not None else None
         ),
+        compute_center_uncertainty=parameters["compute_center_uncertainty"],
         progress=False,
         metadata={"workflow_operation": "fit.scan", "grid_id": scan.metadata["grid_id"]},
         progress_callback=progress_callback,
@@ -1005,7 +1015,32 @@ def _run_fit(
         "fitted_peak_catalog": result.fitted_peak_catalog,
         "pixel_fit_catalog": result.pixel_fit_catalog,
     }
+    fitted_catalog = result.fitted_peak_catalog
+    se_status_counts = (
+        fitted_catalog["theta_se_status"].astype(str).value_counts(dropna=False).to_dict()
+        if "theta_se_status" in fitted_catalog else {}
+    )
+    method_values = (
+        fitted_catalog["theta_se_method"].dropna().astype(str).unique()
+        if "theta_se_method" in fitted_catalog else ()
+    )
+    se_methods = sorted(value for value in method_values if value and value != "not_computed")
+    se_available = int(
+        fitted_catalog["theta_se_status"].astype(str).eq("available").sum()
+    ) if "theta_se_status" in fitted_catalog else 0
+    center_uncertainty_metadata = {
+        "schema": "theta_se_arcsec_v1",
+        "enabled": bool(result.fit_config.get("compute_center_uncertainty", False)),
+        "unit": "arcsec",
+        "backend": result.backend,
+        "policy": "always_attempted" if result.backend == "lmfit" else "user_selectable",
+        "methods": se_methods,
+        "n_centers": int(len(fitted_catalog)),
+        "n_available": se_available,
+        "status_counts": {str(k): int(v) for k, v in se_status_counts.items()},
+    }
     metadata = {
+        "center_uncertainty": center_uncertainty_metadata,
         "grid_id": scan.metadata["grid_id"],
         **_theta_axis_sampling_metadata(np.asarray(scan.arrays["theta"], dtype=np.float64)),
         "theta_unit": "arcsec",

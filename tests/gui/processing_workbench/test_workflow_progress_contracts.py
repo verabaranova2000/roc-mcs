@@ -34,11 +34,15 @@ def test_indeterminate_mode_is_used_only_when_no_total_is_known():
     assert "self.progress.setRange(0, 100)" in method
     assert "else:" in method
     assert "self.progress.setRange(0, 0)" in method
-    assert "Never manufacture a percentage" in method
+    assert "Неопределённый режим включается только при реальном переходе" in method
     assert 'QProgressBar#workflowProgressBar::chunk' in source
     assert "class _WorkflowProgressBar(QProgressBar):" in source
-    assert "painter.drawRoundedRect(filled_rect, radius, radius)" in source
-    assert "if minimum == 0 and maximum == 0:" in source
+    progress_start = source.index("class _WorkflowProgressBar(QProgressBar):")
+    progress_end = source.index("\n\nclass _PopupDragTitle", progress_start)
+    progress_class = source[progress_start:progress_end]
+    assert "def paintEvent(" not in progress_class
+    assert "QPainter" not in progress_class
+    assert "self.progress = _WorkflowProgressBar()" in source
 
 
 def test_executor_and_registry_report_phase_names_without_inventing_totals():
@@ -70,14 +74,20 @@ def test_spike_detection_reports_validation_blocks_and_completed_iterations_safe
     assert "UI telemetry and must never affect" in spikes
 
 
-def test_both_fit_backends_report_completed_pixels_not_solver_iterations():
+def test_both_fit_backends_report_completed_pixels_and_jax_keeps_one_stable_phase():
     pipeline = FIT_PIPELINE.read_text(encoding="utf-8")
     jax = JAX.read_text(encoding="utf-8")
     lmfit = LMFIT.read_text(encoding="utf-8")
     assert "progress_callback=report_progress" in pipeline
     assert "total_pixels = sum(len(group.pixel_id) for group in prepared.groups.values())" in jax
-    assert '"JAX · подгонка пикселей"' in jax
-    assert "processed_pixels,\n                        total_pixels" in jax
+    assert '"JAX · подгонка + оценка ошибок θ₀"' in jax
+    assert 'report(progress_label, 0)' in jax
+    assert 'report(progress_label, processed_pixels)' in jax
+    assert 'report("JAX · оценка ошибок центров θ₀"' not in jax
+    assert 'report("JAX · подгонка пикселей"' not in jax
+    assert "processed_pixels += int(n_actual)" in jax
+    assert "_make_jax_center_uncertainty_estimator" in jax
+    assert "defer_center_uncertainty=bool(compute_center_uncertainty)" in jax
     assert "total_pixels = sum(len(group.pixel_id) for group in prepared_fit.groups.values())" in lmfit
     assert '"LMFit · подгонка пикселей"' in lmfit
     assert "processed_pixels,\n                                total_pixels" in lmfit

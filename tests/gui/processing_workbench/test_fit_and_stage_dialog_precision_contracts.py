@@ -31,10 +31,11 @@ def test_stage_dialogs_have_one_quiet_info_button_one_icon_run_action_and_no_can
     assert 'info_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)' in opener
     assert 'info_button.setAutoRaise(False)' in opener
     assert 'info_button.setFixedSize(20, 20)' in opener
-    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover' in opener
-    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:pressed' in opener
-    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:focus' in opener
-    assert 'background:transparent; border-color:transparent; outline:0;' in opener
+    stage_style = (ROOT / "src/roc_mcs/gui/processing_workbench/stage_popup_style.py").read_text(encoding="utf-8")
+    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:hover' in stage_style
+    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:pressed' in stage_style
+    assert 'QFrame#processingStagePopup QToolButton#processingStageInfoButton:focus' in stage_style
+    assert 'background: transparent;' in stage_style and 'border-color: transparent;' in stage_style and 'outline: 0;' in stage_style
     assert 'ICON_DIR / "info_circle_icon.svg"' in opener
 
     assert 'run_button = QToolButton(popup)' in opener
@@ -143,3 +144,89 @@ def test_raw_map_without_scalar_or_mask_keeps_detector_geometry_and_axes():
     assert 'scan_view.shape_yx' in refresh
     assert 'self.map_widget.draw_mask_only_background(' in refresh
     assert 'self._draw_pinned_rois()' in refresh
+
+
+def test_center_uncertainty_checkbox_is_backend_truthful_and_persisted():
+    fit_form = _method(WORKBENCH, "ProcessingWorkbenchWidget", "_build_fit_form")
+    controls = _method(WORKBENCH, "ProcessingWorkbenchWidget", "_update_fit_backend_controls")
+    params = _method(WORKBENCH, "ProcessingWorkbenchWidget", "_form_parameters")
+
+    assert 'center_uncertainty = QCheckBox("Оценивать ошибки центров θ₀")' in fit_form
+    assert 'center_uncertainty.setChecked(True)' in fit_form
+    assert 'compute_center_uncertainty=center_uncertainty' in fit_form
+    assert 'self._fit_uncertainty_jax_preference = bool(checked)' in _method(
+        WORKBENCH, "ProcessingWorkbenchWidget", "_remember_jax_uncertainty_preference"
+    )
+    assert 'checkbox.setEnabled(True)' in controls
+    assert 'checkbox.setChecked(bool(self._fit_uncertainty_jax_preference))' in controls
+    assert 'LMFit: оценка ошибок включена' in controls
+    assert 'checkbox.setChecked(True)' in controls
+    assert 'checkbox.setEnabled(False)' in controls
+    assert 'calc_covar=True, scale_covar=True' in controls
+    assert 'compute_center_uncertainty' in params
+    assert 'True if form["backend"].currentData() == "lmfit"' in params
+
+
+def test_jax_progress_is_one_monotonic_end_to_end_phase():
+    jax_path = ROOT / "src/roc_mcs/fitting/backends/jax_backend.py"
+    jax = jax_path.read_text(encoding="utf-8")
+    fit_jax = jax[jax.index("def fit_jax("):jax.index("# --------- Нормализация результатов JAX")]
+    assert '"JAX · подгонка + оценка ошибок θ₀"' in fit_jax
+    assert 'report(progress_label, 0)' in fit_jax
+    assert 'report(progress_label, processed_pixels)' in fit_jax
+    assert fit_jax.index('se_out = uncertainty_estimators[K](') < fit_jax.index('report(progress_label, processed_pixels)')
+    assert 'se_out["theta_se_arcsec"].block_until_ready()' in fit_jax
+    assert 'compute_center_uncertainty=False' in fit_jax
+
+
+def test_node_details_are_explicit_contextual_and_copyable_without_hover_popup():
+    graph = (ROOT / "src/roc_mcs/gui/processing_workbench/graph_canvas.py").read_text(encoding="utf-8")
+    popup = graph[graph.index("class _NodeDetailsPopup"):graph.index("class _WorkflowNodeItem")]
+    item = graph[graph.index("class _WorkflowNodeItem"):graph.index("class ProcessingGraphView")]
+    view = graph[graph.index("class ProcessingGraphView"):]
+    assert 'self.setToolTip("")' in graph
+    assert 'self.id_edit.setReadOnly(True)' in popup
+    assert 'TextSelectableByMouse' in popup
+    assert 'self.copy_button.clicked.connect(self._copy_id)' in popup
+    assert 'QApplication.clipboard().setText(self.id_edit.text())' in popup
+    assert 'self.copy_button.setAccessibleName("Скопировать полный ID узла")' in popup
+    assert 'QToolButton' in popup and 'QStyle.StandardPixmap.SP_TitleBarCloseButton' in popup
+    assert 'def _details_rect(self)' in item
+    assert 'self.details_requested.emit(self.node, self.input_descriptions)' in item
+    assert 'event.button() == Qt.MouseButton.RightButton' in item
+    hover = item[item.index('    def hoverEnterEvent'):item.index('    def mousePressEvent')]
+    assert 'details_requested.emit' not in hover
+    assert 'self._details_popup.raise_()' in view
+    assert 'def _adaptive_popup_rect(' in view
+    assert 'event.type() == QEvent.Type.MouseButtonPress' in view
+    assert 'event.key() == Qt.Key.Key_Escape' in view
+    assert '_details_hide_timer' not in view
+
+
+
+def test_node_details_popup_is_compact_avoids_other_nodes_and_traps_inner_wheel():
+    graph = (ROOT / "src/roc_mcs/gui/processing_workbench/graph_canvas.py").read_text(encoding="utf-8")
+    text_edit = graph[graph.index("class _NodeDetailsTextEdit"):graph.index("class _NodeDetailsPopup")]
+    popup = graph[graph.index("class _NodeDetailsPopup"):graph.index("class _WorkflowNodeItem")]
+    view = graph[graph.index("class ProcessingGraphView"):]
+    placement = view[view.index("    def _show_node_details"):view.index("    def _hide_node_details")]
+
+    # Внутренняя область сначала выполняет собственную прокрутку, но всегда
+    # принимает событие, в том числе у верхней/нижней границы текста.
+    assert "super().wheelEvent(event)" in text_edit
+    assert text_edit.index("super().wheelEvent(event)") < text_edit.index("event.accept()")
+    assert "event.ignore()" not in text_edit
+    assert "def wheelEvent(self, event)" in popup
+    assert "event.accept()" in popup
+
+    # Размер карточки адаптируется к viewport и ограничен, чтобы не заслонять DAG.
+    assert "max(260, int(viewport_rect.width() * 0.76))" in placement
+    assert "max(190, int(viewport_rect.height() * 0.72))" in placement
+    assert "obstacle_rects = []" in placement
+    assert "if other_rect.intersects(viewport_rect):" in placement
+    assert "tuple(obstacle_rects)" in placement
+
+    # Выбор позиции учитывает выбранный узел и все остальные видимые узлы.
+    assert "selected_overlap * 8 + total_overlap" in view
+    assert "covered_nodes" in view
+    assert "return min(candidates, key=score)" in view

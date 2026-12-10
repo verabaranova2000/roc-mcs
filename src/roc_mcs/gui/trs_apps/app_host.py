@@ -43,6 +43,10 @@ class TRSAppsWindow(QtWidgets.QMainWindow):
         for pane in (self.pane_a, self.pane_b): pane.activated.connect(self._activate_pane); pane.closeRequested.connect(self._close_tab)
         self.rail.appRequested.connect(self.open_app); self._apply_theme(); self._fit_window()
         if app is not None: app.focusChanged.connect(self._on_focus_changed); app.installEventFilter(self)
+        
+        from .qt_restore_probe import install_qt_restore_probe
+        self._qt_restore_probe = install_qt_restore_probe(self)
+        
         self.status_label.setText("Готово · выберите приложение слева")
 
     def _configure_app_from_settings(self, settings: dict) -> None:

@@ -93,6 +93,30 @@ def _make_lmfit_peak_records(result, group, spec: ModelSpec, row: int):
             param = result.params[f"{prefix}{name}"]
             row_out[name] = float(param.value)
             row_out[f"{name}_error"] = np.nan if param.stderr is None else float(param.stderr)
+        center_param = result.params[f"{prefix}theta0"]
+        center_value = float(center_param.value)
+        se_value = np.nan if center_param.stderr is None else float(center_param.stderr)
+        lower, upper = float(center_param.min), float(center_param.max)
+        at_lower = np.isfinite(lower) and abs(center_value - lower) <= 1e-10 * max(1.0, abs(lower))
+        at_upper = np.isfinite(upper) and abs(center_value - upper) <= 1e-10 * max(1.0, abs(upper))
+        if not bool(center_param.vary):
+            se_status = "center_fixed"
+        elif at_lower or at_upper:
+            se_status = "center_on_bound"
+        elif not bool(getattr(result, "errorbars", False)) or getattr(result, "covar", None) is None:
+            se_status = "covariance_unavailable"
+        elif np.isfinite(se_value) and se_value > 0.0:
+            se_status = "available"
+        else:
+            se_status = "nonpositive_or_nonfinite_stderr"
+        row_out.update({
+            "theta0_error": se_value,
+            "theta_se_arcsec": se_value,
+            "theta_se_status": se_status,
+            "theta_se_method": "lmfit_scaled_covariance",
+            "theta_se_dof": float(getattr(result, "nfree", np.nan)),
+            "theta_se_condition": np.nan,
+        })
         row_out["theta"] = float(row_out["theta0"])
         row_out["delta_theta"] = row_out["theta"] - row_out["theta_detected"]
         records.append(row_out)
@@ -138,7 +162,10 @@ def _fit_lmfit_one(
     theta_fit = theta[valid]
     intensity_fit = intensity[valid]
     params = _make_lmfit_params(template=template, group=group, active_names=prepared_fit.active_names, row=row, add_background=add_background)
-    result = model.fit(intensity_fit, params=params, theta=theta_fit, method="least_squares")
+    result = model.fit(
+        intensity_fit, params=params, theta=theta_fit, method="least_squares",
+        scale_covar=True, calc_covar=True,
+    )
     diagnostics, residual = _summarize_fit(result=result, intensity_fit=intensity_fit, noise_sigma=noise_sigma)
     return result, valid, residual, diagnostics
 

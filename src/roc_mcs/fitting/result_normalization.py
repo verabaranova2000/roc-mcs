@@ -103,22 +103,38 @@ def build_fitted_peak_catalog(peak_catalog, fitted_params, Nx, spec):
         else:
             source = source.rename(columns={"theta": "theta_detected"})
     fit = pd.DataFrame(fitted_params).copy()
-    required = ["peak_id", *param_names, *(f"{name}_error" for name in param_names)]
+    uncertainty_columns = (
+        "theta_se_arcsec", "theta_se_status", "theta_se_method",
+        "theta_se_dof", "theta_se_condition",
+    )
+    required = ["peak_id", *param_names, *(f"{name}_error" for name in param_names), *uncertainty_columns]
     for name in required:
         if name not in fit.columns:
-            fit[name] = np.nan if name != "peak_id" else pd.Series(dtype=np.int64)
+            if name == "peak_id":
+                fit[name] = pd.Series(dtype=np.int64)
+            elif name == "theta_se_status" or name == "theta_se_method":
+                fit[name] = "not_computed"
+            else:
+                fit[name] = np.nan
+    # Единственный legacy-источник — реальный Parameter.stderr центра; он не подменяется RMCE/FWHM.
+    if "theta_se_arcsec" not in pd.DataFrame(fitted_params).columns and "theta0_error" in fit.columns:
+        legacy = pd.to_numeric(fit["theta0_error"], errors="coerce")
+        finite_legacy = np.isfinite(legacy.to_numpy(float)) & (legacy.to_numpy(float) > 0.0)
+        fit.loc[finite_legacy, "theta_se_arcsec"] = legacy.loc[finite_legacy]
+        fit.loc[finite_legacy, "theta_se_status"] = "legacy_theta0_error"
+        fit.loc[finite_legacy, "theta_se_method"] = "legacy_theta0_error"
     fit = fit[required]
     if not fit.empty and fit["peak_id"].duplicated().any():
         duplicates = fit.loc[fit["peak_id"].duplicated(), "peak_id"].tolist()
         raise ValueError(f"В результатах подгонки повторяются peak_id: {duplicates[:5]}")
-    metadata_cols = [c for c in source.columns if c not in set(param_names) | {f"{n}_error" for n in param_names} | {"theta", "delta_theta", "model", "fit_success"}]
+    metadata_cols = [c for c in source.columns if c not in set(param_names) | {f"{n}_error" for n in param_names} | set(uncertainty_columns) | {"theta", "delta_theta", "model", "fit_success"}]
     source = source[metadata_cols]
     out = source.merge(fit, on="peak_id", how="inner", validate="one_to_one")
     out["theta"] = pd.to_numeric(out[center_name], errors="coerce")
     out["delta_theta"] = out["theta"] - pd.to_numeric(out["theta_detected"], errors="coerce")
     out["model"] = str(spec.name)
     out["fit_success"] = True
-    columns = [*metadata_cols, *param_names, *(f"{n}_error" for n in param_names), "theta", "delta_theta", "model", "fit_success"]
+    columns = [*metadata_cols, *param_names, *(f"{n}_error" for n in param_names), *uncertainty_columns, "theta", "delta_theta", "model", "fit_success"]
     out = out.reindex(columns=list(dict.fromkeys(columns)))
     if not out.empty:
         sort_cols = [c for c in ("y", "x", "component_id") if c in out.columns]

@@ -129,6 +129,7 @@ def make_jax_lm_solver_v4(
     jacobian_mode="auto",
     compute_center_uncertainty=False,
     uncertainty_rcond=1e-12,
+    defer_center_uncertainty=False,
 ):
     """
     Batch LM/GN; auto использует аналитический JAX-Jacobian, если он зарегистрирован.
@@ -341,10 +342,15 @@ def make_jax_lm_solver_v4(
             "lambda": lam,
         }
         if compute_center_uncertainty:
-            result.update(_jax_center_uncertainty(
-                A=A, g=g, x=x, lb=lb, ub=ub, cost=cost, valid=valid, success=success,
-                center_indices=center_indices, bound_tol=bound_tol, rcond=float(uncertainty_rcond),
-            ))
+            if defer_center_uncertainty:
+                # Передаём финальную нормальную матрицу post-fit этапу без повторного Jacobian.
+                result["_center_normal_matrix"] = A
+                result["_center_gradient"] = g
+            else:
+                result.update(_jax_center_uncertainty(
+                    A=A, g=g, x=x, lb=lb, ub=ub, cost=cost, valid=valid, success=success,
+                    center_indices=center_indices, bound_tol=bound_tol, rcond=float(uncertainty_rcond),
+                ))
         return result
 
 
@@ -438,6 +444,26 @@ def _expand_jax_batch_parameters(batch, prepared, spec, add_background, B, n_act
     return full_x, full_lb, full_ub
 
 
+def _make_jax_center_uncertainty_estimator(spec, K, *, bound_tol=1e-10, rcond=1e-12):
+    """Создаёт отдельный JIT post-fit этап по уже рассчитанной JᵀJ."""
+    if "theta0" not in spec.param_names:
+        raise ValueError(f"Модель {spec.name!r} должна содержать параметр 'theta0'")
+    if not np.isfinite(rcond) or not (0.0 < float(rcond) < 1.0):
+        raise ValueError("rcond должен принадлежать интервалу (0, 1)")
+    n_params = len(spec.param_names)
+    center_pos = tuple(spec.param_names).index("theta0")
+    center_indices = jnp.asarray([k * n_params + center_pos for k in range(int(K))], dtype=jnp.int32)
+
+    @jax.jit
+    def estimate(A, g, x, lb, ub, cost, valid, success):
+        return _jax_center_uncertainty(
+            A=A, g=g, x=x, lb=lb, ub=ub, cost=cost, valid=valid, success=success,
+            center_indices=center_indices, bound_tol=float(bound_tol), rcond=float(rcond),
+        )
+
+    return estimate
+
+
 # --------- Production fitter ------------
 
 JAX_SOLVER_CONFIG = {
@@ -464,8 +490,10 @@ def fit_jax(
     progress=False,
     prepared_fit=None,
     progress_callback=None,
+    compute_center_uncertainty=False,
+    uncertainty_rcond=1e-12,
 ):
-    """Выполняет JAX batch fitting; возвращает прежний список batch-результатов."""
+    """Выполняет JAX batch fitting и, по запросу, отдельный post-fit расчёт SE."""
     if solver_config is None:
         solver_config = JAX_SOLVER_CONFIG
     data_yxt = np.asarray(data_yxt, dtype=float)
@@ -479,13 +507,14 @@ def fit_jax(
     )
 
     solvers = {}
+    uncertainty_estimators = {}
     theta_j = jnp.asarray(theta, dtype=jnp.float64)
 
     batches = iter_fit_batches(
-        data_yxt=data_yxt, 
+        data_yxt=data_yxt,
         prepared=prepared,
-        valid_mask=valid_mask,  # <--- 4. ПРОКИНУЛИ В ГЕНЕРАТОР БАТЧЕЙ 
-        max_batch_pixels=B
+        valid_mask=valid_mask,
+        max_batch_pixels=B,
     )
     total_pixels = sum(len(group.pixel_id) for group in prepared.groups.values())
     if progress:
@@ -493,9 +522,24 @@ def fit_jax(
         pbar = tqdm(total=total_pixels, desc="JAX fitting", unit="pixel", mininterval=0.5)
     else:
         pbar = None
-        
+
+    def report(label, current):
+        if progress_callback is not None:
+            try:
+                progress_callback(label, int(current), int(total_pixels))
+            except Exception:
+                pass
+
     results = []
     processed_pixels = 0
+    progress_label = (
+        "JAX · подгонка + оценка ошибок θ₀"
+        if compute_center_uncertainty else "JAX · подгонка пикселей"
+    )
+    if total_pixels > 0:
+        # Диапазон известен до первой компиляции batch-солвера: вместо
+        # анимированного busy-индикатора сразу показываем устойчивые 0%.
+        report(progress_label, 0)
     try:
         for batch in batches:
             K = int(batch.K)
@@ -508,24 +552,29 @@ def fit_jax(
                     xtol=solver_config["xtol"],
                     gtol=solver_config["gtol"],
                     add_background=add_background,
-                    jacobian_mode=solver_config.get("jacobian_mode","auto"),
+                    jacobian_mode=solver_config.get("jacobian_mode", "auto"),
+                    compute_center_uncertainty=bool(compute_center_uncertainty),
+                    uncertainty_rcond=float(uncertainty_rcond),
+                    defer_center_uncertainty=bool(compute_center_uncertainty),
                 )
+                if compute_center_uncertainty:
+                    uncertainty_estimators[K] = _make_jax_center_uncertainty_estimator(
+                        spec, K, rcond=uncertainty_rcond,
+                    )
 
             obs, valid, x0, lb, ub, n_actual = pad_batch_arrays(batch, B)
             x0, lb, ub = _expand_jax_batch_parameters(batch, prepared, spec, add_background, B, n_actual, x0, lb, ub)
             expected_q = K * len(spec.param_names) + int(add_background)
             if x0.shape[1] != expected_q:
                 raise ValueError(f"JAX solver expects {expected_q} parameters for {spec.name!r}, K={K}, add_background={add_background}; got {x0.shape[1]}")
+            lb_j, ub_j = jnp.asarray(lb, dtype=jnp.float64), jnp.asarray(ub, dtype=jnp.float64)
+            valid_j = jnp.asarray(valid, dtype=bool)
             out = solvers[K](
-                jnp.asarray(obs, dtype=jnp.float64),
-                jnp.asarray(valid, dtype=bool),
-                jnp.asarray(x0, dtype=jnp.float64),
-                jnp.asarray(lb, dtype=jnp.float64),
-                jnp.asarray(ub, dtype=jnp.float64),
-                theta_j,
+                jnp.asarray(obs, dtype=jnp.float64), valid_j,
+                jnp.asarray(x0, dtype=jnp.float64), lb_j, ub_j, theta_j,
             )
 
-            results.append({
+            result = {
                 "K": K,
                 "x": np.asarray(out["x"])[:n_actual],
                 "cost": np.asarray(out["cost"])[:n_actual],
@@ -540,19 +589,22 @@ def fit_jax(
                 "ub": np.asarray(ub)[:n_actual],
                 "x_pixel": np.asarray(batch.x)[:n_actual],
                 "y_pixel": np.asarray(batch.y)[:n_actual],
-            })
+            }
+            # np.asarray выше синхронизировал fit-выходы с CPU. SE считается
+            # после решения batch и включается в завершённый объём этого batch.
+            if compute_center_uncertainty:
+                se_out = uncertainty_estimators[K](
+                    out["_center_normal_matrix"], out["_center_gradient"], out["x"],
+                    lb_j, ub_j, out["cost"], valid_j, out["success"],
+                )
+                se_out["theta_se_arcsec"].block_until_ready()
+                for name in ("theta_se_arcsec", "theta_se_status", "theta_se_dof", "theta_se_condition"):
+                    result[name] = np.asarray(se_out[name])[:n_actual]
+            processed_pixels += int(n_actual)
             if pbar is not None:
                 pbar.update(n_actual)
-            processed_pixels += int(n_actual)
-            if progress_callback is not None:
-                try:
-                    progress_callback(
-                        "JAX · подгонка пикселей",
-                        processed_pixels,
-                        total_pixels,
-                    )
-                except Exception:
-                    pass
+            report(progress_label, processed_pixels)
+            results.append(result)
 
     finally:
         if pbar is not None:
@@ -585,6 +637,11 @@ def _decode_jax_results(jax_results, data_yxt, theta, peak_catalog, spec, *, pre
         has_bg = bool(batch_result.get("add_background", add_background))
         expected_full = K * n_params + int(has_bg)
         expected_active = K * len(active_names) + int(has_bg)
+        has_center_uncertainty = "theta_se_arcsec" in batch_result
+        theta_se_values = np.asarray(batch_result.get("theta_se_arcsec", np.full((len(xs), K), np.nan)), dtype=float)
+        theta_se_status = np.asarray(batch_result.get("theta_se_status", np.full((len(xs), K), -1)), dtype=int)
+        theta_se_dof = np.asarray(batch_result.get("theta_se_dof", np.full((len(xs), K), np.nan)), dtype=float)
+        theta_se_condition = np.asarray(batch_result.get("theta_se_condition", np.full((len(xs), K), np.nan)), dtype=float)
         for i, vector in enumerate(xs):
             x, y, pixel_id = int(xp[i]), int(yp[i]), int(pixel_ids[i])
             if not (0 <= x < nx and 0 <= y < ny):
@@ -643,6 +700,26 @@ def _decode_jax_results(jax_results, data_yxt, theta, peak_catalog, spec, *, pre
                         for k, vals in enumerate(full_params):
                             record = {"peak_id": int(peak_ids[i, k]), **vals}
                             record.update({f"{name}_error": np.nan for name in names})
+                            if has_center_uncertainty:
+                                se_value = float(theta_se_values[i, k])
+                                status_code = int(theta_se_status[i, k])
+                                se_status = CENTER_SE_STATUS.get(status_code, f"unknown_status_{status_code}")
+                                record.update({
+                                    "theta0_error": se_value,
+                                    "theta_se_arcsec": se_value,
+                                    "theta_se_status": se_status,
+                                    "theta_se_method": "jax_final_normal_matrix_scaled_least_squares",
+                                    "theta_se_dof": float(theta_se_dof[i, k]),
+                                    "theta_se_condition": float(theta_se_condition[i, k]),
+                                })
+                            else:
+                                record.update({
+                                    "theta_se_arcsec": np.nan,
+                                    "theta_se_status": "not_computed",
+                                    "theta_se_method": "not_computed",
+                                    "theta_se_dof": np.nan,
+                                    "theta_se_condition": np.nan,
+                                })
                             fitted_records.append(record)
             except Exception as exc:
                 success = False; decode_exception = True; message = f"postprocess: {exc!r}"
