@@ -22,6 +22,92 @@ from roc_mcs.fitting.result_normalization import broadcast_valid_mask, pixel_val
 CONV_GRAD, CONV_STEP, CONV_COST, CONV_MAXITER = 1, 2, 3, 4
 CONV_REASON_NAMES = {1: "gradient", 2: "step", 3: "cost", 4: "max_iter"}
 
+# Коды доступны в результатах экспериментального uncertainty-режима.
+CENTER_SE_STATUS = {
+    0: "available",
+    1: "fit_failed",
+    2: "center_fixed",
+    3: "center_on_bound",
+    4: "insufficient_dof",
+    5: "ill_conditioned",
+    6: "nonfinite_covariance",
+    7: "nonpositive_variance",
+}
+
+
+def _jax_center_uncertainty(*, A, g, x, lb, ub, cost, valid, success, center_indices, bound_tol, rcond):
+    """Оценка SE центров из финального JᵀJ; не участвует в LM-итерациях."""
+    q = x.shape[1]
+    finite_lb, finite_ub = jnp.isfinite(lb), jnp.isfinite(ub)
+    fixed = finite_lb & finite_ub & (ub <= lb)
+    eps_lb = bound_tol * jnp.maximum(1.0, jnp.abs(jnp.where(finite_lb, lb, 0.0)))
+    eps_ub = bound_tol * jnp.maximum(1.0, jnp.abs(jnp.where(finite_ub, ub, 0.0)))
+    at_lb, at_ub = finite_lb & (x <= lb + eps_lb), finite_ub & (x >= ub - eps_ub)
+    free = ~(fixed | (at_lb & (g > 0.0)) | (at_ub & (g < 0.0)))
+
+    diag = jnp.diagonal(A, axis1=1, axis2=2)
+    diag_ok = jnp.isfinite(diag) & (diag > jnp.finfo(A.dtype).tiny)
+    scale = jnp.sqrt(jnp.where(diag_ok, diag, 1.0))
+    R = A / scale[:, :, None] / scale[:, None, :]
+    R = 0.5 * (R + jnp.swapaxes(R, 1, 2))
+    free_outer = free[:, :, None] & free[:, None, :]
+    inactive_diag = (~free).astype(A.dtype)
+    R_free = jnp.where(free_outer, R, 0.0) + jnp.eye(q, dtype=A.dtype)[None, :, :] * inactive_diag[:, :, None]
+
+    eig = jnp.linalg.eigvalsh(R_free)
+    eig_min, eig_max = eig[:, 0], eig[:, -1]
+    condition = eig_max / jnp.maximum(eig_min, jnp.finfo(A.dtype).tiny)
+    n_free = jnp.sum(free, axis=1)
+    n_valid = jnp.sum(valid, axis=1)
+    dof = n_valid - n_free
+    matrix_ok = (
+        jnp.all(jnp.isfinite(A), axis=(1, 2))
+        & jnp.all((~free) | diag_ok, axis=1)
+        & jnp.isfinite(eig_min) & jnp.isfinite(eig_max)
+        & (n_free > 0) & (eig_min > rcond * eig_max)
+    )
+
+    # Решаются только K систем для диагонали ковариации центров, не полная inverse(A).
+    K = center_indices.shape[0]
+    rhs0 = jnp.eye(q, dtype=A.dtype)[:, center_indices]
+    center_fixed = fixed[:, center_indices]
+    center_at_bound = (at_lb | at_ub)[:, center_indices]
+    center_free = free[:, center_indices]
+    rhs = rhs0[None, :, :] * center_free[:, None, :].astype(A.dtype)
+    R_solve = jnp.where(matrix_ok[:, None, None], R_free, jnp.eye(q, dtype=A.dtype)[None, :, :])
+    solved = jnp.linalg.solve(R_solve, rhs)
+    rows = jnp.broadcast_to(center_indices[None, :], (x.shape[0], K))
+    cols = jnp.broadcast_to(jnp.arange(K, dtype=jnp.int32)[None, :], (x.shape[0], K))
+    inv_diag_scaled = solved[jnp.arange(x.shape[0])[:, None], rows, cols]
+
+    variance_scale = (2.0 * cost) / jnp.maximum(dof, 1)
+    center_diag = diag[:, center_indices]
+    center_diag_safe = jnp.where(diag_ok[:, center_indices], center_diag, 1.0)
+    variance = variance_scale[:, None] * inv_diag_scaled / center_diag_safe
+    covariance_ok = (
+        success[:, None] & (~center_fixed) & (~center_at_bound)
+        & (dof[:, None] > 0) & matrix_ok[:, None]
+        & jnp.isfinite(variance) & (variance > 0.0)
+    )
+    theta_se = jnp.where(covariance_ok, jnp.sqrt(jnp.maximum(variance, 0.0)), jnp.nan)
+
+    status = jnp.full((x.shape[0], K), 0, dtype=jnp.int8)
+    status = jnp.where(~success[:, None], 1, status)
+    status = jnp.where(success[:, None] & center_fixed, 2, status)
+    status = jnp.where(success[:, None] & (~center_fixed) & center_at_bound, 3, status)
+    status = jnp.where(success[:, None] & (~center_fixed) & (~center_at_bound) & (dof[:, None] <= 0), 4, status)
+    status = jnp.where(success[:, None] & (~center_fixed) & (~center_at_bound) & (dof[:, None] > 0) & (~matrix_ok[:, None]), 5, status)
+    invalid_context = success[:, None] & (~center_fixed) & (~center_at_bound) & (dof[:, None] > 0) & matrix_ok[:, None]
+    status = jnp.where(invalid_context & (~jnp.isfinite(variance)), 6, status)
+    status = jnp.where(invalid_context & jnp.isfinite(variance) & (variance <= 0.0), 7, status)
+
+    return {
+        "theta_se_arcsec": theta_se,
+        "theta_se_status": status,
+        "theta_se_dof": jnp.broadcast_to(dof[:, None], (x.shape[0], K)),
+        "theta_se_condition": jnp.broadcast_to(jnp.where(matrix_ok, condition, jnp.nan)[:, None], (x.shape[0], K)),
+    }
+
 
 def make_jax_lm_solver_v4(
     spec,
@@ -41,6 +127,8 @@ def make_jax_lm_solver_v4(
     microbatch_size=None,
     add_background=True,
     jacobian_mode="auto",
+    compute_center_uncertainty=False,
+    uncertainty_rcond=1e-12,
 ):
     """
     Batch LM/GN; auto использует аналитический JAX-Jacobian, если он зарегистрирован.
@@ -72,6 +160,14 @@ def make_jax_lm_solver_v4(
     q = q_model + int(add_background)
     eye = jnp.eye(q, dtype=jnp.float64)
     model_func = spec.jax_func
+    center_indices = None
+    if compute_center_uncertainty:
+        if "theta0" not in spec.param_names:
+            raise ValueError("Для оценки неопределённости модель должна содержать параметр 'theta0'")
+        if not np.isfinite(uncertainty_rcond) or not (0.0 < float(uncertainty_rcond) < 1.0):
+            raise ValueError("uncertainty_rcond должен принадлежать интервалу (0, 1)")
+        center_pos = tuple(spec.param_names).index("theta0")
+        center_indices = jnp.asarray([k * n_params + center_pos for k in range(K)], dtype=jnp.int32)
 
     def component_model(params,theta): return model_func(theta,*params)
     model_components=jax.vmap(component_model,in_axes=(0,None),out_axes=0)
@@ -233,16 +329,23 @@ def make_jax_lm_solver_v4(
         )
         x, cost, J, A, g, lam, done, n_iter, reason = state
 
-        return {
+        success = jnp.isfinite(cost) & jnp.all(jnp.isfinite(x), axis=1) & ((reason == CONV_GRAD) | (reason == CONV_STEP) | (reason == CONV_COST))
+        result = {
             "x": x,
             "cost": cost,
             "optimality": projected_optimality(x, g, A),
             "n_iter": n_iter,
-            "success": jnp.isfinite(cost) & jnp.all(jnp.isfinite(x), axis=1) & ((reason == CONV_GRAD) | (reason == CONV_STEP) | (reason == CONV_COST)),
+            "success": success,
             "hit_max_iter": reason == CONV_MAXITER,
             "convergence_reason": reason,
             "lambda": lam,
         }
+        if compute_center_uncertainty:
+            result.update(_jax_center_uncertainty(
+                A=A, g=g, x=x, lb=lb, ub=ub, cost=cost, valid=valid, success=success,
+                center_indices=center_indices, bound_tol=bound_tol, rcond=float(uncertainty_rcond),
+            ))
+        return result
 
 
     @jax.jit

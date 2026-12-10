@@ -3,6 +3,7 @@ from __future__ import annotations
 """Main window for the four-view ROC-MCS instrument-kinematics planner."""
 
 import json
+import math
 import os
 import tempfile
 from dataclasses import asdict
@@ -34,7 +35,7 @@ PARAMETER_GROUP_KEYS = ("kinematics", "angular_pose", "receiving_ring", "table",
 
 PARAMETER_GROUPS = (
     (
-        "КИНЕМАТИКА И ПОЛОЖЕНИЕ ОСЕЙ", True,
+        "УСТАНОВКА И ПОЛОЖЕНИЕ ОСЕЙ", True,
         (
             ("ring_to_sample_mm", "D1 · образец—кольцо", 1, 2000, 1, 1, " мм",
              "Расстояние вдоль горизонтального продольного звена от центра посадки образца до точки крепления к кольцу."),
@@ -42,8 +43,8 @@ PARAMETER_GROUPS = (
              "Высота горизонтальной оси азимута над плоскостью падающего пучка в номинальной конфигурации."),
             ("ring_radius_mm", "D3 · радиус кольца", 5, 1000, 1, 1, " мм",
              "Радиус приёмного кольца; в данной параметризации задаёт вертикальное расстояние от оси ψ до посадочной плоскости."),
-            ("psi_bearing_deg", "βψ · азимут оси ψ", -180, 180, 0.1, 2, "°",
-             "Направление горизонтальной оси ψ в плоскости XY относительно +X."),
+            ("psi_bearing_deg", "βψ · азимут оси (установка)", -180, 180, 0.1, 2, "°",
+             "КАЛИБРОВОЧНЫЙ ПАРАМЕТР, НЕ МОТОР. Задаёт направление горизонтальной оси ψ в плоскости XY при ω=0, отсчитывается от +X. Поворачивает в плане саму ось и плоскость, в которой движется узел при ψ. При фиксированных ψ=0 и ω=0 не перемещает посадку образца и не наклоняет столик." ),
             ("omega_eccentricity_x_mm", "eωX · смещение ω по X", -500, 500, 0.1, 2, " мм",
              "Эксцентриситет линии вертикальной оси ω относительно номинального центра посадки образца."),
             ("omega_eccentricity_y_mm", "eωY · смещение ω по Y", -500, 500, 0.1, 2, " мм",
@@ -51,12 +52,12 @@ PARAMETER_GROUPS = (
         ),
     ),
     (
-        "УГЛОВОЕ ПОЛОЖЕНИЕ", True,
+        "МОТОРНЫЕ УГЛЫ", True,
         (
             ("omega_deg", "ω · поворот внешней ступени", -180, 180, 0.1, 2, "°",
-             "Поворот всей сборки вокруг вертикальной оси ω в LAB."),
-            ("psi_deg", "ψ · поворот кольца", -180, 180, 0.1, 2, "°",
-             "Поворот жёсткой сборки кольцо–столик–образец вокруг горизонтальной оси ψ."),
+             "Моторный поворот всей сборки вокруг вертикальной оси ω в LAB. При нулевом эксцентриситете статический азимут оси ψ зависит от суммы βψ+ω: βψ задаёт установочный ноль, ω — команду внешнего привода; это разные физические параметры."),
+            ("psi_deg", "ψ · угол вращения вокруг оси", -180, 180, 0.1, 2, "°",
+             "МОТОРНЫЙ УГОЛ. Поворачивает жёсткий узел кольцо–столик–образец ВОКРУГ уже заданной горизонтальной оси ψ. При фиксированных βψ и ω сама ось не меняет ни направления, ни положения: посадочная точка образца перемещается по дуге радиуса D3, а нормаль столика наклоняется. Это НЕ установочный азимут βψ."),
         ),
     ),
     (
@@ -246,10 +247,19 @@ class InstrumentKinematicsWindow(QMainWindow):
                 spin.setValue(float(getattr(self.geometry_model, key)))
                 spin.setToolTip(tooltip)
                 spin.setObjectName(f"instrumentParameter_{key}")
+                angle_role = {
+                    "psi_bearing_deg": "installationAzimuth",
+                    "psi_deg": "psiMotor",
+                    "omega_deg": "omegaMotor",
+                }.get(key)
+                if angle_role:
+                    spin.setProperty("angleRole", angle_role)
                 spin.valueChanged.connect(lambda value, parameter=key: self._on_parameter_changed(parameter, value))
                 self._controls[key] = spin
                 label_widget = QLabel(label, form_host)
                 label_widget.setToolTip(tooltip)
+                if angle_role:
+                    label_widget.setProperty("angleRole", angle_role)
                 form.addRow(label_widget, spin)
             section.content_layout.addWidget(form_host)
             layout.addWidget(section)
@@ -375,17 +385,42 @@ class InstrumentKinematicsWindow(QMainWindow):
         endpoints = arm_endpoints(self.geometry_model)
         dz = float(endpoints[1, 2] - endpoints[0, 2])
         current_state = state(self.geometry_model)
+        reference_pose = InstrumentGeometry(**asdict(self.geometry_model))
+        reference_pose.psi_deg = 0.0
+        reference_seat = state(reference_pose).sample_seat
+        delta_psi = current_state.sample_seat - reference_seat
+        axis_bearing_lab = math.degrees(math.atan2(
+            current_state.psi_axis_direction[1], current_state.psi_axis_direction[0]
+        ))
+        table_tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(current_state.table_normal[2])))))
+        delta_psi_norm = float((delta_psi @ delta_psi) ** 0.5)
+        eccentricity = math.hypot(
+            self.geometry_model.omega_eccentricity_x_mm,
+            self.geometry_model.omega_eccentricity_y_mm,
+        )
+        beta_omega_note = (
+            "Примечание: eω=0, поэтому βψ и ω неразличимы по одному статическому положению; "
+            "их разделяют по известному нулю привода.\n"
+            if eccentricity < 1e-9 else
+            "Эксцентриситет ω задан ненулевым; положение линии ω участвует в переносах.\n"
+        )
         self.diagnostics_label.setText(
-            "ГЕОМЕТРИЧЕСКИЙ КОНТРОЛЬ\n"
+            "КОНТРОЛЬ НЕЗАВИСИМОСТИ УГЛОВ\n"
+            f"βψ = {self.geometry_model.psi_bearing_deg:+.2f}°  — УСТАНОВКА: направление оси/плоскости движения при ω=0\n"
+            f"ψ = {self.geometry_model.psi_deg:+.2f}°  — ПРИВОД: положение узла на дуге вокруг этой оси\n"
+            f"Азимут оси ψ в LAB = βψ + ω = {axis_bearing_lab:+.2f}°  (не зависит от ψ)\n"
+            f"Наклон нормали столика к вертикали = {table_tilt:.2f}°\n"
+            f"Смещение посадки от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
+            f"{delta_psi[1]:+.2f}, {delta_psi[2]:+.2f}) мм; |ΔS|={delta_psi_norm:.2f} мм\n"
             f"ΔZ продольного звена: {dz:+.3e} мм\n"
-            f"Норма площадки: ({current_state.table_normal[0]:+.3f}, "
-            f"{current_state.table_normal[1]:+.3f}, {current_state.table_normal[2]:+.3f})\n"
-            "Посадка образца: нижняя грань совпадает с верхней плоскостью столика\n"
-            "Габарит основания проверен методом InstrumentGeometry.validate()."
+            "Различие: βψ меняет НАПРАВЛЕНИЕ оси; ψ двигает узел ВОКРУГ оси.\n"
+            + beta_omega_note
+            + "Посадка образца и жёсткие связи проверены."
         )
         self.status_label.setText(
-            f"ΔZ = {dz:+.2e} мм   |   ω = {self.geometry_model.omega_deg:+.2f}°   "
-            f"|   ψ = {self.geometry_model.psi_deg:+.2f}°"
+            f"ΔZ = {dz:+.2e} мм   |   βψ[уст.] = {self.geometry_model.psi_bearing_deg:+.1f}°   "
+            f"|   ω[привод] = {self.geometry_model.omega_deg:+.1f}°   "
+            f"|   ψ[привод] = {self.geometry_model.psi_deg:+.1f}°"
         )
         self.status_label.setToolTip(
             "Это контроль геометрических инвариантов принятой модели, а не измерение реального прибора."
@@ -599,6 +634,12 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"QLabel#instrumentKinematicsNote{{color:{colors['muted']};font-size:9px;}}"
             f"QDoubleSpinBox{{background:{colors['base']};color:{colors['text']};"
             f"border:1px solid {colors['border']};border-radius:3px;padding:2px 4px;min-height:20px;}}"
+            "QDoubleSpinBox[angleRole='installationAzimuth']{border-left:3px solid #8664a8;}"
+            "QLabel[angleRole='installationAzimuth']{color:#8664a8;font-weight:600;}"
+            "QDoubleSpinBox[angleRole='psiMotor']{border-left:3px solid #2674a6;}"
+            "QLabel[angleRole='psiMotor']{color:#2674a6;font-weight:600;}"
+            "QDoubleSpinBox[angleRole='omegaMotor']{border-left:3px solid #b44b45;}"
+            "QLabel[angleRole='omegaMotor']{color:#b44b45;font-weight:600;}"
             f"QPushButton{{padding:4px 6px;min-height:22px;font-size:9px;}}"
             f"QToolButton#instrumentSidebarToggle{{color:{colors['text']};"
             f"background:{colors['base']};border:1px solid {colors['border']};"

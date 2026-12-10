@@ -7,6 +7,7 @@ rigid-body transforms are delegated to diffraction_geometry.instrument_kinematic
 """
 
 import math
+from dataclasses import replace
 import numpy as np
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
@@ -20,6 +21,7 @@ C_MID = "#64737c"
 C_LIGHT = "#c7d0d5"
 C_OMEGA = "#b44b45"
 C_PSI = "#2674a6"
+C_BETA = "#8664a8"
 C_BEAM = "#c18a19"
 C_ARM = "#16806b"
 C_SAMPLE = "#6e91b4"
@@ -227,6 +229,87 @@ def _draw_housing_3d(ax, g: InstrumentGeometry) -> None:
         yy = c[1] + r*math.sin(angle)
         ax.plot((xx, xx), (yy, yy), (z0, z1), color=C_LIGHT, lw=0.45, alpha=0.58)
 
+def _psi_sample_locus(g: InstrumentGeometry, samples: int = 181) -> np.ndarray:
+    """LAB locus of the specimen seat while only the psi motor is swept.
+
+    beta_psi and omega are held fixed.  The horizontal psi-axis line is
+    invariant during this sweep; the seat moves on a circle of radius D3.
+    """
+    angles = np.linspace(-180.0, 180.0, max(37, int(samples)))
+    return np.asarray([
+        state(replace(g, psi_deg=float(angle))).sample_seat
+        for angle in angles
+    ], dtype=float)
+
+
+def _axis_bearing_lab_deg(g: InstrumentGeometry) -> float:
+    """Current LAB azimuth of the horizontal psi axis, in [-180, 180]."""
+    direction = state(g).psi_axis_direction
+    return math.degrees(math.atan2(float(direction[1]), float(direction[0])))
+
+
+def _draw_axis_bearing_angle_2d(ax, g: InstrumentGeometry) -> None:
+    """Show the current horizontal psi-axis azimuth in the plan view.
+
+    beta_psi is the installation azimuth at omega=0; omega carries that axis
+    around the vertical LAB axis. psi itself does not change this azimuth.
+    """
+    st = state(g)
+    angle = math.radians(_axis_bearing_lab_deg(g))
+    radius = max(10.0, min(0.24 * g.ring_radius_mm, 24.0))
+    origin = st.sample_seat
+    theta = np.linspace(0.0, angle, max(12, int(abs(math.degrees(angle)) / 2.0) + 2))
+    arc = origin + radius * np.column_stack((np.cos(theta), np.sin(theta), np.zeros_like(theta)))
+    _line2d(ax, arc, "plan", color=C_BETA, lw=1.2, ls="-", zorder=11)
+    # The origin and endpoint make the two reference directions explicit.
+    ref_end = origin + np.array((radius, 0.0, 0.0))
+    axis_end = origin + radius * st.psi_axis_direction
+    _line2d(ax, np.vstack((origin, ref_end)), "plan", color=C_MID,
+            lw=0.65, ls=(0, (2, 2)), zorder=10)
+    _line2d(ax, np.vstack((origin, axis_end)), "plan", color=C_BETA,
+            lw=1.0, zorder=10)
+    # Keep the numeric label in the panel margin: placing it at the geometric
+    # arc can obscure the support arm for some beta/omega values.
+    ax.text(0.98, 0.96,
+            rf"азимут оси в LAB: $\theta_{{\psi,LAB}}={_axis_bearing_lab_deg(g):+.1f}^\circ$",
+            transform=ax.transAxes, fontsize=6.0, color=C_BETA,
+            ha="right", va="top",
+            bbox=dict(boxstyle="square,pad=0.14", fc="white", ec="none", alpha=0.92),
+            zorder=12)
+
+
+def _draw_psi_locus_2d(ax, g: InstrumentGeometry, view: str) -> None:
+    """Show where the sample seat moves when only the psi motor is varied."""
+    locus = _psi_sample_locus(g)
+    _line2d(ax, locus, view, color=C_PSI, lw=1.05,
+            ls=(0, (2.0, 2.0)), alpha=0.78, zorder=6,
+            label="траектория посадки при изменении ψ")
+    reference = state(replace(g, psi_deg=0.0)).sample_seat
+    current = state(g).sample_seat
+    u0, v0 = _project(reference, view)
+    uc, vc = _project(current, view)
+    ax.plot(u0, v0, marker="o", ms=4.2, mfc="white", mec=C_PSI, mew=1.0,
+            linestyle="none", zorder=11)
+    ax.plot(uc, vc, marker="o", ms=3.8, mfc=C_PSI, mec="white", mew=0.55,
+            linestyle="none", zorder=12)
+
+
+def _draw_table_normal_2d(ax, g: InstrumentGeometry, view: str) -> None:
+    """Draw the current table normal; it responds to psi, not to beta alone."""
+    st = state(g)
+    start = st.sample_center + 0.58 * g.specimen_z_mm * st.table_normal
+    end = start + max(0.24 * g.ring_radius_mm, 12.0) * st.table_normal
+    uv0 = np.asarray(_project(start, view), dtype=float)
+    uv1 = np.asarray(_project(end, view), dtype=float)
+    if np.linalg.norm(uv1 - uv0) < 1.0:
+        return
+    ax.annotate("", xy=uv1, xytext=uv0,
+                arrowprops=dict(arrowstyle="-|>", color=C_SAMPLE, lw=1.05,
+                                mutation_scale=7.0), zorder=12)
+    ax.text(float(uv1[0]), float(uv1[1]), r"$\mathbf{n}_{table}$",
+            fontsize=6.0, color=C_SAMPLE, ha="left", va="bottom", zorder=13)
+
+
 def _draw_3d(ax, g: InstrumentGeometry) -> None:
     q = nominal_points(g)
     st = state(g)
@@ -236,6 +319,16 @@ def _draw_3d(ax, g: InstrumentGeometry) -> None:
     ring_pts = np.vstack(ring_paths_now)
 
     _draw_housing_3d(ax, g)
+    # The dashed orbit is the trace of the sample seat while psi changes and
+    # beta_psi / omega are held fixed. It is distinct from the axis-azimuth arc.
+    psi_locus = _psi_sample_locus(g)
+    ax.plot(psi_locus[:, 0], psi_locus[:, 1], psi_locus[:, 2],
+            color=C_PSI, lw=0.9, alpha=0.62, linestyle=(0, (2, 2)),
+            label=r"траектория посадки при вращении $\psi$", zorder=2)
+    psi_reference = state(replace(g, psi_deg=0.0)).sample_seat
+    ax.scatter([psi_reference[0]], [psi_reference[1]], [psi_reference[2]],
+               s=18, facecolors="white", edgecolors=C_PSI, linewidths=0.9,
+               depthshade=False, zorder=11)
     _draw_ring_3d(ax, g)
     _draw_prism_3d(ax, table, C_TABLE, 0.48, C_DARK, 0.45)
     _draw_prism_3d(ax, specimen, C_SAMPLE, 0.78, C_DARK, 0.65)
@@ -261,7 +354,8 @@ def _draw_3d(ax, g: InstrumentGeometry) -> None:
     pd = st.psi_axis_direction
     pline = np.array([pp - psi_extent*pd, pp + psi_extent*pd])
     ax.plot(pline[:,0], pline[:,1], pline[:,2], color=C_PSI, lw=1.15,
-            linestyle=(0,(5,2,1,2)), label=r"ось $\psi$")
+            linestyle=(0,(5,2,1,2)),
+            label=rf"ось $\psi$; азимут LAB={_axis_bearing_lab_deg(g):+.1f}°")
 
     # Fixed incident beam in LAB: +X, y=0, z=0. It is NOT attached to the
     # moving specimen; at non-zero psi the illuminated point moves over the sample.
@@ -278,7 +372,7 @@ def _draw_3d(ax, g: InstrumentGeometry) -> None:
         ax.quiver(sample[0], sample[1], sample[2], *(triad_len*vec),
                   color=color, linewidth=1.0, arrow_length_ratio=0.16)
 
-    all_pts = np.vstack((ring_pts, table, specimen, endpoints))
+    all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus))
     lo = all_pts.min(axis=0)
     hi = all_pts.max(axis=0)
     # Include the housing and a restrained viewing margin.
@@ -307,9 +401,11 @@ def _draw_3d(ax, g: InstrumentGeometry) -> None:
     ax.tick_params(labelsize=5.5, pad=0)
     ax.set_title("3D  ·  ИНТЕРАКТИВНАЯ СЦЕНА", fontsize=9.0, loc="left", pad=6,
                  fontweight="bold", color=C_DARK)
-    ax.text2D(0.02, 0.965, "ЛКМ — вращение   ·   колесо — масштаб   ·   СКМ — панорама",
-              transform=ax.transAxes, fontsize=6.0, color=C_MID, va="top",
-              bbox=dict(fc="white", ec="none", alpha=0.86, pad=1.0))
+    ax.text2D(0.02, 0.965,
+              f"Пунктир: траектория посадки при изменении ψ; сама ось ψ не поворачивается\n"
+              f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)",
+              transform=ax.transAxes, fontsize=5.8, color=C_MID, va="top",
+              bbox=dict(fc="white", ec="none", alpha=0.88, pad=1.0))
     ax.grid(True, color=C_GRID, linewidth=0.35)
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
         axis.pane.set_facecolor((1.0,1.0,1.0,0.0))
@@ -332,9 +428,10 @@ def make_figure(g: InstrumentGeometry):
     fig.suptitle("ROC–MCS  |  ГЕОМЕТРИЯ И КИНЕМАТИКА УЗЛА ОБРАЗЦА",
                  fontsize=11.2, fontweight="bold", color=C_DARK, y=0.982)
     fig.text(0.057, 0.942,
-             r"$\omega$: вертикальная ось LAB   |   $\psi$: горизонтальная ось узла   |   "
-             r"кольцо + столик + образец: одно жёсткое тело",
-             fontsize=7.4, color=C_MID, ha="left", va="center")
+             r"$\beta_\psi$: установочный азимут оси в XY (не мотор)   |   "
+             r"$\psi$: угол движения узла вокруг уже заданной оси   |   "
+             r"$\omega$: внешняя вертикальная ступень LAB",
+             fontsize=7.0, color=C_MID, ha="left", va="center")
 
     # A — side elevation. The support-axis invariant is explicitly overlaid.
     _setup_2d(ax_a, "A  ·  ВИД СБОКУ  (X–Z)", "−X на листе; +X вдоль $\\vec{k}_i$", "Z, мм")
@@ -344,6 +441,7 @@ def make_figure(g: InstrumentGeometry):
                   max(g.psi_axis_height_mm+g.ring_radius_mm, 90.0), C_OMEGA, 0.95)
     _draw_ring_2d(ax_a, g, "side")
     _draw_table_sample_2d(ax_a, g, "side")
+    _draw_table_normal_2d(ax_a, g, "side")
     _arm_line_2d(ax_a, g, "side")
     endpoints = arm_endpoints(g)
     e2u, e2v = _project(endpoints, "side")
@@ -387,6 +485,7 @@ def make_figure(g: InstrumentGeometry):
     _draw_housing_2d(ax_b,g,"end")
     _draw_ring_2d(ax_b,g,"end")
     _draw_table_sample_2d(ax_b,g,"end")
+    _draw_table_normal_2d(ax_b, g, "end")
     _draw_axis_2d(ax_b,st.omega_axis_point,st.omega_axis_direction,"end",
                   max(g.psi_axis_height_mm+g.ring_radius_mm,100.0),C_OMEGA,0.9)
     _draw_axis_2d(ax_b,st.psi_axis_point,st.psi_axis_direction,"end",
@@ -412,7 +511,7 @@ def make_figure(g: InstrumentGeometry):
     ax_b.set_ylim(min(housing_bottom_z-8,b_v.min()-8),
                   max(b_v.max()+10,g.psi_axis_height_mm+g.ring_radius_mm+8))
 
-    # C — plan view: verifies the horizontal in-plane sweep and beam azimuth.
+    # C — plan view: shows the installation azimuth of the horizontal psi axis.
     _setup_2d(ax_c,"C  ·  ВИД СВЕРХУ  (X–Y)","−X на листе; +X вдоль $\\vec{k}_i$","Y, мм")
     _draw_housing_2d(ax_c,g,"plan")
     _draw_beam_2d(ax_c,"plan",g)
@@ -421,6 +520,7 @@ def make_figure(g: InstrumentGeometry):
     _draw_axis_2d(ax_c,st.psi_axis_point,st.psi_axis_direction,"plan",
                   max(g.ring_to_sample_mm*0.8,70.0),C_PSI,1.0)
     _arm_line_2d(ax_c,g,"plan")
+    _draw_axis_bearing_angle_2d(ax_c, g)
     ou,ov=_project(st.omega_axis_point,"plan")
     ax_c.plot(ou,ov,marker="+",ms=9,mew=1.15,color=C_OMEGA,zorder=9)
     ax_c.text(ou+4,ov+4,r"$\omega$",fontsize=7.0,color=C_OMEGA,fontweight="bold")
@@ -450,7 +550,7 @@ def make_figure(g: InstrumentGeometry):
     fig.text(0.055,0.028,
              f"Проверка жёсткого звена: ΔZ(ось столика) = {dz:+.3e} mm   |   "
              f"основание образца лежит на верхней плоскости столика   |   "
-             f"ω={g.omega_deg:+.2f}°   ψ={g.psi_deg:+.2f}°",
+             f"βψ(установка)={g.psi_bearing_deg:+.2f}°   ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°",
              fontsize=7.0,color=C_ARM,ha="left",va="center")
     return fig
 
@@ -550,6 +650,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str):
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 90.0), C_OMEGA, 0.95)
         _draw_ring_2d(ax, g, "side")
         _draw_table_sample_2d(ax, g, "side")
+        _draw_table_normal_2d(ax, g, "side")
         _arm_line_2d(ax, g, "side")
         endpoints = arm_endpoints(g)
         eu, ev = _project(endpoints, "side")
@@ -574,7 +675,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str):
         _setup_2d(ax, "B  ·  ВИД ПО ОСИ ПУЧКА  (Y–Z)", "Y, мм", "Z, мм")
         _draw_housing_2d(ax, g, "end")
         _draw_ring_2d(ax, g, "end")
+        _draw_psi_locus_2d(ax, g, "end")
         _draw_table_sample_2d(ax, g, "end")
+        _draw_table_normal_2d(ax, g, "end")
         _draw_axis_2d(ax, st.omega_axis_point, st.omega_axis_direction, "end",
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 100.0), C_OMEGA, 0.9)
         _draw_axis_2d(ax, st.psi_axis_point, st.psi_axis_direction, "end",
@@ -594,6 +697,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str):
                        f"D3 = {g.ring_radius_mm:.1f} mm",
                        offset=(0.16*g.ring_radius_mm, 0), text_shift=(4,0))
         _panel_limits_from_points(ax, all_points, "end", pad_fraction=0.12, min_pad=10.0)
+        ax.text(0.02, 0.025, "Синяя пунктирная линия: траектория посадки при изменении ψ;\nβψ задаёт направление этой траектории.",
+            transform=ax.transAxes, fontsize=5.8, color=C_PSI, va="bottom",
+            bbox=dict(boxstyle="square,pad=0.12", fc="white", ec="none", alpha=0.90))
         ax.set_title("Кольцо и площадка в поперечной проекции", fontsize=7.0,
                      loc="left", color=C_MID, pad=5)
 
@@ -608,6 +714,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str):
         _draw_axis_2d(ax, st.psi_axis_point, st.psi_axis_direction, "plan",
                       max(g.ring_to_sample_mm * 0.8, 70.0), C_PSI, 1.0)
         _arm_line_2d(ax, g, "plan")
+        _draw_axis_bearing_angle_2d(ax, g)
         ou, ov = _project(st.omega_axis_point, "plan")
         ax.plot(ou, ov, marker="+", ms=9, mew=1.15, color=C_OMEGA, zorder=9)
         ax.text(ou+4, ov+4, r"$\omega$", fontsize=7.0, color=C_OMEGA, fontweight="bold")
@@ -630,7 +737,8 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str):
     endpoints = arm_endpoints(g)
     dz = float(endpoints[1, 2] - endpoints[0, 2])
     fig.text(0.02, 0.015,
-             f"ΔZ продольной оси = {dz:+.2e} mm   ·   ω={g.omega_deg:+.2f}°   ψ={g.psi_deg:+.2f}°",
+             f"ΔZ продольной оси = {dz:+.2e} mm   ·   βψ(установка)={g.psi_bearing_deg:+.2f}°   "
+             f"ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°",
              fontsize=7.0, color=C_ARM, ha="left", va="bottom")
     remember_default_panel_view(ax, key)
     fig.subplots_adjust(left=0.12, right=0.98, bottom=0.12, top=0.88)
