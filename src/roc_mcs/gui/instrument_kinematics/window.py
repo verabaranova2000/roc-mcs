@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
 )
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
-    InstrumentGeometry, arm_endpoints, state,
+    InstrumentGeometry, arm_endpoints, incident_beam_point, state,
 )
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
@@ -33,7 +33,9 @@ from roc_mcs.gui.roi_explorer.plot_display_settings import (
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 
 
-PARAMETER_GROUP_KEYS = ("kinematics", "angular_pose", "receiving_ring", "table", "specimen", "omega_stage")
+PARAMETER_GROUP_KEYS = (
+    "kinematics", "incident_beam", "angular_pose", "receiving_ring", "table", "specimen", "omega_stage"
+)
 
 PARAMETER_GROUPS = (
     (
@@ -51,6 +53,13 @@ PARAMETER_GROUPS = (
              "Эксцентриситет линии вертикальной оси ω относительно номинального центра посадки образца."),
             ("omega_eccentricity_y_mm", "eωY · смещение ω по Y", -500, 500, 0.1, 2, " мм",
              "Поперечная составляющая эксцентриситета вертикальной оси ω."),
+        ),
+    ),
+    (
+        "ПАДАЮЩИЙ ПУЧОК", True,
+        (
+            ("incident_beam_height_offset_mm", "ΔZ · высота пучка", -500, 500, 0.5, 1, " мм",
+             "Вертикальное смещение неподвижной линии падающего пучка относительно номинальной верхней поверхности столика при ψ=0. Положительное значение поднимает пучок, отрицательное опускает. Пучок остаётся фиксированным в LAB и не следует за наклоном столика при изменении ψ."),
         ),
     ),
     (
@@ -87,7 +96,7 @@ PARAMETER_GROUPS = (
              "Размер прямоугольного основания вдоль продольной оси столика."),
             ("specimen_y_mm", "Y · основание поперёк", 1, 100, 0.5, 1, " мм",
              "Размер прямоугольного основания поперёк столика."),
-            ("specimen_z_mm", "Z · высота кирпичика", 1, 200, 0.5, 1, " мм",
+            ("specimen_z_mm", "Z · высота", 1, 200, 0.5, 1, " мм",
              "Высота образца от нижней грани, лежащей на верхней поверхности столика."),
         ),
     ),
@@ -405,6 +414,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         ))
         table_tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(current_state.table_normal[2])))))
         delta_psi_norm = float((delta_psi @ delta_psi) ** 0.5)
+        beam_point = incident_beam_point(self.geometry_model)
         eccentricity = math.hypot(
             self.geometry_model.omega_eccentricity_x_mm,
             self.geometry_model.omega_eccentricity_y_mm,
@@ -421,6 +431,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"ψ = {self.geometry_model.psi_deg:+.2f}°  — ПРИВОД: положение узла на дуге вокруг этой оси\n"
             f"Азимут оси ψ в LAB = βψ + ω = {axis_bearing_lab:+.2f}°  (не зависит от ψ)\n"
             f"Наклон нормали столика к вертикали = {table_tilt:.2f}°\n"
+            f"Линия пучка: Z_LAB={beam_point[2]:+.2f} мм; "
+            f"ΔZ относительно номинального столика={self.geometry_model.incident_beam_height_offset_mm:+.2f} мм\n"
             f"Смещение посадки от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
             f"{delta_psi[1]:+.2f}, {delta_psi[2]:+.2f}) мм; |ΔS|={delta_psi_norm:.2f} мм\n"
             f"ΔZ продольного звена: {dz:+.3e} мм\n"

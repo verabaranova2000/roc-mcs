@@ -7,6 +7,7 @@ import pytest
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry,
     arm_endpoints,
+    incident_beam_point,
     nominal_points,
     sample_vertices,
     omega_stage_bounds,
@@ -103,3 +104,37 @@ def test_omega_housing_top_is_referenced_to_table_underside():
     _, upper = omega_stage_bounds(g)
     expected_seat_z = g.psi_axis_height_mm - g.ring_radius_mm
     assert upper[2] == pytest.approx(expected_seat_z - 4.0 - 2.5)
+
+
+def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_table_top():
+    g = InstrumentGeometry(
+        psi_axis_height_mm=91.0,
+        ring_radius_mm=67.0,
+        incident_beam_height_offset_mm=12.5,
+        psi_deg=0.0,
+        omega_deg=0.0,
+    )
+    expected_z = 91.0 - 67.0 + 12.5
+    assert np.allclose(incident_beam_point(g), (0.0, 0.0, expected_z))
+
+    # Motor motion changes the table/specimen pose, not the fixed incident beam.
+    g.psi_deg = 38.0
+    g.omega_deg = -27.0
+    assert np.allclose(incident_beam_point(g), (0.0, 0.0, expected_z))
+
+
+def test_incident_beam_height_offset_must_be_finite():
+    g = InstrumentGeometry(incident_beam_height_offset_mm=float("nan"))
+    with pytest.raises(ValueError, match="конечным"):
+        g.validate()
+
+
+def test_new_beam_parameter_preserves_legacy_positional_constructor_order():
+    from dataclasses import fields
+
+    legacy_defaults = [
+        field.default for field in fields(InstrumentGeometry)
+        if field.name != "incident_beam_height_offset_mm"
+    ]
+    geometry = InstrumentGeometry(*legacy_defaults)
+    assert geometry.incident_beam_height_offset_mm == 0.0

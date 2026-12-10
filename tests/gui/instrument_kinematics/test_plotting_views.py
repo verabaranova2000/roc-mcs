@@ -6,7 +6,9 @@ matplotlib.use("Agg", force=True)
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
-from roc_mcs.diffraction_geometry.instrument_kinematics import InstrumentGeometry, self_test
+from roc_mcs.diffraction_geometry.instrument_kinematics import (
+    InstrumentGeometry, incident_beam_point, self_test,
+)
 from roc_mcs.gui.instrument_kinematics.plotting import make_figure, make_panel_figure
 
 
@@ -188,3 +190,62 @@ def test_signed_lab_camera_views_keep_the_reference_world_up_and_right_axes():
             assert up_screen[1] > 0.0
             assert right_screen[0] > 0.0
     figure.clear()
+
+
+def test_incident_beam_height_is_consistent_across_orthographic_and_3d_views():
+    import numpy as np
+
+    geometry = InstrumentGeometry(
+        psi_axis_height_mm=91.0,
+        ring_radius_mm=67.0,
+        incident_beam_height_offset_mm=23.0,
+    )
+    beam_z = float(incident_beam_point(geometry)[2])
+
+    # A (side/X-Z): the actual projected beam line and visible limits move in Z.
+    side = make_panel_figure(geometry, "a")
+    side_ax = side.axes[0]
+    assert any(
+        abs(float(line.get_ydata()[0]) - beam_z) < 1e-9
+        and abs(float(line.get_ydata()[-1]) - beam_z) < 1e-9
+        and line.get_color() == "#a8750d"
+        for line in side_ax.lines
+    )
+    assert side_ax.get_ylim()[0] <= beam_z <= side_ax.get_ylim()[1]
+    side.clear()
+
+    # B (end/Y-Z): a beam cross-section marker is placed at the same LAB height.
+    end = make_panel_figure(geometry, "b")
+    end_ax = end.axes[0]
+    assert any(
+        len(line.get_xdata()) == 1
+        and len(line.get_ydata()) == 1
+        and abs(float(line.get_xdata()[0])) < 1e-9
+        and abs(float(line.get_ydata()[0]) - beam_z) < 1e-9
+        and line.get_marker() == "o"
+        for line in end_ax.lines
+    )
+    assert end_ax.get_ylim()[0] <= beam_z <= end_ax.get_ylim()[1]
+    end.clear()
+
+    # C (plan/X-Y): height is not representable in this projection, so the
+    # view explicitly reports the offset instead of silently appearing to move.
+    plan = make_panel_figure(geometry, "c")
+    assert any("ΔZ пучка = +23.0 мм" in text.get_text() for text in plan.axes[0].texts)
+    plan.clear()
+
+    # D (3D): the beam remains at its LAB height and contributes to scene bounds.
+    scene = make_panel_figure(geometry, "d")
+    scene_ax = scene.axes[0]
+    assert scene_ax.get_zlim3d()[0] <= beam_z <= scene_ax.get_zlim3d()[1]
+    quiver_segments = [
+        getattr(collection, "_segments3d", None)
+        for collection in scene_ax.collections
+        if getattr(collection, "_segments3d", None)
+    ]
+    assert any(
+        any(np.allclose(np.asarray(segment)[:, 2], beam_z, atol=1e-8)
+            for segment in segments)
+        for segments in quiver_segments
+    )
+    scene.clear()

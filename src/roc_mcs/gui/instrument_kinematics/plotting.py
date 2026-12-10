@@ -11,7 +11,7 @@ from dataclasses import replace
 import numpy as np
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
-    InstrumentGeometry, arm_endpoints, nominal_points, omega_stage_bounds,
+    InstrumentGeometry, arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
     ring_paths, sample_vertices, state, table_vertices, transform_points,
 )
 
@@ -169,16 +169,41 @@ def _draw_housing_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> Non
         ax.plot(-c[0], c[1], marker="+", color=style["muted"], ms=7, mew=0.9, zorder=1)
 
 def _draw_beam_2d(ax, view: str, g: InstrumentGeometry, *, style=None) -> None:
+    """Draw the fixed LAB incident beam in the requested orthographic view."""
     style = style or _PLOT_THEMES["light"]
-    if view not in {"side", "plan"}:
-        return
     color = style["beam"]
+    point = incident_beam_point(g)
+    beam_z = float(point[2])
     span = max(g.ring_to_sample_mm + 1.8*g.omega_stage_radius_mm, 180.0)
-    ax.annotate("", xy=(0.0, 0.0), xytext=(span, 0.0),
-                arrowprops=dict(arrowstyle="-|>", color=color, lw=1.25, mutation_scale=10), zorder=2)
-    ax.text(0.50*span, 3.0, r"$\vec{k}_i$  (+X)", color=color,
-            fontsize=7.0, ha="center", va="bottom")
-    ax.axhline(0.0, color=color, lw=0.5, ls=(0, (5, 3)), alpha=0.65, zorder=0)
+
+    if view == "side":
+        # Side view is X-Z: a positive offset raises the horizontal beam line.
+        text_gap = max(3.0, 0.012 * span)
+        ax.annotate("", xy=(0.0, beam_z), xytext=(span, beam_z),
+                    arrowprops=dict(arrowstyle="-|>", color=color, lw=1.25, mutation_scale=10), zorder=2)
+        ax.text(0.50*span, beam_z + text_gap, r"$\vec{k}_i$  (+X)", color=color,
+                fontsize=7.0, ha="center", va="bottom")
+        ax.axhline(beam_z, color=color, lw=0.5, ls=(0, (5, 3)), alpha=0.65, zorder=0)
+    elif view == "plan":
+        # In X-Y projection height is intentionally invisible; the line remains
+        # at y=0. The actual Z offset is visible in side and 3D views.
+        ax.annotate("", xy=(0.0, 0.0), xytext=(span, 0.0),
+                    arrowprops=dict(arrowstyle="-|>", color=color, lw=1.25, mutation_scale=10), zorder=2)
+        ax.text(0.50*span, 3.0, r"$\vec{k}_i$  (+X)", color=color,
+                fontsize=7.0, ha="center", va="bottom")
+        ax.axhline(0.0, color=color, lw=0.5, ls=(0, (5, 3)), alpha=0.65, zorder=0)
+    elif view == "end":
+        # Looking along +X collapses the beam line to its Y-Z cross-section.
+        # A hollow marker keeps the intersection readable on top of the table.
+        ax.plot((0.0,), (beam_z,), linestyle="none", marker="o", markersize=4.8,
+                markerfacecolor=style["canvas"], markeredgecolor=color,
+                markeredgewidth=1.15, zorder=15)
+        ax.plot((0.0,), (beam_z,), linestyle="none", marker=".", markersize=2.3,
+                color=color, zorder=16)
+        ax.text(0.02, 0.965,
+                f"Пучок (+X), Z_LAB={beam_z:+.1f} мм",
+                transform=ax.transAxes, color=color, fontsize=6.4,
+                ha="left", va="top", zorder=16)
 
 def _arm_line_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
     style = style or _PLOT_THEMES["light"]
@@ -385,10 +410,12 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             linestyle=(0,(5,2,1,2)),
             label=rf"ось $\psi$; азимут LAB={_axis_bearing_lab_deg(g):+.1f}°")
 
-    # Fixed incident beam in LAB: +X, y=0, z=0. It is NOT attached to the
-    # moving specimen; at non-zero psi the illuminated point moves over the sample.
+    # Fixed incident beam in LAB: +X, y=0. Its height is a configurable offset
+    # from the nominal table-top plane; it does NOT follow the moving specimen.
     beam_span = max(1.7*g.ring_to_sample_mm, 180.0)
-    ax.quiver(-beam_span, 0.0, 0.0, beam_span, 0.0, 0.0,
+    beam_point = incident_beam_point(g)
+    beam_start = np.array((-beam_span, 0.0, beam_point[2]), dtype=float)
+    ax.quiver(*beam_start, beam_span, 0.0, 0.0,
               color=style["beam"], linewidth=1.05, arrow_length_ratio=0.075, label=r"$\vec{k}_i$")
 
     # Body-frame triad at the specimen seat: arm, table width, table normal.
@@ -400,7 +427,8 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
         ax.quiver(sample[0], sample[1], sample[2], *(triad_len*vec),
                   color=color, linewidth=1.0, arrow_length_ratio=0.16)
 
-    all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus))
+    all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus,
+                         beam_start, beam_point))
     lo = all_pts.min(axis=0)
     hi = all_pts.max(axis=0)
     # Include the housing and a restrained viewing margin.
@@ -441,7 +469,8 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     ax.set_title("")
     ax.text2D(0.02, 0.965,
               f"Пунктир: траектория посадки при изменении ψ; сама ось ψ не поворачивается\n"
-              f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)",
+              f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
+              f"Пучок: ΔZ={g.incident_beam_height_offset_mm:+.1f} мм; Z_LAB={beam_point[2]:+.1f} мм",
               transform=ax.transAxes, fontsize=5.8, color=style["muted"], va="top")
     ax.grid(True, color=style["grid"], linewidth=0.35)
     ax.patch.set_facecolor(style["canvas"])
@@ -527,7 +556,8 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     a_u,a_v = _project(a_pts,"side")
     a_lo,a_hi = a_u.min(),a_u.max()
     housing_bottom_z = housing_lo[2]
-    z_lo,z_hi = min(housing_bottom_z-8,a_v.min()-8), max(a_v.max(),g.psi_axis_height_mm+g.ring_radius_mm)+10
+    beam_z = float(incident_beam_point(g)[2])
+    z_lo,z_hi = min(housing_bottom_z-8,a_v.min()-8,beam_z-8), max(a_v.max(),g.psi_axis_height_mm+g.ring_radius_mm,beam_z+8)+10
     a_margin = 0.08 * (a_hi - a_lo)
     beam_span = max(g.ring_to_sample_mm + 1.8*g.omega_stage_radius_mm, 180.0)
     ax_a.set_xlim(min(a_lo-a_margin, -0.045*beam_span),
@@ -537,6 +567,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     # B — end view along the incident beam; this exposes the roll of the table top.
     _setup_2d(ax_b, "B  ·  ВИД ПО ОСИ ПУЧКА  (Y–Z)", "Y, мм", "Z, мм", style=style)
     _draw_housing_2d(ax_b,g,"end", style=style)
+    _draw_beam_2d(ax_b, "end", g, style=style)
     _draw_ring_2d(ax_b,g,"end", style=style)
     _draw_table_sample_2d(ax_b,g,"end", style=style)
     _draw_table_normal_2d(ax_b, g, "end", style=style)
@@ -562,8 +593,8 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     b_u,b_v = _project(b_pts,"end")
     bspan=max(g.ring_radius_mm*1.45,g.omega_stage_radius_mm*1.2,45.0)
     ax_b.set_xlim(min(-bspan,b_u.min()-8),max(bspan,b_u.max()+8))
-    ax_b.set_ylim(min(housing_bottom_z-8,b_v.min()-8),
-                  max(b_v.max()+10,g.psi_axis_height_mm+g.ring_radius_mm+8))
+    ax_b.set_ylim(min(housing_bottom_z-8,b_v.min()-8,beam_z-8),
+                  max(b_v.max()+10,g.psi_axis_height_mm+g.ring_radius_mm+8,beam_z+8))
 
     # C — plan view: shows the installation azimuth of the horizontal psi axis.
     _setup_2d(ax_c,"C  ·  ВИД СВЕРХУ  (X–Y)","−X на листе; +X вдоль $\\vec{k}_i$","Y, мм", style=style)
@@ -598,6 +629,11 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     ax_c.set_xlim(min(-cspan*1.2,c_u.min()-10),
                   max(cspan*0.8,c_u.max()+10,beam_span+0.045*beam_span))
     ax_c.set_ylim(c_v.min()-10,c_v.max()+10)
+    if abs(g.incident_beam_height_offset_mm) > 1e-9:
+        ax_c.text(0.98, 0.035,
+                  f"ΔZ пучка = {g.incident_beam_height_offset_mm:+.1f} мм (высота не отображается в XY)",
+                  transform=ax_c.transAxes, fontsize=5.8, color=style["beam"],
+                  ha="right", va="bottom")
 
     # D — full 3D scene; Axes3D provides orbit, while the interaction layer owns zoom/pan.
     _draw_3d(ax_3d,g, style=style)
@@ -622,12 +658,16 @@ def _panel_limits_from_points(ax, points, view: str, *, pad_fraction: float = 0.
     ax.set_ylim(v0 - pv, v1 + pv)
 
 
-def _include_incident_beam_2d(ax, g: InstrumentGeometry) -> None:
-    """Keep the complete incoming-beam arrow and its label inside A/C views."""
+def _include_incident_beam_2d(ax, g: InstrumentGeometry, *, view: str) -> None:
+    """Keep the incoming-beam arrow and its actual projected position in view."""
     span = max(g.ring_to_sample_mm + 1.8 * g.omega_stage_radius_mm, 180.0)
     low, high = map(float, ax.get_xlim())
     margin = max(8.0, 0.045 * span)
     ax.set_xlim(min(low, -margin), max(high, span + margin))
+    if view == "side":
+        beam_z = float(incident_beam_point(g)[2])
+        low_z, high_z = map(float, ax.get_ylim())
+        ax.set_ylim(min(low_z, beam_z - margin), max(high_z, beam_z + margin))
 
 
 
@@ -812,7 +852,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                        f"D2 = {g.psi_axis_height_mm:.1f} mm",
                        text_shift=(4,0), text_rotation=90, style=style)
         _panel_limits_from_points(ax, all_points, "side", pad_fraction=0.09, min_pad=9.0)
-        _include_incident_beam_2d(ax, g)
+        _include_incident_beam_2d(ax, g, view="side")
         ax.set_title("Продольное звено и высота D2", fontsize=7.0,
                      loc="left", color=style["muted"], pad=4)
 
@@ -820,6 +860,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         ax = fig.add_subplot(111)
         _setup_2d(ax, "B  ·  ВИД ПО ОСИ ПУЧКА  (Y–Z)", "Y, мм", "Z, мм", style=style)
         _draw_housing_2d(ax, g, "end", style=style)
+        _draw_beam_2d(ax, "end", g, style=style)
         _draw_ring_2d(ax, g, "end", style=style)
         _draw_psi_locus_2d(ax, g, "end", style=style)
         _draw_table_sample_2d(ax, g, "end", style=style)
@@ -842,7 +883,8 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                        (0, g.psi_axis_height_mm-g.ring_radius_mm),
                        f"D3 = {g.ring_radius_mm:.1f} mm",
                        offset=(0.16*g.ring_radius_mm, 0), text_shift=(4,0), style=style)
-        _panel_limits_from_points(ax, all_points, "end", pad_fraction=0.12, min_pad=10.0)
+        _panel_limits_from_points(ax, np.vstack((all_points, incident_beam_point(g))),
+                                  "end", pad_fraction=0.12, min_pad=10.0)
         ax.text(0.02, 0.025, "Синяя пунктирная линия: траектория посадки при изменении ψ;\nβψ задаёт направление этой траектории.",
             transform=ax.transAxes, fontsize=5.8, color=style["psi"], va="bottom",
             bbox=dict(boxstyle="square,pad=0.12", fc=style["canvas"], ec="none", alpha=0.90))
@@ -876,7 +918,12 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                 lw=0.75, ls=(0, (2.5, 2.5)), zorder=2)
         _panel_limits_from_points(ax, np.vstack((all_points, np.asarray(omega_locus))),
                                   "plan", pad_fraction=0.10, min_pad=12.0)
-        _include_incident_beam_2d(ax, g)
+        _include_incident_beam_2d(ax, g, view="plan")
+        if abs(g.incident_beam_height_offset_mm) > 1e-9:
+            ax.text(0.98, 0.035,
+                    f"ΔZ пучка = {g.incident_beam_height_offset_mm:+.1f} мм (высота не отображается в XY)",
+                    transform=ax.transAxes, fontsize=5.8, color=style["beam"],
+                    ha="right", va="bottom")
         ax.set_title("Траектория центра кольца при внешнем вращении ω", fontsize=7.0,
                      loc="left", color=style["muted"], pad=4)
 

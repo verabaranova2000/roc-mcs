@@ -60,6 +60,10 @@ class InstrumentGeometry:
     specimen_y_mm: float = 8.0
     specimen_z_mm: float = 20.0
 
+    # Appended to preserve the positional constructor order of older configs/API.
+    # Fixed LAB beam height is an offset from the nominal table-top plane at psi=0.
+    incident_beam_height_offset_mm: float = 0.0
+
     def validate(self) -> None:
         for name, value in asdict(self).items():
             if not math.isfinite(float(value)):
@@ -121,6 +125,22 @@ def _rotate_about_line(points: np.ndarray, axis_point: np.ndarray,
     p = np.asarray(points, dtype=float)
     origin = np.asarray(axis_point, dtype=float)
     return origin + np.einsum("ij,...j->...i", r, p - origin)
+
+
+def incident_beam_point(g: InstrumentGeometry) -> np.ndarray:
+    """Return a reference point on the fixed incident beam in LAB coordinates.
+
+    ``incident_beam_height_offset_mm`` is measured from the nominal upper
+    table surface (the sample-seat plane) at the reference pose ``psi = 0``.
+    The beam is parallel to +X and remains fixed in LAB while the table and
+    specimen move under the instrument's psi/omega kinematics.
+    """
+    g.validate()
+    nominal_table_top_z = float(g.psi_axis_height_mm - g.ring_radius_mm)
+    return np.array(
+        (0.0, 0.0, nominal_table_top_z + float(g.incident_beam_height_offset_mm)),
+        dtype=float,
+    )
 
 
 def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:

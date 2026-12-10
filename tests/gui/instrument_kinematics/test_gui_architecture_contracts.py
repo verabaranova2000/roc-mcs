@@ -232,3 +232,18 @@ def test_qt_canvas_routes_wheel_events_to_panel_interaction_before_mpl_fallback(
     assert "def handle_qt_wheel_event(self, event) -> bool" in interaction
     assert 'getattr(self.canvas, "mouseEventCoords", None)' in interaction
     assert "pixel_y / 40.0" in interaction
+
+
+def test_incident_beam_height_is_an_explicit_persistable_parameter_not_a_display_offset():
+    domain = DOMAIN.read_text(encoding="utf-8")
+    window = (GUI / "window.py").read_text(encoding="utf-8")
+    plotting = (GUI / "plotting.py").read_text(encoding="utf-8")
+    assert "incident_beam_height_offset_mm: float = 0.0" in domain
+    assert "def incident_beam_point(g: InstrumentGeometry)" in domain
+    assert '"incident_beam"' in window
+    assert '"ПАДАЮЩИЙ ПУЧОК"' in window
+    assert '"incident_beam_height_offset_mm"' in window
+    assert "incident_beam_point(self.geometry_model)" in window
+    assert "incident_beam_point(g)" in plotting
+    assert "beam_start" in plotting
+    assert "не отображается в XY" in plotting
