@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 import sys
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -21,9 +21,11 @@ from PyQt6.QtWidgets import (
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry, arm_endpoints, state,
 )
-from roc_mcs.gui.app_settings import load_settings
+from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
+from roc_mcs.gui.components.icon_provider import svg_icon
 from roc_mcs.gui.instrument_kinematics.workspace import InstrumentWorkspaceWidget
+from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
     load_workspace_layout_settings,
     save_workspace_layout_settings,
@@ -112,6 +114,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.geometry_model = InstrumentGeometry(**asdict(geometry))
         self.config_path = Path(config_path).expanduser().resolve()
         self._theme = resolve_theme(self)
+        self._applying_theme = False
         self._controls: dict[str, QDoubleSpinBox] = {}
         self._sections: dict[str, CollapsibleSection] = {}
         self._updating_controls = False
@@ -145,8 +148,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._build_shortcuts()
         self._restore_ui_preferences()
         self._update_diagnostics()
-        apply_widget_palette(self, self._theme)
-        self._apply_styles()
+        self._apply_theme(self._theme, persist=False)
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
         self._refresh_timer.stop()
@@ -188,6 +190,15 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.status_label.setObjectName("instrumentKinematicsStatus")
         self.status_label.setWordWrap(False)
         header.addWidget(self.status_label)
+        self.theme_button = QToolButton(central)
+        self.theme_button.setObjectName("instrumentKinematicsThemeToggle")
+        self.theme_button.setAutoRaise(True)
+        self.theme_button.setIconSize(QSize(16, 16))
+        self.theme_button.setFixedSize(28, 28)
+        self.theme_button.setToolTip("Переключить тему приложения")
+        self.theme_button.setAccessibleName("Переключить светлую или тёмную тему")
+        self.theme_button.clicked.connect(self._toggle_theme)
+        header.addWidget(self.theme_button)
         root.addLayout(header)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal, central)
@@ -620,12 +631,86 @@ class InstrumentKinematicsWindow(QMainWindow):
             # UI preferences are non-critical and must not interrupt interaction.
             pass
 
+    def _toggle_theme(self) -> None:
+        target = "light" if self._theme == "dark" else "dark"
+        self._apply_theme(target, persist=True)
+
+    def _apply_theme(self, theme: str | None = None, *, persist: bool = False) -> None:
+        """Apply one shared ROI-Explorer palette to the full window and all plots."""
+        if self._applying_theme:
+            return
+        requested = str(theme or self._theme or "dark").strip().lower()
+        if requested not in {"light", "dark"}:
+            requested = "dark"
+
+        self._applying_theme = True
+        try:
+            # The workspace rebuilds all four Matplotlib figures as one transaction.
+            # If a renderer fails, its old figures and the current Qt theme remain intact.
+            self.workspace.apply_theme(requested)
+            self._theme = requested
+            self.setProperty("rocMcsTheme", requested)
+            app = QApplication.instance()
+            if app is not None:
+                app.setProperty("rocMcsTheme", requested)
+            apply_widget_palette(self, requested)
+            self._apply_styles()
+
+            colors = theme_colors(requested)
+            icon_name = "theme_moon.svg" if requested == "light" else "theme_sun.svg"
+            self.theme_button.setIcon(
+                svg_icon(ICON_DIR / icon_name, color=colors["text"], widget=self.theme_button)
+            )
+            target_label = "тёмную" if requested == "light" else "светлую"
+            tooltip = f"Переключить приложение на {target_label} тему"
+            self.theme_button.setToolTip(tooltip)
+            self.theme_button.setAccessibleName(tooltip)
+        except Exception as exc:
+            # A theme-render failure is non-fatal and does not alter geometry.
+            self.status_label.setText("Не удалось применить тему")
+            self.status_label.setToolTip(f"{type(exc).__name__}: {exc}")
+            return
+        finally:
+            self._applying_theme = False
+
+        if persist:
+            try:
+                settings = load_settings()
+                settings["theme"] = requested
+                save_settings(settings)
+            except Exception as exc:
+                # The active in-memory theme remains usable; only persistence failed.
+                self.status_label.setText("Тема применена, но не сохранена")
+                self.status_label.setToolTip(f"Не удалось записать settings.json: {exc}")
+
     # ------------------------------------------------------------------ style
     def _apply_styles(self) -> None:
         colors = theme_colors(self._theme)
+        role_accents = (
+            {"installation": "#8664a8", "psi": "#2674a6", "omega": "#b44b45"}
+            if self._theme == "light" else
+            {"installation": "#bb9de6", "psi": "#62b7ed", "omega": "#f08078"}
+        )
         self.setStyleSheet(
             f"QWidget#instrumentKinematicsCentral{{background:{colors['window']};}}"
-            f"QWidget#instrumentKinematicsSidebar{{background:{colors['window']};}}"
+            f"QWidget#instrumentKinematicsSidebar{{background:{colors['window']};"
+            f"color:{colors['text']};}}"
+            f"QScrollArea#instrumentKinematicsSidebarScroll{{background:{colors['window']};"
+            f"border:0;}}"
+            f"QScrollArea#instrumentKinematicsSidebarScroll QWidget#instrumentKinematicsSidebar{{"
+            f"background:{colors['window']};color:{colors['text']};}}"
+            # CollapsibleSection is a shared project component. Its surfaces and
+            # header are themed explicitly here because this workbench owns a
+            # local stylesheet instead of the full ROI Explorer stylesheet.
+            f"QWidget#instrumentKinematicsSidebar QWidget#collapsibleSection,"
+            f"QWidget#instrumentKinematicsSidebar QWidget#collapsibleSectionBody{{"
+            f"background:{colors['window']};color:{colors['text']};}}"
+            f"QToolButton#collapsibleSectionHeader{{text-align:left;"
+            f"padding:5px 4px;font-size:10px;font-weight:700;"
+            f"border:0;border-bottom:1px solid {colors['border']};"
+            f"border-radius:3px;background:transparent;color:{colors['text']};}}"
+            f"QToolButton#collapsibleSectionHeader:hover{{"
+            f"background:{colors['hover']};}}"
             f"QLabel#instrumentKinematicsTitle{{color:{colors['text']};}}"
             f"QLabel#instrumentKinematicsStatus{{color:{colors['muted']};font-size:10px;}}"
             f"QLabel#instrumentKinematicsDiagnostics{{color:{colors['text']};"
@@ -634,17 +719,22 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"QLabel#instrumentKinematicsNote{{color:{colors['muted']};font-size:9px;}}"
             f"QDoubleSpinBox{{background:{colors['base']};color:{colors['text']};"
             f"border:1px solid {colors['border']};border-radius:3px;padding:2px 4px;min-height:20px;}}"
-            "QDoubleSpinBox[angleRole='installationAzimuth']{border-left:3px solid #8664a8;}"
-            "QLabel[angleRole='installationAzimuth']{color:#8664a8;font-weight:600;}"
-            "QDoubleSpinBox[angleRole='psiMotor']{border-left:3px solid #2674a6;}"
-            "QLabel[angleRole='psiMotor']{color:#2674a6;font-weight:600;}"
-            "QDoubleSpinBox[angleRole='omegaMotor']{border-left:3px solid #b44b45;}"
-            "QLabel[angleRole='omegaMotor']{color:#b44b45;font-weight:600;}"
+            f"QDoubleSpinBox[angleRole='installationAzimuth']{{border-left:3px solid {role_accents['installation']};}}"
+            f"QLabel[angleRole='installationAzimuth']{{color:{role_accents['installation']};font-weight:600;}}"
+            f"QDoubleSpinBox[angleRole='psiMotor']{{border-left:3px solid {role_accents['psi']};}}"
+            f"QLabel[angleRole='psiMotor']{{color:{role_accents['psi']};font-weight:600;}}"
+            f"QDoubleSpinBox[angleRole='omegaMotor']{{border-left:3px solid {role_accents['omega']};}}"
+            f"QLabel[angleRole='omegaMotor']{{color:{role_accents['omega']};font-weight:600;}}"
             f"QPushButton{{padding:4px 6px;min-height:22px;font-size:9px;}}"
             f"QToolButton#instrumentSidebarToggle{{color:{colors['text']};"
             f"background:{colors['base']};border:1px solid {colors['border']};"
             f"border-radius:3px;padding:3px 7px;font-size:9px;}}"
             f"QToolButton#instrumentSidebarToggle:hover{{border-color:{colors['highlight']};}}"
+            f"QToolButton#instrumentKinematicsThemeToggle{{color:{colors['text']};"
+            f"background:{colors['base']};border:1px solid {colors['border']};"
+            f"border-radius:3px;padding:2px;}}"
+            f"QToolButton#instrumentKinematicsThemeToggle:hover{{"
+            f"background:{colors['hover']};border-color:{colors['highlight']};}}"
             f"QSplitter::handle{{background:{colors['border']};}}"
             f"QSplitter::handle:hover{{background:{colors['highlight']};}}"
         )
@@ -656,10 +746,16 @@ def run_window(geometry: InstrumentGeometry, config_path: Path, argv=None) -> in
     app = QApplication.instance() or QApplication(list(argv or sys.argv[:1]))
     app.setApplicationName("ROC-MCS Instrument Kinematics")
     app.setOrganizationName("ROC-MCS")
-    theme = str(load_settings().get("theme", "dark")).strip().lower()
+    settings = load_settings()
+    theme = str(settings.get("theme", "dark")).strip().lower()
     if theme not in {"dark", "light"}:
         theme = "dark"
+    try:
+        icon_size = max(12, min(20, int(settings.get("icon_size", 16))))
+    except (TypeError, ValueError, OverflowError):
+        icon_size = 16
     app.setProperty("rocMcsTheme", theme)
+    app.setProperty("rocMcsIconSize", icon_size)
     window = InstrumentKinematicsWindow(geometry, config_path)
 
     screen = app.primaryScreen()

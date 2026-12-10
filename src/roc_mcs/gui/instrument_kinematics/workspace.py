@@ -18,7 +18,7 @@ from roc_mcs.gui.roi_explorer.plot_display_settings import (
     load_workspace_layout_settings,
     save_workspace_layout_settings,
 )
-from roc_mcs.gui.roi_explorer.theme import resolve_theme, theme_colors
+from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 
 
 LAYOUTS = ("grid", "row", "column", "focus_3d", "focus_a")
@@ -668,6 +668,7 @@ class InstrumentWorkspaceWidget(QWidget):
         super().__init__(parent)
         self.setObjectName("InstrumentWorkspaceWidget")
         self._theme = resolve_theme(self)
+        self._geometry = geometry
         self._view_panels: dict[str, QWidget] = {}
         self._window_buttons: dict[str, QToolButton] = {}
         self._layout_previews: dict[str, LayoutPreviewButton] = {}
@@ -773,34 +774,61 @@ class InstrumentWorkspaceWidget(QWidget):
         self._sync_layout_previews(self.mdi_area.layout_choice)
 
     def _create_view_panels(self, geometry) -> None:
-        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from PyQt6.QtWidgets import QSizePolicy, QVBoxLayout
+        from .plot_interaction import InstrumentCanvasInteraction
         from .plotting import make_panel_figure
+        from .tools_widget import InstrumentPlotToolsWidget
+
+        class _InstrumentFigureCanvas(FigureCanvasQTAgg):
+            """QTAgg canvas that routes wheel gestures to the panel interaction."""
+
+            interaction = None
+
+            def wheelEvent(self, event):  # noqa: N802 - Qt override
+                interaction = self.interaction
+                if interaction is not None and interaction.handle_qt_wheel_event(event):
+                    event.accept()
+                    return
+                # Preserve normal Matplotlib handling for events outside the
+                # actual plotting axes and for any future canvas-level tools.
+                super().wheelEvent(event)
 
         specs = (("a", "A · ВИД СБОКУ"), ("b", "B · ПО ОСИ ПУЧКА"),
                  ("c", "C · ВИД СВЕРХУ"), ("d", "D · ИНТЕРАКТИВНАЯ 3D-СЦЕНА"))
         for key, title in specs:
             panel = QWidget(self.mdi_area)
             panel.setObjectName(f"instrumentViewPanel_{key}")
+            panel.setAutoFillBackground(True)
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             layout = QVBoxLayout(panel)
-            layout.setContentsMargins(3, 2, 3, 2)
-            layout.setSpacing(1)
-            figure = make_panel_figure(geometry, key)
-            canvas = FigureCanvasQTAgg(figure)
+            # Keep controls close to the plotting surface and avoid nested card-like margins.
+            layout.setContentsMargins(2, 1, 2, 1)
+            layout.setSpacing(0)
+
+            tools = InstrumentPlotToolsWidget(include_orientation=(key == "d"), parent=panel)
+            figure = make_panel_figure(geometry, key, theme=self._theme)
+            canvas = _InstrumentFigureCanvas(figure)
             canvas.setObjectName(f"instrumentCanvas_{key}")
+            canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            nav = NavigationToolbar2QT(canvas, panel)
-            nav.setObjectName(f"instrumentNavigationToolbar_{key}")
-            nav.setMaximumHeight(24)
-            nav.setIconSize(QSize(14, 14))
-            nav.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            nav.setMovable(False)
-            nav.setFloatable(False)
-            layout.addWidget(nav)
+            canvas.setAutoFillBackground(True)
+            layout.addWidget(tools, 0)
             layout.addWidget(canvas, 1)
+
+            interaction = InstrumentCanvasInteraction(canvas, key)
+            canvas.interaction = interaction
+            tools.reset_view_requested.connect(interaction.reset_view)
+            if key == "d":
+                tools.camera_axis_direction_requested.connect(
+                    interaction.apply_camera_axis_direction
+                )
+                tools.perspective_view_requested.connect(interaction.apply_perspective_view)
+
             panel.figure = figure
             panel.canvas = canvas
-            panel.navigation_toolbar = nav
+            panel.tools_widget = tools
+            panel.interaction = interaction
             panel.panel_title = title
             panel.setMinimumSize(200, 145)
             self._view_panels[key] = panel
@@ -830,63 +858,75 @@ class InstrumentWorkspaceWidget(QWidget):
     def mdi_arrange(self) -> None:
         self.mdi_area.arrange()
 
-    def update_geometry(self, geometry) -> None:
+    def _prepare_panel_figures(self, geometry, theme: str):
+        """Build a full replacement set before touching any visible canvas."""
         from .plotting import (
             apply_panel_view_limits, capture_panel_view_limits, make_panel_figure,
             panel_view_was_adjusted,
         )
 
         prepared = {}
-        # Build every figure first. If one renderer raises, the visible workspace
-        # remains a coherent set of the previous four views rather than a mix.
-        for key, panel in self._view_panels.items():
-            old_figure = panel.figure
-            camera = None
-            saved_view_limits = None
-            if old_figure.axes:
-                old_ax = old_figure.axes[0]
-                old_limits = capture_panel_view_limits(old_ax, key)
-                old_defaults = getattr(old_ax, "_instrument_default_view_limits", None)
-                if panel_view_was_adjusted(old_limits, old_defaults):
-                    saved_view_limits = old_limits
-                if key == "d":
-                    camera = (
-                        float(old_ax.elev), float(old_ax.azim),
-                        float(getattr(old_ax, "roll", 0.0)),
-                    )
+        try:
+            for key, panel in self._view_panels.items():
+                old_figure = panel.figure
+                camera = None
+                saved_view_limits = None
+                if old_figure.axes:
+                    old_ax = old_figure.axes[0]
+                    old_limits = capture_panel_view_limits(old_ax, key)
+                    old_defaults = getattr(old_ax, "_instrument_default_view_limits", None)
+                    if panel_view_was_adjusted(old_limits, old_defaults):
+                        saved_view_limits = old_limits
+                    if key == "d":
+                        camera = (
+                            float(old_ax.elev), float(old_ax.azim),
+                            float(getattr(old_ax, "roll", 0.0)),
+                        )
 
-            new_figure = make_panel_figure(geometry, key)
-            if new_figure.axes and key == "d" and camera is not None:
-                new_ax = new_figure.axes[0]
-                try:
-                    new_ax.view_init(elev=camera[0], azim=camera[1], roll=camera[2])
-                except TypeError:
-                    new_ax.view_init(elev=camera[0], azim=camera[1])
-            prepared[key] = (panel, old_figure, new_figure, saved_view_limits)
+                new_figure = make_panel_figure(geometry, key, theme=theme)
+                if new_figure.axes:
+                    new_ax = new_figure.axes[0]
+                    if saved_view_limits is not None:
+                        apply_panel_view_limits(new_ax, key, saved_view_limits)
+                    if key == "d" and camera is not None:
+                        try:
+                            new_ax.view_init(elev=camera[0], azim=camera[1], roll=camera[2])
+                        except TypeError:
+                            new_ax.view_init(elev=camera[0], azim=camera[1])
+                prepared[key] = (panel, old_figure, new_figure)
+        except Exception:
+            # Release figures built before a later panel failed. Visible canvases
+            # have not yet been touched, so the previous complete workspace lives on.
+            for _panel, _old_figure, new_figure in prepared.values():
+                new_figure.clear()
+            raise
+        return prepared
 
-        for panel, old_figure, new_figure, _saved_view_limits in prepared.values():
+    @staticmethod
+    def _install_panel_figures(prepared) -> None:
+        """Swap every canvas only after all replacement figures rendered successfully."""
+        for panel, _old_figure, new_figure in prepared.values():
             panel.canvas.figure = new_figure
             new_figure.set_canvas(panel.canvas)
             panel.figure = new_figure
 
-        for key, (panel, old_figure, new_figure, saved_view_limits) in prepared.items():
-            # Rebind navigation history to the replacement Axes. The first
-            # entry is the new automatic view (Home); the optional second entry
-            # is the user's preserved pan/zoom, so Back/Home remain meaningful.
-            panel.navigation_toolbar.update()
-            panel.navigation_toolbar.push_current()
-            if saved_view_limits is not None:
-                apply_panel_view_limits(new_figure.axes[0], key, saved_view_limits)
-                panel.navigation_toolbar.push_current()
+        for panel, old_figure, new_figure in prepared.values():
             panel.canvas.draw_idle()
             old_figure.clear()
+
+    def update_geometry(self, geometry) -> None:
+        # If any panel renderer fails, retain the previous complete set and its
+        # associated geometry. The main window rolls its controls back as well.
+        prepared = self._prepare_panel_figures(geometry, self._theme)
+        self._install_panel_figures(prepared)
+        self._geometry = geometry
 
     def export_composite(self, geometry, path) -> None:
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from .plotting import make_figure
-        figure = make_figure(geometry)
+        figure = make_figure(geometry, theme=self._theme)
         FigureCanvasAgg(figure)
-        figure.savefig(path, dpi=180, facecolor="white")
+        figure.savefig(path, dpi=180, facecolor=figure.get_facecolor())
         figure.clear()
 
     def _sync_window_button(self, key: str, visible: bool) -> None:
@@ -904,6 +944,7 @@ class InstrumentWorkspaceWidget(QWidget):
         colors = theme_colors(self._theme)
         self.setStyleSheet(
             f"QWidget#InstrumentWorkspaceWidget{{background:{colors['window']};}}"
+            f"QWidget#InstrumentWorkspaceToolbar{{background:{colors['window']};}}"
             f"QWidget#InstrumentWorkspaceToolbar QToolButton{{color:{colors['text']};"
             f"background:transparent;border:1px solid transparent;border-radius:3px;"
             f"padding:2px 6px;font-size:10px;}}"
@@ -911,12 +952,36 @@ class InstrumentWorkspaceWidget(QWidget):
             f"border-color:{colors['border']};}}"
             f"QWidget#InstrumentWorkspaceToolbar QToolButton:checked{{background:{colors['button']};"
             f"border-color:{colors['border']};}}"
-            f"QMdiSubWindow{{background:{colors['window']};border:2px solid {colors['border']};"
+            f"QMdiSubWindow{{background:{colors['window']};border:1px solid {colors['border']};"
             f"border-radius:2px;}}"
             f"QMdiSubWindow:hover{{border-color:{colors['highlight']};}}"
         )
-        self.mdi_area.setBackground(self.palette().window())
+        background = self.palette().window()
+        self.mdi_area.setBackground(background)
+        viewport = self.mdi_area.viewport()
+        viewport.setPalette(self.palette())
+        viewport.setAutoFillBackground(True)
+        viewport.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        for panel in self._view_panels.values():
+            panel.setPalette(self.palette())
+            panel.setAutoFillBackground(True)
+            panel.canvas.setPalette(self.palette())
+            panel.canvas.setAutoFillBackground(True)
 
     def apply_theme(self, theme: str | None = None) -> None:
-        self._theme = str(theme or resolve_theme(self))
+        requested = str(theme or resolve_theme(self)).strip().lower()
+        if requested not in {"light", "dark"}:
+            requested = "light"
+
+        # Render the replacement figures first. This makes theme switching
+        # transactional: a rendering error cannot leave half the panels themed.
+        if requested != self._theme:
+            prepared = self._prepare_panel_figures(self._geometry, requested)
+            self._install_panel_figures(prepared)
+            self._theme = requested
+
+        self._theme = apply_widget_palette(self, requested)
+        for panel in self._view_panels.values():
+            panel.tools_widget.apply_theme(self._theme)
         self._style_toolbar()
+

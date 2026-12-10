@@ -22,7 +22,12 @@ def test_each_orthographic_or_3d_view_renders_as_an_independent_figure():
         assert len(figure.axes) == 1
         FigureCanvasAgg(figure)
         figure.canvas.draw()
-        assert figure.axes[0].get_title(loc="left") or figure.axes[0].get_title()
+        if key == "d":
+            # The 3D panel title belongs to the MDI window; no duplicate heading
+            # is rendered inside the scene itself.
+            assert not figure.axes[0].get_title(loc="left")
+        else:
+            assert figure.axes[0].get_title(loc="left") or figure.axes[0].get_title()
         figure.clear()
 
 
@@ -77,3 +82,109 @@ def test_view_limits_are_registered_for_each_independent_panel():
         current = capture_panel_view_limits(ax, key)
         assert panel_view_was_adjusted(current, default)
         figure.clear()
+
+
+def test_plot_theme_is_applied_to_all_four_views_and_3d_planes():
+    from matplotlib.colors import to_hex
+
+    expected = {"light": "#f5f7fa", "dark": "#11151b"}
+    for theme, background in expected.items():
+        for key in "abcd":
+            figure = make_panel_figure(InstrumentGeometry(), key, theme=theme)
+            assert to_hex(figure.get_facecolor()) == background
+            assert to_hex(figure.axes[0].get_facecolor()) == background
+            if key == "d":
+                for axis in (figure.axes[0].xaxis, figure.axes[0].yaxis, figure.axes[0].zaxis):
+                    assert to_hex(axis.pane.get_facecolor()) == background
+                    assert to_hex(axis.line.get_color()) == (
+                        "#cbd5e1" if theme == "light" else "#384454"
+                    )
+            FigureCanvasAgg(figure)
+            figure.canvas.draw()
+            figure.clear()
+
+
+def test_3d_camera_presets_follow_signed_lab_axes_and_reset_to_isometric_default():
+    from roc_mcs.gui.instrument_kinematics.plotting import (
+        reset_panel_view, set_camera_axis_view, set_camera_perspective_view,
+    )
+
+    figure = make_panel_figure(InstrumentGeometry(), "d", theme="dark")
+    ax = figure.axes[0]
+    default_camera = getattr(ax, "_instrument_default_camera")
+    default_limits = tuple(tuple(values) for values in ax._instrument_default_view_limits)
+
+    for axis, positive, negative in (
+        ("x", (0.0, 0.0), (0.0, -180.0)),
+        ("y", (0.0, 90.0), (0.0, -90.0)),
+        ("z", (90.0, -90.0), (-90.0, 90.0)),
+    ):
+        # Choosing a standard axis must also recover the complete instrument
+        # extents, just as the VTK reference applications' ResetCamera does.
+        ax.set_xlim3d(-20.0, 20.0)
+        ax.set_ylim3d(-30.0, 30.0)
+        ax.set_zlim3d(-40.0, 40.0)
+        set_camera_axis_view(ax, axis, 1)
+        assert (round(ax.elev), round(ax.azim)) == positive
+        assert tuple(tuple(values) for values in (
+            ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()
+        )) == default_limits
+        set_camera_axis_view(ax, axis, -1)
+        assert (round(ax.elev), round(ax.azim)) == negative
+        assert tuple(tuple(values) for values in (
+            ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()
+        )) == default_limits
+
+    set_camera_perspective_view(ax)
+    assert (ax.elev, ax.azim) == default_camera[:2]
+    assert tuple(tuple(values) for values in (
+        ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()
+    )) == default_limits
+
+    ax.view_init(elev=4, azim=123)
+    ax.set_xlim3d(ax.get_xlim3d()[0] + 4.0, ax.get_xlim3d()[1] + 4.0)
+    reset_panel_view(ax, "d")
+    assert (ax.elev, ax.azim) == default_camera[:2]
+    assert tuple(tuple(values) for values in (
+        ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()
+    )) == default_limits
+    figure.clear()
+
+
+def test_incident_beam_arrow_is_inside_side_and_plan_panel_extents():
+    geometry = InstrumentGeometry()
+    beam_span = max(
+        geometry.ring_to_sample_mm + 1.8 * geometry.omega_stage_radius_mm,
+        180.0,
+    )
+    for key in ("a", "c"):
+        figure = make_panel_figure(geometry, key)
+        assert figure.axes[0].get_xlim()[1] >= beam_span * 1.04
+        figure.clear()
+
+
+def test_signed_lab_camera_views_keep_the_reference_world_up_and_right_axes():
+    import numpy as np
+    from mpl_toolkits.mplot3d import proj3d
+    from roc_mcs.gui.instrument_kinematics.plotting import set_camera_axis_view
+
+    figure = make_panel_figure(InstrumentGeometry(), "d")
+    axes = figure.axes[0]
+    world_axes = {
+        "x": np.array((1.0, 0.0, 0.0)),
+        "y": np.array((0.0, 1.0, 0.0)),
+        "z": np.array((0.0, 0.0, 1.0)),
+    }
+    for axis, direction in world_axes.items():
+        world_up = np.array((0.0, 1.0, 0.0)) if axis == "z" else np.array((0.0, 0.0, 1.0))
+        for polarity in (1, -1):
+            set_camera_axis_view(axes, axis, polarity)
+            matrix = axes.get_proj()
+            origin = np.asarray(proj3d.proj_transform(0.0, 0.0, 0.0, matrix)[:2])
+            up_screen = np.asarray(proj3d.proj_transform(*(100.0 * world_up), matrix)[:2]) - origin
+            view_direction = -polarity * direction
+            world_right = np.cross(view_direction, world_up)
+            right_screen = np.asarray(proj3d.proj_transform(*(100.0 * world_right), matrix)[:2]) - origin
+            assert up_screen[1] > 0.0
+            assert right_screen[0] > 0.0
+    figure.clear()

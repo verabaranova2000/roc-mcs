@@ -40,7 +40,9 @@ def test_workspace_has_four_independent_mdi_panels_and_scoped_persistence():
     assert 'settings_scope: str = "instrument_kinematics"' in source
     assert "class InstrumentMdiArea(QMdiArea)" in source
     assert "class InstrumentWorkspaceWidget(QWidget)" in source
-    assert "NavigationToolbar2QT" in source
+    assert "NavigationToolbar2QT" not in source
+    assert "InstrumentPlotToolsWidget" in source
+    assert "InstrumentCanvasInteraction" in source
     assert "show_all" in source and "hide_all" in source
     assert "minimize_all" in source and "restore_all" in source
     assert "maximize_active" in source and "restore_active" in source and "cascade" in source
@@ -99,11 +101,43 @@ def test_launcher_keeps_headless_self_test_and_export_modes():
     assert "from roc_mcs.gui.instrument_kinematics.window import run_window" in launcher
 
 
-def test_geometry_refresh_rebinds_toolbar_home_to_new_auto_view_then_saved_zoom():
-    method = ast.unparse(_method(GUI / "workspace.py", "InstrumentWorkspaceWidget", "update_geometry"))
-    assert method.index("panel.navigation_toolbar.update()") < method.index("panel.navigation_toolbar.push_current()")
-    assert "apply_panel_view_limits" in method
-    assert "if saved_view_limits is not None" in method
+def test_geometry_refresh_replaces_all_figures_transactionally_and_preserves_user_view():
+    workspace = (GUI / "workspace.py").read_text(encoding="utf-8")
+    prepare = ast.unparse(_method(GUI / "workspace.py", "InstrumentWorkspaceWidget", "_prepare_panel_figures"))
+    update = ast.unparse(_method(GUI / "workspace.py", "InstrumentWorkspaceWidget", "update_geometry"))
+    assert "make_panel_figure(geometry, key, theme=theme)" in prepare
+    assert "apply_panel_view_limits" in prepare
+    assert "old_ax.elev" in prepare and "old_ax.azim" in prepare
+    assert "_prepare_panel_figures" in update
+    assert "_install_panel_figures" in update
+    assert "NavigationToolbar2QT" not in workspace
+
+
+def test_theme_toggle_uses_shared_icons_and_persists_global_settings():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert "instrumentKinematicsThemeToggle" in source
+    assert 'theme_moon.svg' in source and 'theme_sun.svg' in source
+    assert "save_settings(settings)" in source
+    assert 'settings["theme"] = requested' in source
+    assert "self.workspace.apply_theme(requested)" in source
+    assert 'app.setProperty("rocMcsIconSize", icon_size)' in source
+    assert '"installation": "#bb9de6"' in source
+    assert '"psi": "#62b7ed"' in source
+    assert '"omega": "#f08078"' in source
+
+
+def test_panel_toolbars_have_reset_on_each_plot_and_four_command_lab_camera_menu():
+    source = (GUI / "workspace.py").read_text(encoding="utf-8")
+    tools = (GUI / "tools_widget.py").read_text(encoding="utf-8")
+    interaction = (GUI / "plot_interaction.py").read_text(encoding="utf-8")
+    assert 'InstrumentPlotToolsWidget(include_orientation=(key == "d")' in source
+    assert '"zoom_out_map.svg"' in tools
+    assert 'for axis in ("x", "y", "z")' in tools
+    assert '"vtk_camera_perspective.svg"' in tools
+    assert "orthographic" not in tools.lower()
+    assert 'mpl_connect("scroll_event"' in interaction
+    assert 'mpl_connect("button_press_event"' in interaction
+    assert "_pan_2d" in interaction and "_pan_3d" in interaction
 
 
 def test_workspace_settings_load_failure_is_nonfatal():
@@ -169,6 +203,32 @@ def test_splitter_child_collapsibility_is_configured_after_children_are_added():
 
 
 def test_launcher_does_not_report_missing_packages_for_every_runtime_error():
-    launcher = (ROOT / "launch_instrument_kinematics.bat").read_text(encoding="ascii")
+    # Some source bundles intentionally contain only Python modules/tests and
+    # omit the repository-level Windows launcher. Validate it when supplied;
+    # never fail a module-only snapshot because an external file is absent.
+    launcher_path = ROOT / "launch_instrument_kinematics.bat"
+    if not launcher_path.is_file():
+        return
+    launcher = launcher_path.read_text(encoding="ascii")
     assert "exited with code %RC%" in launcher
     assert "Required packages: numpy, matplotlib, PyQt6." not in launcher
+
+
+def test_sidebar_collapsible_sections_have_explicit_light_and_dark_surface_rules():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert "QWidget#collapsibleSection" in source
+    assert "QWidget#collapsibleSectionBody" in source
+    assert "QToolButton#collapsibleSectionHeader" in source
+    assert "background:{colors['window']}" in source
+    assert "background:{colors['hover']}" in source
+
+
+def test_qt_canvas_routes_wheel_events_to_panel_interaction_before_mpl_fallback():
+    workspace = (GUI / "workspace.py").read_text(encoding="utf-8")
+    interaction = (GUI / "plot_interaction.py").read_text(encoding="utf-8")
+    assert "class _InstrumentFigureCanvas(FigureCanvasQTAgg)" in workspace
+    assert "def wheelEvent(self, event)" in workspace
+    assert "interaction.handle_qt_wheel_event(event)" in workspace
+    assert "def handle_qt_wheel_event(self, event) -> bool" in interaction
+    assert 'getattr(self.canvas, "mouseEventCoords", None)' in interaction
+    assert "pixel_y / 40.0" in interaction

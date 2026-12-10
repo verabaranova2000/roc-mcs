@@ -57,13 +57,17 @@ def main(argv: list[str] | None = None) -> int:
         geometry = _load_config(args.config)
         if args.export_png is not None:
             from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from roc_mcs.gui.app_settings import load_settings
             from roc_mcs.gui.instrument_kinematics.plotting import make_figure
 
+            theme = str(load_settings().get("theme", "dark")).strip().lower()
+            if theme not in {"light", "dark"}:
+                theme = "dark"
             target = args.export_png.expanduser().resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
-            figure = make_figure(geometry)
+            figure = make_figure(geometry, theme=theme)
             FigureCanvasAgg(figure)
-            figure.savefig(target, dpi=180, facecolor="white")
+            figure.savefig(target, dpi=180, facecolor=figure.get_facecolor())
             figure.clear()
             print(f"Схема записана: {target}")
             return 0
