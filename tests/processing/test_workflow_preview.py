@@ -108,14 +108,15 @@ def test_fit_node_exposes_only_registered_derived_maps_and_compatible_curves():
     curve_keys = {source.key for source in state.curve_sources}
 
     assert "fit.rmse" in map_keys
-    assert "fit.parameter.H.component0" in map_keys
-    assert "fit.derived.FWHM.component0" in map_keys
+    # component_id is local to one detector pixel, not a track identity.
+    # Parameter maps are published only after branch assignment.
+    assert "fit.parameter.H.component0" not in map_keys
+    assert "fit.derived.FWHM.component0" not in map_keys
     assert "fit.residual_mean" in map_keys
     assert "fit.residual_rmse_cube" in map_keys
     assert "fit.model" in curve_keys and "fit.residual" in curve_keys
     assert state.default_map_key == "fit.rmse"
     assert state.default_curve_key == "fit.model"
-    assert state.map_layer("fit.derived.FWHM.component0").data_yx[0, 0] == 0.3
     assert state.map_layer("fit.residual_mean").data_yx[0, 0] == 0.5
 
 

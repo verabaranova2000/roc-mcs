@@ -171,7 +171,8 @@ def test_jax_progress_is_one_monotonic_end_to_end_phase():
     jax_path = ROOT / "src/roc_mcs/fitting/backends/jax_backend.py"
     jax = jax_path.read_text(encoding="utf-8")
     fit_jax = jax[jax.index("def fit_jax("):jax.index("# --------- Нормализация результатов JAX")]
-    assert '"JAX · подгонка + оценка ошибок θ₀"' in fit_jax
+    assert '"JAX · подгонка пикселей"' in fit_jax
+    assert 'подгонка + оценка ошибок' not in fit_jax
     assert 'report(progress_label, 0)' in fit_jax
     assert 'report(progress_label, processed_pixels)' in fit_jax
     assert fit_jax.index('se_out = uncertainty_estimators[K](') < fit_jax.index('report(progress_label, processed_pixels)')

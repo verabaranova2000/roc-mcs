@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 from PyQt6.QtCore import Qt, QObject, QRunnable, QThreadPool, pyqtSignal, QEvent, QSize, QTimer, QSignalBlocker
-from PyQt6.QtGui import QCursor, QPalette
+from PyQt6.QtGui import QCursor, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QFormLayout, QComboBox,
     QSpinBox, QDoubleSpinBox, QAbstractSpinBox, QCheckBox, QLineEdit, QPushButton, QLabel,
@@ -108,11 +108,54 @@ class _ElidingStatusLabel(QLabel):
 
 
 class _WorkflowProgressBar(QProgressBar):
-    """Компактный индикатор с нативной отрисовкой Qt."""
+    """Render determinate progress as an explicit filled fraction.
 
-    # Не переопределяем paintEvent: стиль Qt безопасно рисует determinate и
-    # indeterminate режимы. Стабильность обеспечивается редкими state updates.
-    pass
+    Qt's native busy indicator remains available for genuinely unknown work
+    ranges. For known ranges this painter avoids platform-specific animated
+    chunk styles and shows the exact value as a quiet, continuous fill.
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        minimum = int(self.minimum())
+        maximum = int(self.maximum())
+        if minimum == 0 and maximum == 0:
+            super().paintEvent(event)
+            return
+
+        rect = self.contentsRect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        track = self.palette().color(QPalette.ColorRole.Mid)
+        track.setAlpha(105)
+        fill = self.palette().color(QPalette.ColorRole.Highlight)
+        if not self.isEnabled():
+            fill = self.palette().color(
+                QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight
+            )
+        fill.setAlpha(235)
+
+        radius = min(3.0, float(rect.height()) / 2.0)
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        span = maximum - minimum
+        if span > 0:
+            fraction = (float(self.value()) - minimum) / float(span)
+        else:
+            fraction = 1.0 if self.value() >= maximum else 0.0
+        fraction = max(0.0, min(1.0, fraction))
+        fill_width = int(round(rect.width() * fraction))
+        if fill_width > 0:
+            filled_rect = rect.__class__(rect)
+            filled_rect.setWidth(fill_width)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(filled_rect, radius, radius)
+        painter.end()
 
 
 class _PopupDragTitle(QLabel):
@@ -413,9 +456,14 @@ def _read_branch_position_catalog(artifact_store: ArtifactStore, artifact_id: st
         # and silently discarded S/width/model fields before the branch
         # catalogue was built, making parameter maps impossible even though
         # the accepted Fit artifact contained the complete fit.
-        from roc_mcs.analysis.branch_display import fitted_branch_parameter_columns
+        from roc_mcs.analysis.branch_display import (
+            fitted_branch_parameter_columns, fitted_branch_uncertainty_columns,
+        )
 
-        fitted_columns = fitted_branch_parameter_columns()
+        fitted_columns = (
+            *fitted_branch_parameter_columns(),
+            *fitted_branch_uncertainty_columns(),
+        )
         bundle = artifact_store.read_subset(
             artifact_id,
             table_names=("peak_catalog", "fitted_peak_catalog"),
@@ -4478,7 +4526,9 @@ class ProcessingWorkbenchWidget(QWidget):
             )
             task.signals.succeeded.connect(self._on_run_succeeded)
             task.signals.failed.connect(self._on_run_failed)
-            task.signals.progress.connect(self._on_run_progress)
+            task.signals.progress.connect(
+                self._on_run_progress, Qt.ConnectionType.QueuedConnection
+            )
             self._active_task = task
             self.progress.setRange(0, 0)
             self.progress.setToolTip(node.label)
@@ -4508,25 +4558,20 @@ class ProcessingWorkbenchWidget(QWidget):
             total_value = max(1, int(total))
             current_value = max(0, min(int(current), total_value))
             percent = int(round(100.0 * current_value / total_value))
-            if (self.progress.minimum(), self.progress.maximum()) != (0, 100):
-                self.progress.setRange(0, 100)
-            if self.progress.value() != percent:
-                self.progress.setValue(percent)
-            tooltip = f"{text}\n{current_value:,} / {total_value:,}"
-            if self.progress.toolTip() != tooltip:
-                self.progress.setToolTip(tooltip)
-            status = f"{text} · {percent}% ({current_value:,}/{total_value:,})"
-            if self.status_label.text() != status:
-                self.status_label.setText(status)
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+            self.progress.setToolTip(
+                f"{text}\n{current_value:,} / {total_value:,}"
+            )
+            self.status_label.setText(
+                f"{text} · {percent}% ({current_value:,}/{total_value:,})"
+            )
         else:
-            # Неопределённый режим включается только при реальном переходе;
-            # повторные события не перезапускают индикатор и не вызывают лишнюю перерисовку.
-            if (self.progress.minimum(), self.progress.maximum()) != (0, 0):
-                self.progress.setRange(0, 0)
-            if self.progress.toolTip() != text:
-                self.progress.setToolTip(text)
-            if self.status_label.text() != text:
-                self.status_label.setText(text)
+            # Unknown total stays indeterminate. Never manufacture a percentage
+            # for a phase whose amount of work is not exposed by the algorithm.
+            self.progress.setRange(0, 0)
+            self.progress.setToolTip(text)
+            self.status_label.setText(text)
 
     def _on_run_succeeded(self, node_id: str, outcome: Any) -> None:
         persistence_error = None

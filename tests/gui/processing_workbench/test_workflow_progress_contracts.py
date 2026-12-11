@@ -16,7 +16,7 @@ LMFIT = ROOT / "src/roc_mcs/fitting/backends/lmfit_backend.py"
 def test_worker_progress_is_forwarded_to_gui_and_throttled():
     source = WORKBENCH.read_text(encoding="utf-8")
     assert "progress = pyqtSignal(str, str, int, int)" in source
-    assert "task.signals.progress.connect(self._on_run_progress)" in source
+    assert "self._on_run_progress, Qt.ConnectionType.QueuedConnection" in source
     assert "executor.execute_node(" in source
     assert "progress_callback=report_progress" in source
     assert "time.monotonic()" in source
@@ -34,14 +34,17 @@ def test_indeterminate_mode_is_used_only_when_no_total_is_known():
     assert "self.progress.setRange(0, 100)" in method
     assert "else:" in method
     assert "self.progress.setRange(0, 0)" in method
-    assert "Неопределённый режим включается только при реальном переходе" in method
+    assert "self.progress.setRange(0, 0)" in method
+    assert "if self.progress.value() != percent" not in method
+    assert "if self.status_label.text() != status" not in method
     assert 'QProgressBar#workflowProgressBar::chunk' in source
     assert "class _WorkflowProgressBar(QProgressBar):" in source
     progress_start = source.index("class _WorkflowProgressBar(QProgressBar):")
     progress_end = source.index("\n\nclass _PopupDragTitle", progress_start)
     progress_class = source[progress_start:progress_end]
-    assert "def paintEvent(" not in progress_class
-    assert "QPainter" not in progress_class
+    assert "def paintEvent(self, event)" in progress_class
+    assert "painter.drawRoundedRect" in progress_class
+    assert "QPainter" in source
     assert "self.progress = _WorkflowProgressBar()" in source
 
 
@@ -80,10 +83,11 @@ def test_both_fit_backends_report_completed_pixels_and_jax_keeps_one_stable_phas
     lmfit = LMFIT.read_text(encoding="utf-8")
     assert "progress_callback=report_progress" in pipeline
     assert "total_pixels = sum(len(group.pixel_id) for group in prepared.groups.values())" in jax
-    assert '"JAX · подгонка + оценка ошибок θ₀"' in jax
+    assert 'progress_label = "JAX · подгонка пикселей"' in jax
     assert 'report(progress_label, 0)' in jax
     assert 'report(progress_label, processed_pixels)' in jax
     assert 'report("JAX · оценка ошибок центров θ₀"' not in jax
+    assert '"JAX · подгонка + оценка ошибок θ₀"' not in jax
     assert 'report("JAX · подгонка пикселей"' not in jax
     assert "processed_pixels += int(n_actual)" in jax
     assert "_make_jax_center_uncertainty_estimator" in jax

@@ -177,16 +177,19 @@ def test_embedded_restore_action_is_an_icon_toolbutton_in_the_left_toolbar():
     ET.parse(icon)
 
 
-def test_progress_bar_uses_native_qt_painting_without_reentrant_qpainter():
+def test_progress_bar_matches_the_pre_uncertainty_workbench_renderer():
     source = WORKBENCH.read_text(encoding="utf-8")
     start = source.index("class _WorkflowProgressBar(QProgressBar):")
     end = source.index("\n\nclass _PopupDragTitle", start)
     progress = source[start:end]
 
-    # QProgressBar owns its paint lifecycle. A custom QPainter(self) here can
-    # re-enter QWidget painting; determinate stability belongs in state updates.
-    assert "def paintEvent(" not in progress
-    assert "QPainter" not in progress
+    # Preserve the known-stable renderer from the pre-uncertainty Workbench.
+    # It uses QRect/QRect-like geometry only; no QRectF dependency or nested repaint.
+    assert "def paintEvent(self, event)" in progress
+    assert "painter = QPainter(self)" in progress
+    assert "painter.drawRoundedRect" in progress
+    assert "painter.end()" in progress
+    assert "QRectF" not in progress
     assert "self.progress = _WorkflowProgressBar()" in source
     assert 'QProgressBar#workflowProgressBar::chunk' in source
     assert 'self.progress.setTextVisible(False)' in source

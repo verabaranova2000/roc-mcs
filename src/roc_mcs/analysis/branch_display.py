@@ -27,7 +27,6 @@ _PARAMETER_INFO: dict[str, tuple[str, str]] = {
     # Keep units explicit in the map menu/colorbar instead of using a bare θ.
     "theta": ("Положение центра θ", "″"),
     "theta0": ("Положение центра θ₀", "″"),
-    "theta_se_arcsec": ("Стандартная ошибка центра θ₀", "″"),
     "theta_fit": ("Fitted-центр θ", "″"),
     "center_theta": ("Центр θ", "″"),
     "theta_detected": ("Обнаруженный центр θ", "″"),
@@ -82,17 +81,86 @@ def default_branch_color(branch_id: int) -> str:
     return "#{:02X}{:02X}{:02X}".format(*channels)
 
 
+_RGB_COLOR_BITS = 24
+_RGB_COLOR_COUNT = 1 << _RGB_COLOR_BITS
+_RGB_COLOR_MASK = _RGB_COLOR_COUNT - 1
+_LEGACY_COLOR_CANDIDATES = 32
+
+
+def _rgb_color_is_suitable_for_branch(rgb: int) -> bool:
+    """Avoid nearly grey and almost invisible colors for generated branches."""
+    red = (rgb >> 16) & 0xFF
+    green = (rgb >> 8) & 0xFF
+    blue = rgb & 0xFF
+    chroma = max(red, green, blue) - min(red, green, blue)
+    # Relative luminance in linear-light sRGB.
+    channels = []
+    for value in (red, green, blue):
+        channel = value / 255.0
+        channels.append(
+            channel / 12.92 if channel <= 0.04045
+            else ((channel + 0.055) / 1.055) ** 2.4
+        )
+    luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+    return chroma >= 72 and 0.075 <= luminance <= 0.86
+
+
+def _hashed_rgb_permutation(branch_id: int) -> tuple[int, int]:
+    """Return a deterministic full-period permutation of the 24-bit RGB space."""
+    seed = hashlib.sha256(f"roc-mcs-branch-color-v1:{int(branch_id)}".encode("ascii")).digest()
+    start = int.from_bytes(seed[:3], "big")
+    # An odd step is coprime with 2**24, so this sequence visits every RGB value
+    # exactly once before repeating. This gives a finite, exhaustive fallback.
+    step = int.from_bytes(seed[3:6], "big") | 1
+    step &= _RGB_COLOR_MASK
+    if step == 0:
+        step = 1
+    return start, step
+
+
 def _unused_default_branch_color(branch_id: int, used: set[str]) -> str:
-    """Return a stable generated color that is not already assigned."""
+    """Return a deterministic unused color; never fail at an arbitrary palette size.
+
+    The established HLS color and a short sequence of its legacy alternatives
+    are retained first. If those candidates are occupied, a hash-seeded
+    permutation searches the complete 24-bit RGB space. Readable saturated
+    colors are preferred; if those are exhausted, the first remaining RGB color
+    is used. Search therefore has no arbitrary palette-size limit.
+    """
+    branch_id = int(branch_id)
     golden_angle = 0.6180339887498949
-    for attempt in range(512):
-        hue = (int(branch_id) * golden_angle + 0.08 + attempt * 0.071) % 1.0
+    for attempt in range(_LEGACY_COLOR_CANDIDATES):
+        hue = (branch_id * golden_angle + 0.08 + attempt * 0.071) % 1.0
         red, green, blue = colorsys.hls_to_rgb(hue, 0.515, 0.72)
         channels = [int(round(channel * 255.0)) for channel in (red, green, blue)]
         candidate = "#{:02X}{:02X}{:02X}".format(*channels)
         if candidate not in used:
             return candidate
-    raise RuntimeError("Не удалось подобрать уникальный цвет ветви")
+
+    if len(used) >= _RGB_COLOR_COUNT:
+        raise RuntimeError(
+            "Невозможно назначить цвет ветви: заняты все 24-битные RGB-цвета."
+        )
+
+    start, step = _hashed_rgb_permutation(branch_id)
+    first_available: str | None = None
+    for attempt in range(_RGB_COLOR_COUNT):
+        rgb = (start + attempt * step) & _RGB_COLOR_MASK
+        candidate = f"#{rgb:06X}"
+        if candidate in used:
+            continue
+        if first_available is None:
+            first_available = candidate
+        if _rgb_color_is_suitable_for_branch(rgb):
+            return candidate
+
+    # The exhaustive pass can reach here only when every unused color is outside
+    # the preferred visual range. Preserve uniqueness rather than failing.
+    if first_available is not None:
+        return first_available
+    raise RuntimeError(
+        "Невозможно назначить цвет ветви: исчерпано пространство 24-битных RGB-цветов."
+    )
 
 
 def normalize_branch_colors(
@@ -301,9 +369,16 @@ def fitted_branch_parameter_columns() -> tuple[str, ...]:
         "x", "y", "component_id", "peak_id", "pixel_id", "n_components",
         "model", "fit_success", "prominence", "height",
         "theta0", "theta_fit", "center_theta", "theta", "theta_detected",
-        "theta_se_arcsec", "theta_se_status", "theta_se_method", "theta_se_dof", "theta_se_condition",
         *model_columns,
     )))
+
+
+def fitted_branch_uncertainty_columns() -> tuple[str, ...]:
+    """Columns transported to Branch artifacts, but excluded from map previews."""
+    return (
+        "theta_se_arcsec", "theta_se_status", "theta_se_method",
+        "theta_se_dof", "theta_se_condition",
+    )
 
 
 def _crossing_x(x0: float, y0: float, x1: float, y1: float, level: float) -> float:

@@ -532,10 +532,7 @@ def fit_jax(
 
     results = []
     processed_pixels = 0
-    progress_label = (
-        "JAX · подгонка + оценка ошибок θ₀"
-        if compute_center_uncertainty else "JAX · подгонка пикселей"
-    )
+    progress_label = "JAX · подгонка пикселей"
     if total_pixels > 0:
         # Диапазон известен до первой компиляции batch-солвера: вместо
         # анимированного busy-индикатора сразу показываем устойчивые 0%.

@@ -199,6 +199,11 @@ def test_fit_and_branch_artifact_roundtrip_preserves_center_se_and_schema(tmp_pa
     assert branch_catalog["theta_se_arcsec"].tolist() == [0.01, 0.02]
     assert branch_catalog["theta_se_status"].tolist() == ["available", "available"]
     assert loaded_branch.metadata["center_uncertainty"] == metadata["center_uncertainty"]
+    from roc_mcs.analysis.branch_display import (
+        fitted_branch_parameter_columns, fitted_branch_uncertainty_columns,
+    )
+    assert set(fitted_branch_uncertainty_columns()).issubset(branch_catalog.columns)
+    assert not (set(fitted_branch_uncertainty_columns()) & set(fitted_branch_parameter_columns()))
 
 
 def test_native_resource_monitor_imports_are_kept_without_fallback_module():
