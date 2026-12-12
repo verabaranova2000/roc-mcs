@@ -1,5 +1,53 @@
 from __future__ import annotations
 
+import math
+import sys
+import types
+
+import pytest
+
+from roc_mcs.diffraction_geometry import silicon_monochromator as mono_module
+
+
+class _XraylibPlotStub(types.ModuleType):
+    KEV2ANGST = 12.39841930
+    KA1_LINE = 101
+    KA2_LINE = 102
+
+    def __init__(self):
+        super().__init__("xraylib")
+
+    def Crystal_GetCrystal(self, name):
+        if name != "Si":
+            raise ValueError(name)
+        a = 5.43070
+        return {"name": "Si", "a": a, "b": a, "c": a,
+                "alpha": 90.0, "beta": 90.0, "gamma": 90.0, "volume": a**3}
+
+    def Crystal_dSpacing(self, crystal, h, k, l):
+        return float(crystal["a"]) / math.sqrt(h*h+k*k+l*l)
+
+    def Bragg_angle(self, crystal, energy_kev, h, k, l):
+        wavelength = self.KEV2ANGST / float(energy_kev)
+        d = self.Crystal_dSpacing(crystal, h, k, l)
+        return math.asin(wavelength/(2.0*d))
+
+    def LineEnergy(self, atomic_number, line):
+        if atomic_number != 42:
+            raise ValueError(atomic_number)
+        return {self.KA1_LINE: 17.47910, self.KA2_LINE: 17.37418}[line]
+
+
+@pytest.fixture
+def _xraylib_for_mono_plots(monkeypatch):
+    monkeypatch.setitem(sys.modules, "xraylib", _XraylibPlotStub())
+    mono_module._load_xraylib.cache_clear()
+    mono_module._silicon_record.cache_clear()
+    yield
+    mono_module._load_xraylib.cache_clear()
+    mono_module._silicon_record.cache_clear()
+
+
 import matplotlib
 
 matplotlib.use("Agg", force=True)
@@ -251,7 +299,7 @@ def test_incident_beam_height_is_consistent_across_orthographic_and_3d_views():
     scene.clear()
 
 
-def test_optional_monochromator_renders_two_paths_in_all_four_views():
+def test_optional_monochromator_renders_two_paths_in_all_four_views(_xraylib_for_mono_plots):
     geometry = InstrumentGeometry(monochromator_enabled=True)
     for key in "abcd":
         figure = make_panel_figure(geometry, key)
@@ -284,7 +332,7 @@ def test_monochromator_disabled_keeps_original_beam_artists_and_hides_optics():
         figure.clear()
 
 
-def test_monochromator_enabled_replaces_the_old_upstream_beam_line_in_side_view():
+def test_monochromator_enabled_replaces_the_old_upstream_beam_line_in_side_view(_xraylib_for_mono_plots):
     from roc_mcs.diffraction_geometry.silicon_monochromator import trace_silicon_bragg_monochromator
 
     geometry = InstrumentGeometry(monochromator_enabled=True)
@@ -296,3 +344,22 @@ def test_monochromator_enabled_replaces_the_old_upstream_beam_line_in_side_view(
     # The former full-width +X beam annotation is not drawn before the crystal.
     assert not any(text.get_text() == r"$\vec{k}_i$  (+X)" for text in axes.texts)
     figure.clear()
+
+
+def test_monochromator_roll_is_visible_as_horizontal_dispersion_in_plan_and_end_views(_xraylib_for_mono_plots):
+    import numpy as np
+
+    geometry = InstrumentGeometry(monochromator_enabled=True, monochromator_roll_deg=90.0)
+    plan = make_panel_figure(geometry, "c")
+    plan_text = " ".join(text.get_text() for text in plan.axes[0].texts)
+    assert "ΔY=" in plan_text and "ΔZ=" in plan_text
+    assert "ΔY=+" in plan_text
+    plan.canvas.draw()
+    plan.clear()
+
+    end = make_panel_figure(geometry, "b")
+    end_text = " ".join(text.get_text() for text in end.axes[0].texts)
+    assert "ΔY=" in end_text and "ΔZ=" in end_text
+    assert "ΔZ=+0.000" in end_text or "ΔZ=-0.000" in end_text
+    end.canvas.draw()
+    end.clear()

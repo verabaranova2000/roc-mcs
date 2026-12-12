@@ -1,54 +1,96 @@
-"""Geometric ray model for a single asymmetric Si Bragg monochromator.
+"""Central-ray geometry for a flat, asymmetric Si Bragg monochromator.
 
-This module deliberately models the central geometrical rays only. It does not
-solve dynamical diffraction, Darwin curves, source phase space, absorption or
-polarization. The two characteristic lines are treated as rays from one
-schematic tube focal point that meet the same flat reflecting crystal at the
-angles required by first-order Bragg diffraction.
+Crystallographic data and Bragg angles are obtained from xraylib at runtime:
+``Crystal_GetCrystal('Si')``, ``Crystal_dSpacing`` and ``Bragg_angle``.
+The ray paths, source point, crystal pose and detector-plane intersections are
+then constructed explicitly with vector geometry. xraylib is not a ray tracer
+and does not determine the laboratory orientation of the crystal.
 
-The Kα1 exit ray is the reference ray and is constrained to the existing LAB
-+X incident-beam direction. The crystal reflection-plane orientation follows
-from that constraint. The surface cut is then rotated from the reflecting
-planes by the signed asymmetry angle alpha.
+The Kα1 exit ray is the instrument reference direction (+LAB X). A signed
+roll rotates the complete monochromator/source construction around that ray.
+This leaves Kα1 unchanged while rotating the Kα2 dispersion from vertical
+(X-Z) towards horizontal (X-Y). The point-source location is rotated together
+with the crystal so both spectral paths remain geometrically consistent.
+
+This is a central-ray model. It does not calculate dynamical diffraction,
+rocking curves, Darwin width, reflectivity, source phase space, tube spectrum,
+absorption or polarization.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import importlib
 import math
 from typing import Iterable
 
 import numpy as np
 
-SI_LATTICE_PARAMETER_ANGSTROM = 5.431020511  # NIST value at 300 K, IUCr International Tables
-MO_K_ALPHA1_ANGSTROM = 0.709316547  # project calibration value used in the quartz notebooks
-MO_K_ALPHA2_ANGSTROM = 0.713595493  # project calibration value used in the quartz notebooks
+# Existing project-calibrated spectral values are retained as the compatibility
+# default. An explicit xraylib option obtains Mo Kα1/Kα2 line energies through
+# LineEnergy(42, KA1_LINE/KA2_LINE), then converts them using xraylib.KEV2ANGST.
+MO_K_ALPHA1_ANGSTROM = 0.709316547
+MO_K_ALPHA2_ANGSTROM = 0.713595493
+MO_ATOMIC_NUMBER = 42
+SI_LATTICE_PARAMETER_ANGSTROM = 5.431020511  # NIST CODATA, natural Si at 22.5 °C
 
-# Diamond-cubic Si allowed-reflection rule: all odd, or all even with h+k+l=4n.
-# Common low-index reflections shown as quick UI choices. The parser also
-# accepts any positive/zero-index triplet allowed by the diamond-cubic Si
-# extinction rule; Bragg accessibility is checked for both project wavelengths
-# when the complete ray trace is evaluated.
 SILICON_ALLOWED_REFLECTIONS: tuple[tuple[int, int, int], ...] = (
-    (1, 1, 1),
-    (2, 2, 0),
-    (3, 1, 1),
-    (4, 0, 0),
-    (3, 3, 1),
-    (4, 2, 2),
-    (5, 1, 1),
-    (4, 4, 0),
+    (1, 1, 1), (2, 2, 0), (3, 1, 1), (4, 0, 0),
+    (3, 3, 1), (4, 2, 2), (5, 1, 1), (4, 4, 0),
 )
 
 _EPS = 1.0e-12
 
 
 def _cross2(a: np.ndarray, b: np.ndarray) -> float:
-    """Signed scalar cross product in the X–Z drawing plane."""
+    """Signed scalar cross product in the local X-Z dispersion plane."""
     return float(a[0] * b[1] - a[1] * b[0])
 
 
 def _unit2(angle_rad: float) -> np.ndarray:
     return np.array((math.cos(angle_rad), math.sin(angle_rad)), dtype=float)
+
+
+@lru_cache(maxsize=1)
+def _load_xraylib():
+    """Load the diffraction-capable xraylib API lazily.
+
+    xraylib is only required when the monochromator is enabled; the legacy
+    instrument geometry with the monochromator switched off remains usable
+    without importing it.
+    """
+    try:
+        xraylib = importlib.import_module("xraylib")
+    except ImportError as exc:
+        raise RuntimeError(
+            "Для расчёта монохроматора требуется xraylib >= 4.3.0. "
+            "Установите пакет в то же Python-окружение, из которого запускается "
+            "launch_instrument_kinematics.bat: python -m pip install 'xraylib>=4.3.0'."
+        ) from exc
+
+    required = (
+        "Crystal_GetCrystal", "Crystal_dSpacing", "Bragg_angle", "KEV2ANGST",
+        "LineEnergy", "KA1_LINE", "KA2_LINE",
+    )
+    missing = [name for name in required if not hasattr(xraylib, name)]
+    if missing:
+        raise RuntimeError(
+            "Установленная xraylib не предоставляет полный API дифракции/линий "
+            f"(отсутствуют {', '.join(missing)}); требуется xraylib >= 4.3.0."
+        )
+    return xraylib
+
+
+@lru_cache(maxsize=1)
+def _silicon_record():
+    xraylib = _load_xraylib()
+    try:
+        record = xraylib.Crystal_GetCrystal("Si")
+    except Exception as exc:  # xraylib reports its own native errors
+        raise RuntimeError(f"xraylib не смог загрузить кристалл Si: {exc}") from exc
+    if not record:
+        raise RuntimeError("В базе xraylib отсутствует запись кристалла 'Si'.")
+    return record
 
 
 def format_silicon_hkl(hkl: Iterable[int]) -> str:
@@ -60,7 +102,7 @@ def format_silicon_hkl(hkl: Iterable[int]) -> str:
 
 
 def parse_silicon_hkl(value: str | Iterable[int]) -> tuple[int, int, int]:
-    """Parse and validate an allowed diamond-cubic Si reflection."""
+    """Parse a Si reflection and apply its exact diamond-cubic extinction rule."""
     if isinstance(value, str):
         token = value.strip().replace("(", "").replace(")", "").replace(",", " ")
         pieces = token.split()
@@ -90,26 +132,68 @@ def parse_silicon_hkl(value: str | Iterable[int]) -> tuple[int, int, int]:
     if not (all_odd or all_even_allowed):
         raise ValueError(
             f"Si({format_silicon_hkl(hkl)}) запрещён правилом погасаний алмазной структуры; "
-            "разрешены все нечётные hkl или все чётные при h+k+l=4n"
+            "разрешены все нечётные индексы либо все чётные при h+k+l=4n"
         )
     return hkl  # type: ignore[return-value]
 
 
-def silicon_d_spacing_angstrom(
-    hkl: str | Iterable[int],
-    lattice_parameter_angstrom: float = SI_LATTICE_PARAMETER_ANGSTROM,
-) -> float:
-    """Cubic Si interplanar spacing ``a / sqrt(h²+k²+l²)`` in ångströms."""
-    indices = parse_silicon_hkl(hkl)
-    a = float(lattice_parameter_angstrom)
+def _validated_silicon_crystal(
+    hkl: tuple[int, int, int],
+    lattice_parameter_angstrom: float | None = None,
+    cell_source: str = "nist_codata_2018",
+):
+    """Return an isolated xraylib Si record with an explicitly selected cell metric.
+
+    The xraylib Si record can carry a legacy 298.15 K lattice parameter
+    (5.43070 Å in the database snapshot verified for this implementation). The project previously used the
+    NIST CODATA value 5.431020511 Å at 22.5 °C. To avoid silently changing
+    existing geometry, that NIST metric remains the default, but the d-spacing
+    and Bragg-angle calculations are still performed by xraylib. Select
+    ``xraylib_database`` to use the cell metric exactly as supplied by the
+    installed xraylib crystal database. Any override is applied to a copy;
+    the cached database record is never mutated.
+    """
+    del hkl  # validated by the caller; retained in the signature for readability
+    record = _silicon_record()
+    source = str(cell_source).strip().lower()
+    if source not in {"nist_codata_2018", "xraylib_database"}:
+        raise ValueError(
+            "Источник метрики Si должен быть 'nist_codata_2018' или 'xraylib_database'"
+        )
+    if lattice_parameter_angstrom is not None:
+        a = float(lattice_parameter_angstrom)
+    elif source == "nist_codata_2018":
+        a = SI_LATTICE_PARAMETER_ANGSTROM
+    else:
+        a = float(record["a"])
     if not math.isfinite(a) or a <= 0.0:
         raise ValueError("Параметр решётки Si должен быть положительным и конечным")
-    h, k, l = indices
-    return a / math.sqrt(h*h + k*k + l*l)
+    copied = dict(record)
+    copied.update(a=a, b=a, c=a, alpha=90.0, beta=90.0, gamma=90.0, volume=a ** 3)
+    return copied
+
+
+def silicon_d_spacing_angstrom(
+    hkl: str | Iterable[int],
+    lattice_parameter_angstrom: float | None = None,
+    *,
+    cell_source: str = "nist_codata_2018",
+) -> float:
+    """Return Si d-spacing from xraylib ``Crystal_dSpacing`` in ångströms."""
+    indices = parse_silicon_hkl(hkl)
+    xraylib = _load_xraylib()
+    crystal = _validated_silicon_crystal(indices, lattice_parameter_angstrom, cell_source)
+    try:
+        spacing = float(xraylib.Crystal_dSpacing(crystal, *indices))
+    except Exception as exc:
+        raise ValueError(f"xraylib не вычислил d для Si({format_silicon_hkl(indices)}): {exc}") from exc
+    if not math.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError(f"xraylib вернул недопустимое d для Si({format_silicon_hkl(indices)})")
+    return spacing
 
 
 def bragg_angle_rad(wavelength_angstrom: float, d_spacing_angstrom: float) -> float:
-    """First-order Bragg angle in radians; raises if the reflection is inaccessible."""
+    """Generic first-order Bragg relation; retained as a transparent reference helper."""
     wavelength = float(wavelength_angstrom)
     spacing = float(d_spacing_angstrom)
     if not math.isfinite(wavelength) or wavelength <= 0.0:
@@ -124,20 +208,87 @@ def bragg_angle_rad(wavelength_angstrom: float, d_spacing_angstrom: float) -> fl
     return math.asin(ratio)
 
 
+def molybdenum_kalpha_wavelengths_angstrom(source: str = "project_calibrated") -> tuple[float, float]:
+    """Return Mo Kα wavelengths from project calibration or xraylib line energies.
+
+    ``project_calibrated`` preserves values used in the quartz analysis notebooks.
+    ``xraylib`` uses the library's Mo KL3/KL2 transition energies; those energies
+    determine wavelength only, never the ray direction.
+    """
+    key = str(source).strip().lower()
+    if key in {"project", "project_calibrated", "calibrated"}:
+        return MO_K_ALPHA1_ANGSTROM, MO_K_ALPHA2_ANGSTROM
+    if key != "xraylib":
+        raise ValueError("Источник спектральных данных должен быть 'project_calibrated' или 'xraylib'")
+    xraylib = _load_xraylib()
+    e1 = float(xraylib.LineEnergy(MO_ATOMIC_NUMBER, int(xraylib.KA1_LINE)))
+    e2 = float(xraylib.LineEnergy(MO_ATOMIC_NUMBER, int(xraylib.KA2_LINE)))
+    conversion = float(xraylib.KEV2ANGST)
+    if not all(math.isfinite(value) and value > 0.0 for value in (e1, e2, conversion)):
+        raise ValueError("xraylib вернул недопустимую энергию Mo Kα или константу KEV2ANGST")
+    if e1 <= e2:
+        raise ValueError("xraylib Mo Kα: ожидается E(Kα₁) > E(Kα₂)")
+    return conversion / e1, conversion / e2
+
+
+def _xraylib_bragg_data(
+    hkl: tuple[int, int, int],
+    wavelengths_angstrom: tuple[float, float],
+    lattice_parameter_angstrom: float | None = None,
+    cell_source: str = "nist_codata_2018",
+) -> tuple[float, float, float, float, float, float]:
+    """Return d, theta1, theta2, E1/E2 and selected cubic a using xraylib."""
+    xraylib = _load_xraylib()
+    crystal = _validated_silicon_crystal(hkl, lattice_parameter_angstrom, cell_source)
+    wavelength1, wavelength2 = map(float, wavelengths_angstrom)
+    hc = float(xraylib.KEV2ANGST)
+    energy1, energy2 = hc / wavelength1, hc / wavelength2
+    try:
+        d_spacing = float(xraylib.Crystal_dSpacing(crystal, *hkl))
+        theta1 = float(xraylib.Bragg_angle(crystal, energy1, *hkl))
+        theta2 = float(xraylib.Bragg_angle(crystal, energy2, *hkl))
+    except Exception as exc:
+        raise ValueError(
+            f"xraylib не смог рассчитать Si({format_silicon_hkl(hkl)}) для "
+            f"Mo Kα (E₁={energy1:.8g}, E₂={energy2:.8g} keV): {exc}"
+        ) from exc
+    if not all(math.isfinite(value) and value > 0.0 for value in (d_spacing, theta1, theta2)):
+        raise ValueError("xraylib вернул недопустимое d-spacing или угол Брэгга")
+    if max(theta1, theta2) >= math.pi / 2.0:
+        raise ValueError("xraylib вернул угол Брэгга вне интервала (0°, 90°)")
+    # Cross-check two independent xraylib outputs against the first-order Bragg law.
+    for wavelength, theta in ((wavelength1, theta1), (wavelength2, theta2)):
+        expected = wavelength / (2.0 * d_spacing)
+        if not math.isclose(math.sin(theta), expected, rel_tol=2.0e-8, abs_tol=2.0e-11):
+            raise RuntimeError(
+                "Несогласованные результаты xraylib: Bragg_angle и Crystal_dSpacing "
+                "не удовлетворяют sin(theta_B)=lambda/(2d). Проверьте версию xraylib и единицы."
+            )
+    return d_spacing, theta1, theta2, energy1, energy2, float(crystal["a"])
+
+
+def _rotation_about_x(angle_rad: float) -> np.ndarray:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return np.array(((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c)), dtype=float)
+
+
 @dataclass(frozen=True)
 class SiliconBraggRayTrace:
-    """Central-ray geometry for Kα₁ and Kα₂ at one flat Si Bragg crystal.
-
-    Coordinates are LAB millimetres in the X–Z dispersion plane; Y is zero
-    for all central rays. ``surface_offset_kalpha2_mm`` is measured along the
-    crystal surface from the Kα₁ reflection point to the Kα₂ reflection point.
-    """
+    """Central-ray geometry in LAB millimetres after the monochromator roll."""
 
     hkl: tuple[int, int, int]
     d_spacing_angstrom: float
     theta_kalpha1_deg: float
     theta_kalpha2_deg: float
+    energy_kalpha1_kev: float
+    energy_kalpha2_kev: float
+    wavelength_kalpha1_angstrom: float
+    wavelength_kalpha2_angstrom: float
+    spectral_source: str
+    cell_source: str
+    lattice_parameter_angstrom: float
     asymmetry_deg: float
+    roll_deg: float
     asymmetry_factor_magnitude: float
     asymmetry_factor_kalpha2_magnitude: float
     plane_angle_deg: float
@@ -149,6 +300,7 @@ class SiliconBraggRayTrace:
     surface_tangent: np.ndarray
     surface_normal: np.ndarray
     plane_tangent: np.ndarray
+    dispersion_direction: np.ndarray
     incident_direction_kalpha1: np.ndarray
     incident_direction_kalpha2: np.ndarray
     exit_direction_kalpha1: np.ndarray
@@ -160,12 +312,17 @@ class SiliconBraggRayTrace:
 
     @property
     def exit_separation_arcsec(self) -> float:
-        """Signed Kα₂ exit-direction angle relative to Kα₁, in arcseconds."""
-        angle = math.atan2(
-            float(self.exit_direction_kalpha2[2]),
-            float(self.exit_direction_kalpha2[0]),
-        )
-        return math.degrees(angle) * 3600.0
+        """Signed Kα₂/Kα₁ angular split along the rotated dispersion direction."""
+        k1 = self.exit_direction_kalpha1 / np.linalg.norm(self.exit_direction_kalpha1)
+        k2 = self.exit_direction_kalpha2 / np.linalg.norm(self.exit_direction_kalpha2)
+        transverse = float(np.dot(k2, self.dispersion_direction))
+        longitudinal = float(np.dot(k2, k1))
+        return math.degrees(math.atan2(transverse, longitudinal)) * 3600.0
+
+    @property
+    def sample_plane_separation_mm(self) -> np.ndarray:
+        """Kα₂ minus Kα₁ intersection displacement in the Y-Z sample plane."""
+        return self.exit_endpoint_kalpha2 - self.exit_endpoint_kalpha1
 
 
 def trace_silicon_bragg_monochromator(
@@ -173,39 +330,50 @@ def trace_silicon_bragg_monochromator(
     beam_point: Iterable[float],
     hkl: str | Iterable[int] = "400",
     asymmetry_deg: float = 0.0,
+    roll_deg: float = 0.0,
     source_to_crystal_mm: float = 250.0,
     crystal_to_sample_mm: float = 250.0,
     crystal_length_mm: float = 36.0,
     crystal_thickness_mm: float = 3.0,
     crystal_width_mm: float = 20.0,
-    wavelength_kalpha1_angstrom: float = MO_K_ALPHA1_ANGSTROM,
-    wavelength_kalpha2_angstrom: float = MO_K_ALPHA2_ANGSTROM,
-    lattice_parameter_angstrom: float = SI_LATTICE_PARAMETER_ANGSTROM,
+    wavelength_kalpha1_angstrom: float | None = None,
+    wavelength_kalpha2_angstrom: float | None = None,
+    wavelength_source: str = "project_calibrated",
+    cell_source: str = "nist_codata_2018",
+    lattice_parameter_angstrom: float | None = None,
 ) -> SiliconBraggRayTrace:
-    """Trace the two Mo Kα central rays through one asymmetric Si Bragg plate.
+    """Trace Mo Kα₁/Kα₂ central rays through a flat single-crystal Si plate.
 
-    Conventions
-    -----------
-    * LAB +X is the existing incident direction toward the specimen; +Z is up.
-    * The dispersion plane is LAB X–Z.
-    * Kα₁ exits exactly along LAB +X, so this addition cannot rotate or shift
-      the existing instrument beam.
-    * The reflecting (hkl) planes and the crystal surface are distinct. A
-      signed ``asymmetry_deg`` rotates the surface tangent from the reflecting
-      plane tangent; zero means that the surface is parallel to (hkl).
-    * A common point source is used as a schematic finite-divergence model:
-      the two Bragg-selected incident rays leave the same focal point and hit
-      different points on the plate. Actual focal-spot extent is not modelled.
+    The unrolled local dispersion plane is X-Z. The reflecting lattice planes
+    are oriented so that the Kα₁ reflected ray is exactly +LAB X. ``roll_deg``
+    is a right-handed rotation of the complete optical construction about the
+    Kα₁ exit line (parallel to +X and passing through its reflection point).
+    Positive +90° rotates the original negative-Z Kα₂ split towards +Y.
 
-    This is a central-ray construction, not a dynamical-diffraction solution.
+    The point source is not assigned two emission directions. It emits both
+    characteristic wavelengths into a continuum of directions; the Si Bragg
+    condition selects the two central incident directions. The common source
+    point is derived from the Kα₁ reflection point, Bragg geometry and the
+    configured source-to-crystal distance. It is rotated with the monochromator.
     """
     indices = parse_silicon_hkl(hkl)
-    d_spacing = silicon_d_spacing_angstrom(indices, lattice_parameter_angstrom)
-    theta1 = bragg_angle_rad(wavelength_kalpha1_angstrom, d_spacing)
-    theta2 = bragg_angle_rad(wavelength_kalpha2_angstrom, d_spacing)
-    alpha = math.radians(float(asymmetry_deg))
-    if not math.isfinite(alpha):
-        raise ValueError("Асимметрия α должна быть конечной")
+    selected_wavelengths = molybdenum_kalpha_wavelengths_angstrom(wavelength_source)
+    wavelength1 = selected_wavelengths[0] if wavelength_kalpha1_angstrom is None else float(wavelength_kalpha1_angstrom)
+    wavelength2 = selected_wavelengths[1] if wavelength_kalpha2_angstrom is None else float(wavelength_kalpha2_angstrom)
+    if not all(math.isfinite(value) and value > 0.0 for value in (wavelength1, wavelength2)):
+        raise ValueError("Длины волн Mo Kα должны быть положительными и конечными")
+    if wavelength1 >= wavelength2:
+        raise ValueError("Для дублета Mo ожидается λ(Kα₁) < λ(Kα₂)")
+
+    d_spacing, theta1, theta2, energy1, energy2, lattice_parameter = _xraylib_bragg_data(
+        indices, (wavelength1, wavelength2), lattice_parameter_angstrom, cell_source
+    )
+    alpha_deg = float(asymmetry_deg)
+    roll_deg_value = float(roll_deg)
+    if not math.isfinite(alpha_deg) or not math.isfinite(roll_deg_value):
+        raise ValueError("Асимметрия α и поворот монохроматора должны быть конечными")
+    alpha = math.radians(alpha_deg)
+    roll = math.radians(roll_deg_value)
     theta_min = min(theta1, theta2)
     if abs(alpha) >= theta_min - 1.0e-9:
         raise ValueError(
@@ -225,28 +393,22 @@ def trace_silicon_bragg_monochromator(
     beam = np.asarray(tuple(beam_point), dtype=float)
     if beam.shape != (3,) or not np.isfinite(beam).all():
         raise ValueError("beam_point должен быть конечной точкой LAB (X, Y, Z)")
-    # The existing beam is defined along +X and lies in the X-Z dispersion plane.
-    # Place the Kα₁ diffraction point upstream on that exact line.
     p1 = beam - np.array((sample_distance, 0.0, 0.0), dtype=float)
 
-    # With Kα₁ exit angle 0°, the reflecting-plane tangent is +theta₁.
-    # Specular construction around the reflecting planes gives the incident
-    # directions phi_i = theta_B + theta_1 and exit phi_f = theta_1 - theta_B.
+    # Local X-Z dispersion plane; directions follow the vector Bragg/reflection
+    # condition. Kα1 is the fixed +X reference reflected direction.
     plane_angle = theta1
-    phi_i1 = plane_angle + theta1
-    phi_i2 = plane_angle + theta2
-    phi_f1 = plane_angle - theta1  # exactly zero by construction
-    phi_f2 = plane_angle - theta2
-
+    phi_i1 = 2.0 * theta1
+    phi_i2 = theta1 + theta2
+    phi_f1 = 0.0
+    phi_f2 = theta1 - theta2
     ki1_2d = _unit2(phi_i1)
     ki2_2d = _unit2(phi_i2)
     kf1_2d = _unit2(phi_f1)
     kf2_2d = _unit2(phi_f2)
     source_xz = np.array((p1[0], p1[2]), dtype=float) - source_distance * ki1_2d
 
-    # The cut surface is rotated by alpha relative to the reflecting planes.
-    # For positive alpha, the grazing angles to the surface are theta_B-alpha
-    # on incidence and theta_B+alpha on exit (standard Bragg asymmetry convention).
+    # The cut surface differs from the reflecting lattice planes by alpha.
     surface_angle = plane_angle + alpha
     surface_tangent_2d = _unit2(surface_angle)
     ray_offset = np.array((p1[0], p1[2]), dtype=float) - source_xz
@@ -267,18 +429,29 @@ def trace_silicon_bragg_monochromator(
             "увеличьте длину Si или уточните геометрию источника"
         )
 
-    # Embed the X-Z rays in 3D LAB.
-    source = np.array((source_xz[0], beam[1], source_xz[1]), dtype=float)
-    p2 = np.array((p2_xz[0], beam[1], p2_xz[1]), dtype=float)
-    ki1 = np.array((ki1_2d[0], 0.0, ki1_2d[1]), dtype=float)
-    ki2 = np.array((ki2_2d[0], 0.0, ki2_2d[1]), dtype=float)
-    kf1 = np.array((kf1_2d[0], 0.0, kf1_2d[1]), dtype=float)
-    kf2 = np.array((kf2_2d[0], 0.0, kf2_2d[1]), dtype=float)
-    p1_3d = p1.copy()
-    p2_3d = p2.copy()
+    source_local = np.array((source_xz[0], beam[1], source_xz[1]), dtype=float)
+    p2_local = np.array((p2_xz[0], beam[1], p2_xz[1]), dtype=float)
+    ki1_local = np.array((ki1_2d[0], 0.0, ki1_2d[1]), dtype=float)
+    ki2_local = np.array((ki2_2d[0], 0.0, ki2_2d[1]), dtype=float)
+    kf1_local = np.array((kf1_2d[0], 0.0, kf1_2d[1]), dtype=float)
+    kf2_local = np.array((kf2_2d[0], 0.0, kf2_2d[1]), dtype=float)
+    tangent_local = np.array((surface_tangent_2d[0], 0.0, surface_tangent_2d[1]), dtype=float)
+    normal_local = np.array((-surface_tangent_2d[1], 0.0, surface_tangent_2d[0]), dtype=float)
+    plane_tangent_local = np.array((math.cos(plane_angle), 0.0, math.sin(plane_angle)), dtype=float)
+    centre_local = 0.5 * (p1 + p2_local)
+    ey = np.array((0.0, 1.0, 0.0), dtype=float)
+    vertices_local = np.asarray([
+        centre_local - 0.5 * plate_length * tangent_local - 0.5 * plate_width * ey - 0.5 * plate_thickness * normal_local,
+        centre_local + 0.5 * plate_length * tangent_local - 0.5 * plate_width * ey - 0.5 * plate_thickness * normal_local,
+        centre_local + 0.5 * plate_length * tangent_local + 0.5 * plate_width * ey - 0.5 * plate_thickness * normal_local,
+        centre_local - 0.5 * plate_length * tangent_local + 0.5 * plate_width * ey - 0.5 * plate_thickness * normal_local,
+        centre_local - 0.5 * plate_length * tangent_local - 0.5 * plate_width * ey + 0.5 * plate_thickness * normal_local,
+        centre_local + 0.5 * plate_length * tangent_local - 0.5 * plate_width * ey + 0.5 * plate_thickness * normal_local,
+        centre_local + 0.5 * plate_length * tangent_local + 0.5 * plate_width * ey + 0.5 * plate_thickness * normal_local,
+        centre_local - 0.5 * plate_length * tangent_local + 0.5 * plate_width * ey + 0.5 * plate_thickness * normal_local,
+    ], dtype=float)
 
-    # Output endpoints are evaluated at the existing beam reference plane X=beam.x.
-    # Kα₁ returns exactly to beam_point; Kα₂ retains its predicted vertical offset.
+    # Find the two exit intersections with the existing sample reference plane.
     def at_beam_plane(point: np.ndarray, direction: np.ndarray) -> np.ndarray:
         if direction[0] <= _EPS:
             raise ValueError("Выходящий луч должен иметь положительную компоненту LAB X")
@@ -287,27 +460,33 @@ def trace_silicon_bragg_monochromator(
             raise ValueError("Плоскость образца расположена не по ходу выходящего луча")
         return point + distance * direction
 
-    end1 = at_beam_plane(p1_3d, kf1)
-    end2 = at_beam_plane(p2_3d, kf2)
+    end1_local = at_beam_plane(p1, kf1_local)
+    end2_local = at_beam_plane(p2_local, kf2_local)
 
-    tangent = np.array((surface_tangent_2d[0], 0.0, surface_tangent_2d[1]), dtype=float)
-    normal = np.array((-surface_tangent_2d[1], 0.0, surface_tangent_2d[0]), dtype=float)
-    plane_tangent = np.array((math.cos(plane_angle), 0.0, math.sin(plane_angle)), dtype=float)
-    centre = 0.5 * (p1_3d + p2_3d)
-    ey = np.array((0.0, 1.0, 0.0), dtype=float)
-    # Keep the canonical 0..7 cuboid ordering used by BOX_EDGES/BOX_FACES
-    # in plotting.py. The three edge directions are surface tangent, LAB Y,
-    # and surface normal, respectively.
-    vertices = np.asarray([
-        centre - 0.5 * plate_length * tangent - 0.5 * plate_width * ey - 0.5 * plate_thickness * normal,
-        centre + 0.5 * plate_length * tangent - 0.5 * plate_width * ey - 0.5 * plate_thickness * normal,
-        centre + 0.5 * plate_length * tangent + 0.5 * plate_width * ey - 0.5 * plate_thickness * normal,
-        centre - 0.5 * plate_length * tangent + 0.5 * plate_width * ey - 0.5 * plate_thickness * normal,
-        centre - 0.5 * plate_length * tangent - 0.5 * plate_width * ey + 0.5 * plate_thickness * normal,
-        centre + 0.5 * plate_length * tangent - 0.5 * plate_width * ey + 0.5 * plate_thickness * normal,
-        centre + 0.5 * plate_length * tangent + 0.5 * plate_width * ey + 0.5 * plate_thickness * normal,
-        centre - 0.5 * plate_length * tangent + 0.5 * plate_width * ey + 0.5 * plate_thickness * normal,
-    ], dtype=float)
+    # Rotate every optical point/vector with one proper SO(3) rotation about
+    # the Kα1 exit line. This moves the source and Si plate consistently.
+    rotation = _rotation_about_x(roll)
+
+    def rotate_point(point: np.ndarray) -> np.ndarray:
+        return p1 + rotation @ (np.asarray(point, dtype=float) - p1)
+
+    def rotate_vector(vector: np.ndarray) -> np.ndarray:
+        return rotation @ np.asarray(vector, dtype=float)
+
+    source = rotate_point(source_local)
+    p2 = rotate_point(p2_local)
+    tangent = rotate_vector(tangent_local)
+    normal = rotate_vector(normal_local)
+    plane_tangent = rotate_vector(plane_tangent_local)
+    dispersion_direction = rotate_vector(np.array((0.0, 0.0, 1.0), dtype=float))
+    ki1 = rotate_vector(ki1_local)
+    ki2 = rotate_vector(ki2_local)
+    kf1 = rotate_vector(kf1_local)
+    kf2 = rotate_vector(kf2_local)
+    centre = rotate_point(centre_local)
+    vertices = np.asarray([rotate_point(vertex) for vertex in vertices_local], dtype=float)
+    end1 = beam.copy()  # the Kα1 exit line is the rotation axis and remains exact
+    end2 = rotate_point(end2_local)
 
     sin_in_1 = math.sin(theta1 - alpha)
     sin_out_1 = math.sin(theta1 + alpha)
@@ -315,26 +494,33 @@ def trace_silicon_bragg_monochromator(
     sin_out_2 = math.sin(theta2 + alpha)
     if min(sin_in_1, sin_out_1, sin_in_2, sin_out_2) <= 0.0:
         raise ValueError("Невозможные углы падения/выхода относительно поверхности при данной α")
-    asymmetry_factor_1 = sin_in_1 / sin_out_1
-    asymmetry_factor_2 = sin_in_2 / sin_out_2
 
     return SiliconBraggRayTrace(
         hkl=indices,
         d_spacing_angstrom=float(d_spacing),
         theta_kalpha1_deg=math.degrees(theta1),
         theta_kalpha2_deg=math.degrees(theta2),
-        asymmetry_deg=math.degrees(alpha),
-        asymmetry_factor_magnitude=float(asymmetry_factor_1),
-        asymmetry_factor_kalpha2_magnitude=float(asymmetry_factor_2),
+        energy_kalpha1_kev=float(energy1),
+        energy_kalpha2_kev=float(energy2),
+        wavelength_kalpha1_angstrom=float(wavelength1),
+        wavelength_kalpha2_angstrom=float(wavelength2),
+        spectral_source=str(wavelength_source),
+        cell_source=str(cell_source),
+        lattice_parameter_angstrom=float(lattice_parameter),
+        asymmetry_deg=alpha_deg,
+        roll_deg=roll_deg_value,
+        asymmetry_factor_magnitude=float(sin_in_1 / sin_out_1),
+        asymmetry_factor_kalpha2_magnitude=float(sin_in_2 / sin_out_2),
         plane_angle_deg=math.degrees(plane_angle),
         surface_angle_deg=math.degrees(surface_angle),
         source_point=source,
-        reflection_point_kalpha1=p1_3d,
-        reflection_point_kalpha2=p2_3d,
+        reflection_point_kalpha1=p1.copy(),
+        reflection_point_kalpha2=p2,
         surface_center=centre,
         surface_tangent=tangent,
         surface_normal=normal,
         plane_tangent=plane_tangent,
+        dispersion_direction=dispersion_direction,
         incident_direction_kalpha1=ki1,
         incident_direction_kalpha2=ki2,
         exit_direction_kalpha1=kf1,

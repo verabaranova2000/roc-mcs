@@ -25,5 +25,8 @@
   "monochromator_to_sample_mm": 250.0,
   "monochromator_crystal_length_mm": 36.0,
   "monochromator_crystal_thickness_mm": 3.0,
-  "monochromator_crystal_width_mm": 20.0
+  "monochromator_crystal_width_mm": 20.0,
+  "monochromator_roll_deg": 0.0,
+  "monochromator_line_source": "project_calibrated",
+  "monochromator_cell_source": "nist_codata_2018"
 }

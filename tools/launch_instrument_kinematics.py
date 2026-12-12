@@ -66,7 +66,19 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("Kα₁ не приходит в прежнюю опорную точку X=0")
             if not mono.exit_separation_arcsec < 0.0:
                 raise RuntimeError("Знак углового расхождения Kα₂ не соответствует конвенции X–Z")
+            mono_rolled = trace_silicon_bragg_monochromator(
+                beam_point=(0.0, 0.0, 0.0), hkl="400", roll_deg=90.0,
+            )
+            if not np.allclose(mono_rolled.exit_direction_kalpha1, (1.0, 0.0, 0.0), atol=1e-11):
+                raise RuntimeError("Поворот монохроматора изменил опорное направление Kα₁")
+            if not (mono_rolled.sample_plane_separation_mm[1] > 0.0
+                    and abs(mono_rolled.sample_plane_separation_mm[2]) < 1e-9):
+                raise RuntimeError("Поворот +90° не перенёс дисперсию Kα₂ в горизонтальную координату Y")
+            if np.allclose(mono_rolled.source_point, mono.source_point, atol=1e-10):
+                raise RuntimeError("При повороте монохроматора источник не был согласованно перемещён")
             print("OK: ось столика остаётся горизонтальной при ψ и ω; ΔZ=0.")
+            print("OK: геометрия Si и углы Брэгга рассчитаны через xraylib.")
+            print("OK: roll=+90° сохраняет Kα₁ вдоль +X, переводит Kα₂-смещение в +Y и согласованно перемещает источник.")
             print("OK: нижняя грань образца совпадает с верхней плоскостью столика.")
             print("OK: кольцо, столик и образец сохраняют взаимные расстояния как одно жёсткое тело.")
             print("OK: матрицы вращения ортогональны; det(R)=+1.")
@@ -74,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
                 "OK: Si(400), Mo Kα — "
                 f"θB1={mono.theta_kalpha1_deg:.8f}°, "
                 f"θB2={mono.theta_kalpha2_deg:.8f}°, "
-                f"Kα₂−Kα₁={mono.exit_separation_arcsec:.4f}″."
+                f"Kα₂−Kα₁={mono.exit_separation_arcsec:.4f}″; "
+                f"a(Si)={mono.lattice_parameter_angstrom:.9f} Å ({mono.cell_source})."
             )
 
             detector = InstrumentGeometry(detector_enabled=True)

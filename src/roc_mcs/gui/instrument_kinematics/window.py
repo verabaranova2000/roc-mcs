@@ -325,9 +325,9 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._mono_hkl_combo.addItem("".join(map(str, hkl)))
         self._mono_hkl_combo.setCurrentText(self.geometry_model.monochromator_hkl)
         self._mono_hkl_combo.setToolTip(
-            "Выберите частый рефлекс из списка или введите h k l вручную. Для Si разрешены "
-            "все нечётные индексы либо все чётные при h+k+l=4n. При включённом слое обе "
-            "длины волн должны удовлетворять условию Брэгга; недоступные сочетания отклоняются."
+            "Выберите частый рефлекс из списка или введите h k l вручную. Для структуры Si "
+            "проверяется правило систематических погасаний алмазной структуры; обе длины волн "
+            "должны удовлетворять условию Брэгга. d и θB затем независимо рассчитываются xraylib."
         )
         self._mono_hkl_combo.activated.connect(
             lambda _index: self._on_monochromator_parameter_changed(
@@ -341,11 +341,60 @@ class InstrumentKinematicsWindow(QMainWindow):
         )
         mono_form.addRow("Отражение Si (hkl)", self._mono_hkl_combo)
 
+        self._mono_line_source_combo = QComboBox(mono_form_host)
+        self._mono_line_source_combo.setObjectName("instrumentMonochromatorLineSource")
+        self._mono_line_source_combo.addItem("Калибровка проекта (совместимость)", "project_calibrated")
+        self._mono_line_source_combo.addItem("Энергии линий Mo из xraylib", "xraylib")
+        source_index = self._mono_line_source_combo.findData(self.geometry_model.monochromator_line_source)
+        self._mono_line_source_combo.setCurrentIndex(max(source_index, 0))
+        self._mono_line_source_combo.setToolTip(
+            "Выбор только спектральных энергий. Калибровка проекта сохраняет длины волн, "
+            "использованные в кварцевых блокнотах. xraylib получает энергии переходов Mo "
+            "через LineEnergy(Z=42, KA1_LINE/KA2_LINE). Оба варианта используют xraylib "
+            "для d(Si,hkl) и углов Брэгга."
+        )
+        self._mono_line_source_combo.currentIndexChanged.connect(
+            lambda _index: self._on_monochromator_parameter_changed(
+                "monochromator_line_source", str(self._mono_line_source_combo.currentData())
+            )
+        )
+        mono_form.addRow("Спектральные данные", self._mono_line_source_combo)
+
+        self._mono_cell_source_combo = QComboBox(mono_form_host)
+        self._mono_cell_source_combo.setObjectName("instrumentMonochromatorCellSource")
+        self._mono_cell_source_combo.addItem(
+            "NIST CODATA 2018 · 22,5 °C", "nist_codata_2018"
+        )
+        self._mono_cell_source_combo.addItem(
+            "Встроенная метрика xraylib", "xraylib_database"
+        )
+        cell_index = self._mono_cell_source_combo.findData(
+            self.geometry_model.monochromator_cell_source
+        )
+        self._mono_cell_source_combo.setCurrentIndex(max(cell_index, 0))
+        self._mono_cell_source_combo.setToolTip(
+            "Оба варианта используют xraylib.Crystal_dSpacing и xraylib.Bragg_angle. "
+            "NIST сохраняет прежнюю метрику проекта a=5.431020511 Å (22,5 °C), "
+            "переданную xraylib как переопределённые параметры ячейки. Встроенная запись Si "
+            "использует метрику установленной версии базы xraylib (точное a показывается "
+            "в диагностике). Выбор влияет на d и углы Брэгга; не меняет атомный базис Si."
+        )
+        self._mono_cell_source_combo.currentIndexChanged.connect(
+            lambda _index: self._on_monochromator_parameter_changed(
+                "monochromator_cell_source", str(self._mono_cell_source_combo.currentData())
+            )
+        )
+        mono_form.addRow("Метрика ячейки Si", self._mono_cell_source_combo)
+
         mono_specs = (
             ("monochromator_asymmetry_deg", "Асимметрия α", -89.0, 89.0, 0.05, 3, "°",
              "Знаковый угол между поверхностью пластины и отражающими плоскостями (hkl). "
              "α=0° означает, что поверхность параллельна плоскостям. Для выбранного рефлекса "
              "должно выполняться |α| < меньшего из двух углов Брэгга."),
+            ("monochromator_roll_deg", "Поворот вокруг Kα₁", -180.0, 180.0, 0.5, 2, "°",
+             "Правосторонний поворот всего узла Si И условного источника вокруг линии выхода Kα₁ "
+             "(LAB +X, через точку отражения Kα₁). При +90° исходная вертикальная дисперсия "
+             "Kα₂ поворачивается к +Y: смещение на образце становится горизонтальным. Луч Kα₁ остаётся неизменным."),
             ("monochromator_source_distance_mm", "Фокус трубки—Si", 10.0, 10000.0, 5.0, 1, " мм",
              "Условное расстояние от общего точечного фокуса Mo-трубки до точки отражения Kα₁. "
              "Не является измеренным размером/положением реального фокуса."),
@@ -383,10 +432,12 @@ class InstrumentKinematicsWindow(QMainWindow):
 
         mono_layout.addWidget(mono_form_host)
         mono_note = QLabel(
-            "Геометрическая модель центральных лучей одного плоского Si-кристалла (Брэгг). "
-            "Выход Kα₁ совмещён с прежним LAB +X; два луча из общего условного точечного фокуса "
-            "попадают в разные точки пластины. Это не расчёт широкого пучка: не учитываются "
-            "Darwin-ширина, отражательная способность, конечный фокус и угловая расходимость.", monochromator.body
+            "d(Si,hkl) и θB рассчитываются через xraylib (с явно выбранной метрикой ячейки); "
+            "лучевые направления и пересечения строятся векторной геометрией. Mo-трубка не задаёт две фиксированные направления: "
+            "обе линии испускаются из одного фокального пятна, а кристалл Брэгга выбирает "
+            "соответствующие центральные лучи. Поворот вокруг Kα₁ согласованно перемещает "
+            "источник и пластину, не меняя выход Kα₁. Это центрально-лучевая модель, не расчёт "
+            "Darwin-ширины, отражательной способности, конечного пятна и расходимости.", monochromator.body
         )
         mono_note.setWordWrap(True)
         mono_note.setObjectName("instrumentMonochromatorNote")
@@ -597,7 +648,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         setattr(candidate, key, value)
         try:
             candidate.validate()
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RuntimeError) as exc:
             self._sync_parameter_controls(self.geometry_model)
             self.status_label.setText("Параметр отклонён; прежняя геометрия сохранена")
             self.status_label.setToolTip(str(exc))
@@ -641,6 +692,16 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._mono_hkl_combo.blockSignals(True)
                 self._mono_hkl_combo.setCurrentText(str(geometry.monochromator_hkl))
                 self._mono_hkl_combo.blockSignals(False)
+            if hasattr(self, "_mono_line_source_combo"):
+                self._mono_line_source_combo.blockSignals(True)
+                source_index = self._mono_line_source_combo.findData(geometry.monochromator_line_source)
+                self._mono_line_source_combo.setCurrentIndex(max(source_index, 0))
+                self._mono_line_source_combo.blockSignals(False)
+            if hasattr(self, "_mono_cell_source_combo"):
+                self._mono_cell_source_combo.blockSignals(True)
+                cell_index = self._mono_cell_source_combo.findData(geometry.monochromator_cell_source)
+                self._mono_cell_source_combo.setCurrentIndex(max(cell_index, 0))
+                self._mono_cell_source_combo.blockSignals(False)
             if hasattr(self, "_detector_enabled_checkbox"):
                 self._detector_enabled_checkbox.blockSignals(True)
                 self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
@@ -688,19 +749,25 @@ class InstrumentKinematicsWindow(QMainWindow):
                 beam_point=beam_point,
                 hkl=self.geometry_model.monochromator_hkl,
                 asymmetry_deg=self.geometry_model.monochromator_asymmetry_deg,
+                roll_deg=self.geometry_model.monochromator_roll_deg,
+                wavelength_source=self.geometry_model.monochromator_line_source,
+                cell_source=self.geometry_model.monochromator_cell_source,
                 source_to_crystal_mm=self.geometry_model.monochromator_source_distance_mm,
                 crystal_to_sample_mm=self.geometry_model.monochromator_to_sample_mm,
                 crystal_length_mm=self.geometry_model.monochromator_crystal_length_mm,
                 crystal_thickness_mm=self.geometry_model.monochromator_crystal_thickness_mm,
                 crystal_width_mm=self.geometry_model.monochromator_crystal_width_mm,
             )
+            delta_y, delta_z = mono.sample_plane_separation_mm[1:3]
             monochromator_note = (
-                f"Si({format_silicon_hkl(mono.hkl)}), α={mono.asymmetry_deg:+.3f}°; "
-                f"θB₁={mono.theta_kalpha1_deg:.5f}°, θB₂={mono.theta_kalpha2_deg:.5f}°; "
-                f"направление Kα₂ относительно Kα₁: {mono.exit_separation_arcsec:+.2f}″; "
-                f"Δs поверхности={mono.surface_offset_kalpha2_mm:+.3f} мм; "
-                f"ΔZ(X=0)={mono.exit_endpoint_kalpha2[2]-mono.exit_endpoint_kalpha1[2]:+.3f} мм; "
-                f"b₁/b₂={mono.asymmetry_factor_magnitude:.4f}/{mono.asymmetry_factor_kalpha2_magnitude:.4f}.\n"
+                f"Si({format_silicon_hkl(mono.hkl)}), a={mono.lattice_parameter_angstrom:.9f} Å "
+                f"({mono.cell_source}), d={mono.d_spacing_angstrom:.8f} Å; "
+                f"θB₁={mono.theta_kalpha1_deg:.6f}°, θB₂={mono.theta_kalpha2_deg:.6f}°; "
+                f"roll={mono.roll_deg:+.2f}°; ΔY={delta_y:+.4f} мм, ΔZ={delta_z:+.4f} мм; "
+                f"λ₁/λ₂={mono.wavelength_kalpha1_angstrom:.9f}/{mono.wavelength_kalpha2_angstrom:.9f} Å "
+                f"({mono.spectral_source}); E₁/E₂={mono.energy_kalpha1_kev:.6f}/"
+                f"{mono.energy_kalpha2_kev:.6f} keV; b₁/b₂="
+                f"{mono.asymmetry_factor_magnitude:.4f}/{mono.asymmetry_factor_kalpha2_magnitude:.4f}.\n"
             )
         self.diagnostics_label.setText(
             "КОНТРОЛЬ НЕЗАВИСИМОСТИ УГЛОВ\n"

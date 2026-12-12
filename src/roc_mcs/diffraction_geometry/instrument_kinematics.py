@@ -76,6 +76,15 @@ class InstrumentGeometry:
     monochromator_crystal_length_mm: float = 36.0
     monochromator_crystal_thickness_mm: float = 3.0
     monochromator_crystal_width_mm: float = 20.0
+    # Right-handed roll of the complete Si/source construction about the
+    # outgoing Kα1 line (+LAB X). +90° moves the Kα2 split from −Z towards +Y.
+    monochromator_roll_deg: float = 0.0
+    # Compatibility default preserves the quartz-notebook wavelengths. The
+    # explicit xraylib option obtains Mo Kα energies from LineEnergy().
+    monochromator_line_source: str = "project_calibrated"
+    # NIST metric preserves the project's previous Si(400) calibration; the
+    # xraylib database option uses the lattice metric bundled with xraylib.
+    monochromator_cell_source: str = "nist_codata_2018"
 
     # Optional independent AdvaPIX TPX3 detector assembly. Its azimuth is an
     # independent coordinate about the fixed LAB omega axis; it is not linked
@@ -170,6 +179,14 @@ class InstrumentGeometry:
             raise ValueError("detector_enabled должен быть логическим значением")
         from .silicon_monochromator import parse_silicon_hkl
         parse_silicon_hkl(self.monochromator_hkl)
+        if self.monochromator_line_source not in {"project_calibrated", "xraylib"}:
+            raise ValueError(
+                "monochromator_line_source должен быть 'project_calibrated' или 'xraylib'"
+            )
+        if self.monochromator_cell_source not in {"nist_codata_2018", "xraylib_database"}:
+            raise ValueError(
+                "monochromator_cell_source должен быть 'nist_codata_2018' или 'xraylib_database'"
+            )
         positive = (
             "ring_to_sample_mm", "psi_axis_height_mm", "ring_radius_mm",
             "omega_stage_radius_mm", "omega_stage_height_mm",
@@ -208,6 +225,9 @@ class InstrumentGeometry:
                 beam_point=(0.0, 0.0, beam_z),
                 hkl=self.monochromator_hkl,
                 asymmetry_deg=self.monochromator_asymmetry_deg,
+                roll_deg=self.monochromator_roll_deg,
+                wavelength_source=self.monochromator_line_source,
+                cell_source=self.monochromator_cell_source,
                 source_to_crystal_mm=self.monochromator_source_distance_mm,
                 crystal_to_sample_mm=self.monochromator_to_sample_mm,
                 crystal_length_mm=self.monochromator_crystal_length_mm,

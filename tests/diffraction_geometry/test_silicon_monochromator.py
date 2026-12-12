@@ -1,9 +1,66 @@
 from __future__ import annotations
 
 import math
+import sys
+import types
 
 import numpy as np
 import pytest
+
+from roc_mcs.diffraction_geometry import silicon_monochromator as mono_module
+
+
+class _XraylibStub(types.ModuleType):
+    """Deterministic test double for the documented xraylib diffraction API."""
+
+    KEV2ANGST = 12.39841930
+    KA1_LINE = 101
+    KA2_LINE = 102
+
+    def __init__(self):
+        super().__init__("xraylib")
+        self.calls = []
+
+    def Crystal_GetCrystal(self, name):
+        self.calls.append(("Crystal_GetCrystal", name))
+        if name != "Si":
+            raise ValueError(name)
+        # xraylib's bundled Si record (historical 298.15 K source). The domain
+        # layer defaults to the newer NIST metric by overriding this copied record.
+        a = 5.43070
+        return {"name": "Si", "a": a, "b": a, "c": a,
+                "alpha": 90.0, "beta": 90.0, "gamma": 90.0,
+                "volume": a ** 3}
+
+    def Crystal_dSpacing(self, crystal, h, k, l):
+        self.calls.append(("Crystal_dSpacing", h, k, l))
+        return float(crystal["a"]) / math.sqrt(h*h + k*k + l*l)
+
+    def Bragg_angle(self, crystal, energy_kev, h, k, l):
+        self.calls.append(("Bragg_angle", float(energy_kev), h, k, l))
+        d = self.Crystal_dSpacing(crystal, h, k, l)
+        wavelength = self.KEV2ANGST / float(energy_kev)
+        ratio = wavelength / (2.0 * d)
+        if ratio >= 1.0:
+            raise ValueError("reflection inaccessible")
+        return math.asin(ratio)
+
+    def LineEnergy(self, atomic_number, line):
+        self.calls.append(("LineEnergy", atomic_number, line))
+        if atomic_number != 42:
+            raise ValueError(atomic_number)
+        return {self.KA1_LINE: 17.47910, self.KA2_LINE: 17.37418}[line]
+
+
+@pytest.fixture(autouse=True)
+def _install_xraylib_stub(monkeypatch):
+    stub = _XraylibStub()
+    monkeypatch.setitem(sys.modules, "xraylib", stub)
+    mono_module._load_xraylib.cache_clear()
+    mono_module._silicon_record.cache_clear()
+    yield stub
+    mono_module._load_xraylib.cache_clear()
+    mono_module._silicon_record.cache_clear()
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry,
@@ -23,7 +80,8 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
 
 
 def _trace(**kwargs):
-    return trace_silicon_bragg_monochromator(beam_point=(0.0, 0.0, 0.0), **kwargs)
+    beam_point = kwargs.pop("beam_point", (0.0, 0.0, 0.0))
+    return trace_silicon_bragg_monochromator(beam_point=beam_point, **kwargs)
 
 
 def test_every_reflection_exposed_in_the_gui_is_accessible_for_both_project_wavelengths():
@@ -188,3 +246,144 @@ def test_legacy_nonzero_pose_json_loads_with_monochromator_disabled_by_default()
     geometry.validate()
     assert geometry.monochromator_enabled is False
     assert geometry.monochromator_hkl == "400"
+
+
+def test_monochromator_uses_xraylib_crystal_dspacing_and_bragg_angle(_install_xraylib_stub):
+    trace = _trace(hkl="400")
+    call_names = [call[0] for call in _install_xraylib_stub.calls]
+    assert "Crystal_GetCrystal" in call_names
+    assert call_names.count("Crystal_dSpacing") >= 1
+    assert call_names.count("Bragg_angle") == 2
+    assert trace.d_spacing_angstrom == pytest.approx(1.35775512775, abs=1e-11)
+
+
+
+
+def test_nist_cell_metric_is_preserved_but_calculated_by_xraylib(_install_xraylib_stub):
+    trace = _trace(hkl="400", cell_source="nist_codata_2018")
+    assert trace.cell_source == "nist_codata_2018"
+    assert trace.lattice_parameter_angstrom == pytest.approx(5.431020511)
+    assert trace.d_spacing_angstrom == pytest.approx(1.35775512775, abs=1e-11)
+    calls = [call for call in _install_xraylib_stub.calls if call[0] == "Crystal_dSpacing"]
+    assert calls  # d is calculated by xraylib on the NIST-metric copy of its Si record.
+
+
+def test_xraylib_database_cell_metric_is_an_explicit_alternative(_install_xraylib_stub):
+    trace = _trace(hkl="400", cell_source="xraylib_database")
+    assert trace.cell_source == "xraylib_database"
+    assert trace.lattice_parameter_angstrom == pytest.approx(5.43070)
+    assert trace.d_spacing_angstrom == pytest.approx(1.357675, abs=1e-12)
+    assert trace.d_spacing_angstrom != pytest.approx(5.431020511 / 4, abs=1e-8)
+
+
+def test_xraylib_spectral_source_uses_molybdenum_line_energies(_install_xraylib_stub):
+    from roc_mcs.diffraction_geometry.silicon_monochromator import molybdenum_kalpha_wavelengths_angstrom
+
+    wavelength1, wavelength2 = molybdenum_kalpha_wavelengths_angstrom("xraylib")
+    assert wavelength1 == pytest.approx(12.39841930 / 17.47910)
+    assert wavelength2 == pytest.approx(12.39841930 / 17.37418)
+    trace = _trace(hkl="400", wavelength_source="xraylib")
+    assert trace.spectral_source == "xraylib"
+    assert trace.energy_kalpha1_kev == pytest.approx(17.47910)
+    assert trace.energy_kalpha2_kev == pytest.approx(17.37418)
+
+
+def test_positive_90_degree_roll_moves_kalpha2_dispersion_into_horizontal_y(_install_xraylib_stub):
+    unrolled = _trace(hkl="400", roll_deg=0.0)
+    rolled = _trace(hkl="400", roll_deg=90.0)
+    assert np.allclose(rolled.exit_direction_kalpha1, (1.0, 0.0, 0.0), atol=1e-13)
+    assert np.allclose(rolled.exit_endpoint_kalpha1, unrolled.exit_endpoint_kalpha1, atol=1e-12)
+    assert abs(unrolled.sample_plane_separation_mm[1]) < 1e-12
+    assert unrolled.sample_plane_separation_mm[2] < 0.0
+    assert rolled.sample_plane_separation_mm[1] > 0.0
+    assert abs(rolled.sample_plane_separation_mm[2]) < 1e-10
+    assert rolled.exit_separation_arcsec == pytest.approx(unrolled.exit_separation_arcsec, abs=1e-8)
+
+
+def test_roll_rotates_the_source_and_all_mono_vectors_about_the_kalpha1_axis(_install_xraylib_stub):
+    base = _trace(hkl="400", beam_point=(0.0, 0.0, 12.0), roll_deg=0.0)
+    rolled = _trace(hkl="400", beam_point=(0.0, 0.0, 12.0), roll_deg=37.0)
+    angle = math.radians(37.0)
+    rotation = np.array(((1.0, 0.0, 0.0),
+                         (0.0, math.cos(angle), -math.sin(angle)),
+                         (0.0, math.sin(angle), math.cos(angle))))
+    pivot = base.reflection_point_kalpha1
+    expected_source = pivot + rotation @ (base.source_point - pivot)
+    expected_p2 = pivot + rotation @ (base.reflection_point_kalpha2 - pivot)
+    assert np.allclose(rolled.source_point, expected_source, atol=1e-11)
+    assert np.allclose(rolled.reflection_point_kalpha2, expected_p2, atol=1e-11)
+    assert np.allclose(rolled.exit_direction_kalpha2,
+                       rotation @ base.exit_direction_kalpha2, atol=1e-12)
+    assert np.linalg.norm(rolled.reflection_point_kalpha1 - rolled.source_point) == pytest.approx(
+        np.linalg.norm(base.reflection_point_kalpha1 - base.source_point), abs=1e-11
+    )
+    assert np.allclose(rolled.incident_direction_kalpha1,
+                       rotation @ base.incident_direction_kalpha1, atol=1e-12)
+    assert np.allclose(rolled.crystal_vertices,
+                       np.asarray([pivot + rotation @ (v-pivot) for v in base.crystal_vertices]),
+                       atol=1e-11)
+
+
+def test_roll_preserves_vector_bragg_and_specular_reflection_conditions(_install_xraylib_stub):
+    trace = _trace(hkl="400", roll_deg=68.0)
+    theta = math.radians(trace.theta_kalpha1_deg)
+    n_plane = -math.sin(theta) * np.array((1.0, 0.0, 0.0)) + math.cos(theta) * trace.dispersion_direction
+    for wavelength, incident, outgoing in (
+        (trace.wavelength_kalpha1_angstrom, trace.incident_direction_kalpha1, trace.exit_direction_kalpha1),
+        (trace.wavelength_kalpha2_angstrom, trace.incident_direction_kalpha2, trace.exit_direction_kalpha2),
+    ):
+        assert np.linalg.norm(incident) == pytest.approx(1.0)
+        assert np.linalg.norm(outgoing) == pytest.approx(1.0)
+        assert abs(float(incident @ n_plane)) == pytest.approx(
+            wavelength / (2.0 * trace.d_spacing_angstrom), abs=2e-11
+        )
+        reflected = incident - 2.0 * float(incident @ n_plane) * n_plane
+        assert np.allclose(reflected, outgoing, atol=2e-11)
+
+
+def test_roll_minus_90_moves_kalpha2_to_negative_y(_install_xraylib_stub):
+    trace = _trace(hkl="400", roll_deg=-90.0)
+    assert trace.sample_plane_separation_mm[1] < 0.0
+    assert abs(trace.sample_plane_separation_mm[2]) < 1e-10
+
+
+def test_old_and_new_monochromator_settings_are_validated_only_when_enabled(_install_xraylib_stub):
+    old = InstrumentGeometry(monochromator_enabled=False)
+    old.validate()
+    assert old.monochromator_roll_deg == 0.0
+    assert old.monochromator_line_source == "project_calibrated"
+    enabled = InstrumentGeometry(monochromator_enabled=True, monochromator_roll_deg=90.0)
+    enabled.validate()
+    with pytest.raises(ValueError, match="monochromator_line_source"):
+        InstrumentGeometry(monochromator_enabled=False, monochromator_line_source="unknown").validate()
+    with pytest.raises(ValueError, match="monochromator_cell_source"):
+        InstrumentGeometry(monochromator_enabled=False, monochromator_cell_source="unknown").validate()
+
+
+
+def test_monochromator_disabled_does_not_require_xraylib(monkeypatch):
+    """Legacy OFF mode must not import or require the optional xraylib backend."""
+    monkeypatch.setitem(sys.modules, "xraylib", None)
+    mono_module._load_xraylib.cache_clear()
+    mono_module._silicon_record.cache_clear()
+
+    geometry = InstrumentGeometry(monochromator_enabled=False)
+    geometry.validate()  # validates the instrument without touching xraylib
+
+    with pytest.raises(RuntimeError, match="xraylib"):
+        _trace(hkl="400")
+
+
+
+def test_selecting_nist_metric_does_not_mutate_cached_xraylib_crystal_record():
+    record = mono_module._silicon_record()
+    database_a = float(record["a"])
+    assert database_a == pytest.approx(5.43070)
+
+    assert silicon_d_spacing_angstrom("400", cell_source="nist_codata_2018") == pytest.approx(
+        5.431020511 / 4.0, abs=1e-11
+    )
+    assert float(record["a"]) == pytest.approx(database_a)
+    assert silicon_d_spacing_angstrom("400", cell_source="xraylib_database") == pytest.approx(
+        database_a / 4.0, abs=1e-11
+    )

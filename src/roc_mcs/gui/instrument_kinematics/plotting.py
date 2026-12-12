@@ -238,6 +238,9 @@ def _silicon_monochromator_trace(g: InstrumentGeometry):
         beam_point=incident_beam_point(g),
         hkl=g.monochromator_hkl,
         asymmetry_deg=g.monochromator_asymmetry_deg,
+        roll_deg=g.monochromator_roll_deg,
+        wavelength_source=g.monochromator_line_source,
+        cell_source=g.monochromator_cell_source,
         source_to_crystal_mm=g.monochromator_source_distance_mm,
         crystal_to_sample_mm=g.monochromator_to_sample_mm,
         crystal_length_mm=g.monochromator_crystal_length_mm,
@@ -342,18 +345,25 @@ def _draw_silicon_monochromator_2d(ax, g: InstrumentGeometry, trace, view: str, 
             u, v = _project(point, view)
             ax.plot(u, v, marker=marker, ms=5.2, mfc=style["canvas"], mec=color,
                     mew=1.15, linestyle="none", zorder=18, label=label)
+        delta_y, delta_z = trace.sample_plane_separation_mm[1:3]
         ax.text(0.02, 0.035,
-                f"Выходные сечения Kα₁/Kα₂; ΔZ={trace.exit_endpoint_kalpha2[2]-trace.exit_endpoint_kalpha1[2]:+.3f} мм",
+                f"Выходные сечения Kα₁/Kα₂; ΔY={delta_y:+.3f} мм; ΔZ={delta_z:+.3f} мм",
                 transform=ax.transAxes, fontsize=5.8, color=style["kalpha2"],
                 ha="left", va="bottom", zorder=18,
                 bbox=dict(boxstyle="square,pad=0.16", fc=style["canvas"],
                           ec=style["border"], lw=0.45, alpha=0.94))
-    else:  # plan: both central rays remain in the X-Z plane, so angular split is invisible here.
+    else:  # plan: X-Y; the rolled dispersion is visible as a transverse Y split.
+        paths = (
+            (trace.source_point, trace.reflection_point_kalpha1, style["beam"], (0, (4, 2)), 0.85),
+            (trace.source_point, trace.reflection_point_kalpha2, style["kalpha2"], (0, (2, 2)), 0.95),
+            (trace.reflection_point_kalpha1, trace.exit_endpoint_kalpha1, style["beam"], "-", 1.8),
+            (trace.reflection_point_kalpha2, trace.exit_endpoint_kalpha2, style["kalpha2"], "-", 1.8),
+        )
+        for start, end, color, linestyle, width in paths:
+            uv = np.column_stack(_project(np.vstack((start, end)), view))
+            ax.plot(uv[:, 0], uv[:, 1], color=color, lw=width, ls=linestyle, zorder=9)
         source_u, source_v = _project(trace.source_point, view)
         mono_u, mono_v = _project(trace.surface_center, view)
-        # Show the Kα₁ output segment in plan view; it is exactly the existing +X beam.
-        _line2d(ax, np.vstack((trace.reflection_point_kalpha1, trace.exit_endpoint_kalpha1)),
-                view, color=style["beam"], lw=1.9, zorder=9)
         ax.plot(source_u, source_v, marker="*", ms=6.0, color=style["beam"], linestyle="none", zorder=12)
         ax.plot(mono_u, mono_v, marker="s", ms=4.5, mfc=style["canvas"],
                 mec=style["mono_plane"], mew=1.0, linestyle="none", zorder=12)
@@ -363,8 +373,13 @@ def _draw_silicon_monochromator_2d(ax, g: InstrumentGeometry, trace, view: str, 
                     arrowprops=dict(arrowstyle="-", color=style["muted"], lw=0.45),
                     bbox=dict(boxstyle="square,pad=0.10", fc=style["canvas"], ec="none", alpha=0.9),
                     zorder=13)
-        ax.text(0.98, 0.91,
-                "Дисперсия Kα₁/Kα₂ лежит в плоскости X–Z и в виде сверху не видна",
+        delta_y, delta_z = trace.sample_plane_separation_mm[1:3]
+        view_note = (
+            f"Дисперсия Kα₂: ΔY={delta_y:+.3f} мм; ΔZ={delta_z:+.3f} мм"
+            if abs(delta_y) > 1.0e-6 else
+            "При roll=0 дисперсия направлена по Z и в виде сверху не видна"
+        )
+        ax.text(0.98, 0.91, view_note,
                 transform=ax.transAxes, fontsize=5.6, color=style["muted"],
                 ha="right", va="top", zorder=18)
 
@@ -951,7 +966,9 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     if monochromator_trace is not None:
         mono_caption = (
             f"Si({format_silicon_hkl(monochromator_trace.hkl)}), α={monochromator_trace.asymmetry_deg:+.2f}°; "
-            f"Kα₂−Kα₁={monochromator_trace.exit_separation_arcsec:+.1f}″\n"
+            f"roll={monochromator_trace.roll_deg:+.1f}°; "
+            f"ΔY={monochromator_trace.sample_plane_separation_mm[1]:+.3f} мм, "
+            f"ΔZ={monochromator_trace.sample_plane_separation_mm[2]:+.3f} мм\n"
         )
     if g.detector_enabled:
         mono_caption += (
