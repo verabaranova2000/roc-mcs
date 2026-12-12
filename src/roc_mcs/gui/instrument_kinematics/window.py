@@ -24,6 +24,7 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
     SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
+from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.icon_provider import svg_icon
@@ -393,6 +394,110 @@ class InstrumentKinematicsWindow(QMainWindow):
         monochromator.content_layout.addLayout(mono_layout)
         layout.addWidget(monochromator)
 
+        detector = CollapsibleSection("ДЕТЕКТОР AdvaPIX TPX3 · НЕЗАВИСИМЫЙ УЗЕЛ", expanded=False, parent=body)
+        self._sections["detector"] = detector
+        detector.expandedChanged.connect(self._schedule_ui_preferences_save)
+        detector_layout = QVBoxLayout()
+        detector_layout.setContentsMargins(2, 2, 2, 2)
+        detector_layout.setSpacing(4)
+
+        self._detector_enabled_checkbox = QCheckBox(
+            "Показывать детектор, нижнюю шкалу и Г-образный держатель", detector.body
+        )
+        self._detector_enabled_checkbox.setObjectName("instrumentDetectorEnabled")
+        self._detector_enabled_checkbox.setChecked(self.geometry_model.detector_enabled)
+        self._detector_enabled_checkbox.setToolTip(
+            "Включает отдельную механическую сборку AdvaPIX. Нижняя шкала соосна оси ω "
+            "и имеет тот же радиус, что корпус ступени ω. Детектор и Г-образный держатель "
+            "имеют собственный угол γD и не вращаются вместе с приёмным кольцом/образцом. "
+            "При выключении старая схема не изменяется."
+        )
+        self._detector_enabled_checkbox.toggled.connect(
+            lambda value: self._apply_parameter_change("detector_enabled", bool(value))
+        )
+        detector_layout.addWidget(self._detector_enabled_checkbox)
+
+        detector_auto_button = QPushButton(
+            "Совместить центр матрицы с центральным пучком", detector.body
+        )
+        detector_auto_button.setObjectName("instrumentDetectorAutoAlign")
+        detector_auto_button.setToolTip(
+            "Одноразовая команда геометрического наведения: рассчитывает независимый угол γD "
+            "и вертикальную поправку так, чтобы центр активной матрицы попал на центральную "
+            "линию LAB-пучка +X. Не выполняет поиск максимума интенсивности."
+        )
+        # This is an action, never a persistent toggle. Prevent QPushButton's
+        # default/focus styling from making it look latched after a click.
+        detector_auto_button.setCheckable(False)
+        detector_auto_button.setAutoDefault(False)
+        detector_auto_button.setDefault(False)
+        detector_auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        detector_auto_button.clicked.connect(self._auto_align_detector)
+        detector_layout.addWidget(detector_auto_button)
+
+        detector_form_host = QWidget(detector.body)
+        detector_form = QFormLayout(detector_form_host)
+        detector_form.setContentsMargins(2, 1, 2, 1)
+        detector_form.setHorizontalSpacing(7)
+        detector_form.setVerticalSpacing(4)
+        detector_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        detector_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        # Expose only true setup/mechanical adjustments. The TPX3 enclosure,
+        # pixel pitch, matrix size, sensor construction, shoe and bracket
+        # cross-sections are fixed by the selected legacy hardware model and
+        # remain internal geometry constants/defaults rather than user knobs.
+        detector_specs = (
+            ("detector_angle_deg", "γD · независимый поворот", -180.0, 180.0, 0.1, 2, "°",
+             "Собственный азимут детекторной ступени вокруг общей LAB-оси aω. Не связан с ω или ψ."),
+            ("detector_distance_mm", "Радиальное плечо · ось aω—центр матрицы", 50.0, 600.0, 1.0, 1, " мм",
+             "Радиальное расстояние от оси aω до центра активной матрицы. Номинальная установка AdvaPIX — около 200 мм от образца; при нулевых эксцентриситетах эти величины совпадают."),
+            ("detector_vertical_offset_mm", "Вертикальное плечо · ΔZ центра матрицы", -100.0, 100.0, 0.5, 1, " мм",
+             "Высотная настройка центра активной матрицы относительно центрального пучка. Меняет высоту вертикального участка Г-образной опоры. Ноль — центр матрицы на высоте пучка."),
+            ("detector_scale_gap_mm", "Зазор нижней шкалы под ступенью ω", 0.0, 30.0, 0.5, 1, " мм",
+             "Вертикальный монтажный зазор между ступенью ω и нижним цилиндром детекторной шкалы."),
+            ("detector_scale_height_mm", "Высота нижнего шкального цилиндра", 5.0, 40.0, 0.5, 1, " мм",
+             "Высота нижнего цилиндра. Его радиус автоматически и точно равен радиусу ступени ω."),
+            ("detector_matrix_recess_mm", "Заглубление активной матрицы", 0.5, 4.0, 0.1, 1, " мм",
+             "Глубина утопления чувствительной поверхности относительно передней панели. 1.5 мм — начальная оценка; оставлена для подстройки по реальному экземпляру."),
+        )
+        for key, label, low, high, step, decimals, suffix, tooltip in detector_specs:
+            spin = QDoubleSpinBox(detector_form_host)
+            spin.setRange(float(low), float(high))
+            spin.setDecimals(int(decimals))
+            spin.setSingleStep(float(step))
+            spin.setKeyboardTracking(False)
+            spin.setAccelerated(True)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setFixedWidth(112)
+            spin.setSuffix(suffix)
+            spin.setValue(float(getattr(self.geometry_model, key)))
+            spin.setToolTip(tooltip)
+            spin.setObjectName(f"instrumentParameter_{key}")
+            spin.valueChanged.connect(
+                lambda value, parameter=key: self._apply_parameter_change(parameter, float(value))
+            )
+            self._controls[key] = spin
+            label_widget = QLabel(label, detector_form_host)
+            label_widget.setToolTip(tooltip)
+            detector_form.addRow(label_widget, spin)
+
+        detector_layout.addWidget(detector_form_host)
+        detector_note = QLabel(
+            "Выбрана старая механическая ревизия AdvaPIX TPX3: корпус 125×79×30.5 мм. "
+            "Фиксированные параметры матрицы: 256×256 пикселей, шаг 55 мкм, активная область "
+            "14.08×14.08 мм; конструктивные размеры корпуса и держателя не вынесены в панель. "
+            "Регулируются только независимый угол, радиальное плечо, высота вертикального плеча, "
+            "посадка нижней шкалы и предварительно оценённое заглубление окна. Кнопка совмещения "
+            "является одноразовой командой и не имеет переключаемого состояния.", detector.body
+        )
+        detector_note.setWordWrap(True)
+        detector_note.setObjectName("instrumentDetectorNote")
+        detector_layout.addWidget(detector_note)
+        detector.content_layout.addLayout(detector_layout)
+        layout.addWidget(detector)
+
         actions = CollapsibleSection("ФАЙЛЫ И ДЕЙСТВИЯ", expanded=True, parent=body)
         self._sections["actions"] = actions
         actions.expandedChanged.connect(self._schedule_ui_preferences_save)
@@ -466,6 +571,25 @@ class InstrumentKinematicsWindow(QMainWindow):
     def _on_monochromator_parameter_changed(self, key: str, value) -> None:
         self._apply_parameter_change(key, value)
 
+    def _auto_align_detector(self) -> None:
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        try:
+            angle, vertical_offset = detector_alignment_for_beam(candidate)
+            candidate.detector_enabled = True
+            candidate.detector_angle_deg = float(angle)
+            candidate.detector_vertical_offset_mm = float(vertical_offset)
+            candidate.validate()
+            self._set_model(candidate)
+            self.status_label.setText(
+                f"Матрица совмещена с центральным пучком: γD={angle:+.3f}°; ΔZ=0.000 мм"
+            )
+            self.status_label.setToolTip(
+                "Геометрическое совмещение центра активной матрицы с LAB-линией +X. "
+                "Это не измерительная юстировка по максимуму интенсивности."
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Не удалось совместить детектор с пучком", str(exc))
+
     def _apply_parameter_change(self, key: str, value) -> None:
         if self._updating_controls:
             return
@@ -517,6 +641,10 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._mono_hkl_combo.blockSignals(True)
                 self._mono_hkl_combo.setCurrentText(str(geometry.monochromator_hkl))
                 self._mono_hkl_combo.blockSignals(False)
+            if hasattr(self, "_detector_enabled_checkbox"):
+                self._detector_enabled_checkbox.blockSignals(True)
+                self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
+                self._detector_enabled_checkbox.blockSignals(False)
         finally:
             self._updating_controls = False
 
@@ -544,6 +672,16 @@ class InstrumentKinematicsWindow(QMainWindow):
             if eccentricity < 1e-9 else
             "Эксцентриситет ω задан ненулевым; положение линии ω участвует в переносах.\n"
         )
+        detector_note = "Детектор: отображение выключено.\n"
+        if self.geometry_model.detector_enabled:
+            detector = detector_assembly_geometry(self.geometry_model)
+            detector_note = (
+                f"AdvaPIX TPX3: γD={self.geometry_model.detector_angle_deg:+.2f}°; "
+                f"вылет от aω={self.geometry_model.detector_distance_mm:.1f} мм; "
+                f"фактическое расстояние образец—центр матрицы="
+                f"{detector.sample_to_active_distance_mm:.2f} мм; "
+                f"ΔZ матрицы={self.geometry_model.detector_vertical_offset_mm:+.2f} мм.\n"
+            )
         monochromator_note = "Монохроматор Si: отображение выключено; действует прежний луч +X.\n"
         if self.geometry_model.monochromator_enabled:
             mono = trace_silicon_bragg_monochromator(
@@ -577,6 +715,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"ΔZ продольного звена: {dz:+.3e} мм\n"
             "Различие: βψ меняет НАПРАВЛЕНИЕ оси; ψ двигает узел ВОКРУГ оси.\n"
             + monochromator_note
+            + detector_note
             + beta_omega_note
             + "Посадка образца и жёсткие связи проверены."
         )

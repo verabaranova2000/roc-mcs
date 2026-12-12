@@ -17,6 +17,7 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
     format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
+from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
 
 # Geometry semantics use per-theme colors in _PLOT_THEMES below.
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
@@ -32,6 +33,9 @@ _PLOT_THEMES = {
         "omega": "#b44b45", "psi": "#2674a6", "beta": "#8664a8",
         "beam": "#a8750d", "arm": "#16806b", "sample": "#6e91b4",
         "mono": "#8a969f", "mono_plane": "#4b5964", "kalpha2": "#a34a87",
+        "detector_body": "#252b31", "detector_face": "#343c43",
+        "detector_window": "#12465a", "detector_glass": "#79bfd0",
+        "detector_metal": "#7d8a93", "detector_scale": "#8c9aa3",
     },
     "dark": {
         "canvas": "#11151b", "text": "#d8e0ec", "muted": "#9eafc3",
@@ -40,6 +44,9 @@ _PLOT_THEMES = {
         "omega": "#f08078", "psi": "#62b7ed", "beta": "#bb9de6",
         "beam": "#e7b74a", "arm": "#59c7a6", "sample": "#86b4e8",
         "mono": "#778999", "mono_plane": "#c0cfdb", "kalpha2": "#e58ac7",
+        "detector_body": "#141a21", "detector_face": "#26323d",
+        "detector_window": "#081d29", "detector_glass": "#58a9c4",
+        "detector_metal": "#a5b5c2", "detector_scale": "#63788b",
     },
 }
 
@@ -64,6 +71,19 @@ def _box_corners(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
                     for z in (lo[2], hi[2])],
         dtype=float,
     )
+
+def _oriented_box_vertices(center: np.ndarray, axis0: np.ndarray, axis1: np.ndarray,
+                           axis2: np.ndarray, size0: float, size1: float,
+                           size2: float) -> np.ndarray:
+    """Return box vertices in the topology expected by BOX_FACES."""
+    c = np.asarray(center, dtype=float)
+    a0 = 0.5 * float(size0) * np.asarray(axis0, dtype=float)
+    a1 = 0.5 * float(size1) * np.asarray(axis1, dtype=float)
+    a2 = 0.5 * float(size2) * np.asarray(axis2, dtype=float)
+    return np.asarray((
+        c-a0-a1-a2, c-a0+a1-a2, c-a0+a1+a2, c-a0-a1+a2,
+        c+a0-a1-a2, c+a0+a1-a2, c+a0+a1+a2, c+a0-a1+a2,
+    ), dtype=float)
 
 def _project(points: np.ndarray, view: str) -> tuple[np.ndarray, np.ndarray]:
     p = np.asarray(points, dtype=float)
@@ -449,6 +469,277 @@ def _draw_housing_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
         yy = c[1] + r*math.sin(angle)
         ax.plot((xx, xx), (yy, yy), (z0, z1), color=style["border"], lw=0.45, alpha=0.58)
 
+def _detector_geometry(g: InstrumentGeometry):
+    return detector_assembly_geometry(g) if g.detector_enabled else None
+
+
+def _draw_detector_scale_2d(ax, assembly, view: str, *, style=None) -> None:
+    """Lower detector scale: coaxial with omega and equal in radius to its stage."""
+    from matplotlib.patches import Circle, Rectangle
+    style = style or _PLOT_THEMES["light"]
+    c = assembly.axis_point
+    r = assembly.scale_radius_mm
+    z0, z1 = assembly.scale_bottom_z_mm, assembly.scale_top_z_mm
+    if view == "side":
+        centre_u = -float(c[0])
+        ax.add_patch(Rectangle((centre_u-r, z0), 2*r, z1-z0,
+                               facecolor=style["detector_scale"], edgecolor=style["detector_metal"],
+                               linewidth=0.8, alpha=0.62, zorder=1))
+        for frac in (-0.42, 0.0, 0.42):
+            uu = centre_u + frac*r
+            ax.plot((uu, uu), (z0+1.2, z1-1.2), color=style["detector_metal"],
+                    lw=0.45, alpha=0.75, zorder=2)
+    elif view == "end":
+        centre_u = float(c[1])
+        ax.add_patch(Rectangle((centre_u-r, z0), 2*r, z1-z0,
+                               facecolor=style["detector_scale"], edgecolor=style["detector_metal"],
+                               linewidth=0.8, alpha=0.62, zorder=1))
+        for frac in (-0.42, 0.0, 0.42):
+            uu = centre_u + frac*r
+            ax.plot((uu, uu), (z0+1.2, z1-1.2), color=style["detector_metal"],
+                    lw=0.45, alpha=0.75, zorder=2)
+    elif view == "plan":
+        centre = (-float(c[0]), float(c[1]))
+        ax.add_patch(Circle(centre, r, facecolor=style["detector_scale"],
+                            edgecolor=style["detector_metal"], linewidth=0.85,
+                            alpha=0.54, zorder=1))
+        ax.add_patch(Circle(centre, 0.88*r, facecolor="none",
+                            edgecolor=style["detector_metal"], linewidth=0.55,
+                            alpha=0.8, zorder=2))
+        for deg in range(0, 360, 5):
+            a = math.radians(deg)
+            length = 0.11*r if deg % 15 == 0 else 0.055*r
+            p0 = c + (r-length)*np.array((math.cos(a), math.sin(a), 0.0))
+            p1 = c + r*np.array((math.cos(a), math.sin(a), 0.0))
+            u0, v0 = _project(p0, "plan")
+            u1, v1 = _project(p1, "plan")
+            ax.plot((u0, u1), (v0, v1), color=style["text"],
+                    lw=0.55 if deg % 15 == 0 else 0.32, alpha=0.85, zorder=3)
+        ax.plot(centre[0], centre[1], marker="+", ms=7.0, mew=0.9,
+                color=style["detector_metal"], zorder=4)
+
+
+def _detector_front_panel_frame_faces(assembly):
+    """Four solid front-panel strips around the open recessed sensor aperture.
+
+    Drawing a full opaque front rectangle and placing the CdTe area behind it
+    makes mplot3d depth sorting hide the sensor. The real panel is an annular
+    frame around an opening, so represent those four strips explicitly.
+    Corner order for both arrays is lower-left, lower-right, upper-right,
+    upper-left in the panel's tangent/Z coordinates.
+    """
+    outer = np.asarray(assembly.front_panel_corners, dtype=float)
+    inner = np.asarray(assembly.window_frame_corners, dtype=float)
+    return (
+        np.asarray((outer[0], outer[1], inner[1], inner[0])),  # lower rail
+        np.asarray((inner[3], inner[2], outer[2], outer[3])),  # upper rail
+        np.asarray((outer[0], inner[0], inner[3], outer[3])),  # left rail
+        np.asarray((inner[1], outer[1], outer[2], inner[2])),  # right rail
+    )
+
+
+def _draw_detector_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
+    """Draw the L-shaped detector support and recessed AdvaPIX face in 2D."""
+    if not g.detector_enabled:
+        return
+    from matplotlib.patches import Polygon
+    style = style or _PLOT_THEMES["light"]
+    d = _detector_geometry(g)
+    _draw_detector_scale_2d(ax, d, view, style=style)
+
+    # Side mounting shoe overlaps the OUTER wall of the lower scale cylinder.
+    # The radial beam starts at the shoe's outer face, never at the rotation
+    # centre; this keeps the cylinder and radial support mechanically distinct.
+    _draw_box_fill_2d(ax, d.scale_mount_vertices, view,
+                      style["detector_metal"], style["text"], alpha=0.95)
+    _draw_box_edges_2d(ax, d.scale_mount_vertices, view,
+                       color=style["text"], lw=0.7, zorder=7)
+
+    # The horizontal beam begins at the outer face of the side shoe and runs
+    # radially outwards. It is naturally hidden only where it enters the rear
+    # detector mounting plate; it must not cross the scale cylinder.
+    _draw_box_fill_2d(ax, d.horizontal_arm_vertices, view,
+                      style["detector_metal"], style["text"], alpha=0.82)
+    _draw_box_edges_2d(ax, d.horizontal_arm_vertices, view,
+                       color=style["text"], lw=0.65, zorder=6)
+
+    # Rear support parts are drawn first.  The enclosure then occludes the
+    # portions hidden behind it, so the L-bracket cannot appear as diagonal
+    # edges laid over the detector's front face.
+    for vertices in (d.vertical_arm_vertices, d.elbow_vertices, d.mount_plate_vertices):
+        _draw_box_fill_2d(ax, vertices, view, style["detector_metal"], style["text"], alpha=0.88)
+        _draw_box_edges_2d(ax, vertices, view, color=style["text"], lw=0.7, zorder=7)
+
+    _draw_box_fill_2d(ax, d.body_vertices, view, style["detector_body"], style["text"], alpha=0.98)
+    _draw_box_edges_2d(ax, d.body_vertices, view, color=style["text"], lw=0.85, zorder=9)
+
+    def polygon(points, face, edge, lw=0.7, alpha=1.0, z=10):
+        uv = np.column_stack(_project(np.asarray(points, dtype=float), view))
+        if np.linalg.norm(np.ptp(uv, axis=0)) < 1.0e-9:
+            return
+        ax.add_patch(Polygon(uv, closed=True, facecolor=face, edgecolor=edge,
+                             linewidth=lw, alpha=alpha, zorder=z))
+    # The front panel is a frame around a real opening, not a filled plate
+    # behind the recessed sensor. Drawing four strips leaves the aperture clear.
+    for panel_face in _detector_front_panel_frame_faces(d):
+        polygon(panel_face, style["detector_face"], style["detector_metal"], 0.65, 0.98, 10)
+    polygon(d.service_panel_corners, style["detector_body"], style["detector_metal"], 0.55, 0.95, 11)
+    polygon(d.window_frame_corners, style["detector_metal"], style["text"], 0.7, 1.0, 12)
+    polygon(d.active_area_corners, style["detector_glass"], style["detector_window"], 0.8, 1.0, 13)
+
+    # Four small fixing points on the front panel (schematic positions).
+    half_y = 0.5*g.detector_body_width_mm - 6.0
+    half_z = 0.5*g.detector_body_height_mm - 6.0
+    screws = []
+    for sy in (-1, 1):
+        for sz in (-1, 1):
+            screws.append(d.front_panel_center + sy*half_y*d.tangent + sz*half_z*_Z)
+    su, sv = _project(np.asarray(screws), view)
+    if len(su):
+        ax.plot(su, sv, linestyle="none", marker="o", ms=1.6,
+                markerfacecolor=style["detector_metal"], markeredgecolor=style["text"],
+                markeredgewidth=0.35, zorder=13)
+
+    if view == "end":
+        u, v = _project(d.active_center, "end")
+        ax.annotate("AdvaPIX TPX3 / CdTe\n256×256 · 55 μm · 14.08 mm",
+                    xy=(u, v), xytext=(u+0.62*g.detector_body_width_mm,
+                                      v-0.36*g.detector_body_height_mm),
+                    fontsize=5.1, color=style["detector_metal"],
+                    arrowprops=dict(arrowstyle="-", lw=0.55, color=style["detector_metal"]),
+                    zorder=14)
+        ax.plot(u, v, marker="+", ms=5.0, mew=0.9, color=style["beam"], zorder=15)
+    elif view == "side":
+        u, v = _project(d.active_center, "side")
+        ax.annotate("центр матрицы", xy=(u, v), xytext=(u+18, v+12),
+                    fontsize=5.5, color=style["detector_metal"],
+                    arrowprops=dict(arrowstyle="-", lw=0.45, color=style["detector_metal"]),
+                    zorder=14)
+
+
+def _draw_detector_scale_3d(ax, d, *, style=None) -> None:
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    style = style or _PLOT_THEMES["light"]
+    theta = np.linspace(0.0, 2.0*math.pi, 96, endpoint=False)
+    c = d.axis_point
+    r = d.scale_radius_mm
+    z0, z1 = d.scale_bottom_z_mm, d.scale_top_z_mm
+    lo = np.column_stack((c[0] + r*np.cos(theta), c[1] + r*np.sin(theta), np.full_like(theta, z0)))
+    hi = np.column_stack((c[0] + r*np.cos(theta), c[1] + r*np.sin(theta), np.full_like(theta, z1)))
+    polygons = []
+    for i in range(len(theta)):
+        j = (i+1) % len(theta)
+        polygons.append(np.asarray((lo[i], lo[j], hi[j], hi[i])))
+    polygons.append(hi)
+    polygons.append(lo[::-1])
+    collection = Poly3DCollection(polygons,
+        facecolors=[style["detector_scale"]]*(len(theta)) + [style["detector_face"], style["detector_scale"]],
+        edgecolors=style["detector_metal"], linewidths=0.16, alpha=0.76)
+    ax.add_collection3d(collection)
+    # Fine engraved graduations on the upper annular rim; every 15 degrees is major.
+    for deg in range(0, 360, 5):
+        a = math.radians(deg)
+        length = 0.11*r if deg % 15 == 0 else 0.055*r
+        p0 = c + np.array(((r-length)*math.cos(a), (r-length)*math.sin(a), z1+0.02))
+        p1 = c + np.array((r*math.cos(a), r*math.sin(a), z1+0.02))
+        ax.plot((p0[0], p1[0]), (p0[1], p1[1]), (p0[2], p1[2]),
+                color=style["text"], lw=0.65 if deg % 15 == 0 else 0.35, alpha=0.9)
+
+
+def _draw_detector_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
+    """Draw the detector as one depth-sorted mechanical assembly.
+
+    mplot3d sorts polygons reliably inside one Poly3DCollection, but separate
+    collections can be painter-sorted independently.  Splitting a bracket,
+    enclosure, front frame and sensor into many collections made rear support
+    faces appear on top of the front cover.  The solid faces are therefore
+    assembled into one collection with per-face colours and one depth sort.
+    """
+    if not g.detector_enabled:
+        return
+    from matplotlib.colors import to_rgba
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    style = style or _PLOT_THEMES["light"]
+    d = _detector_geometry(g)
+    _draw_detector_scale_3d(ax, d, style=style)
+
+    polygons: list[np.ndarray] = []
+    facecolors = []
+    linewidths = []
+
+    def add_polygon(points, color, alpha=1.0, linewidth=0.45):
+        polygon = np.asarray(points, dtype=float)
+        if polygon.ndim != 2 or polygon.shape[0] < 3 or polygon.shape[1] != 3:
+            raise ValueError("Некорректная грань детекторной сборки")
+        polygons.append(polygon)
+        facecolors.append(to_rgba(color, alpha))
+        linewidths.append(float(linewidth))
+
+    def add_box(vertices, color, alpha=1.0, *, faces=BOX_FACES, linewidth=0.45):
+        box = np.asarray(vertices, dtype=float)
+        if box.shape != (8, 3):
+            raise ValueError("Прямоугольное тело детектора должно иметь 8 вершин")
+        for face in faces:
+            add_polygon(box[list(face)], color, alpha, linewidth)
+
+    # Rear bracket, shoe and mounting plate are included before/with the
+    # enclosure in the same collection.  Depth sorting then hides the portions
+    # physically behind the lower scale or the detector body.
+    add_box(d.scale_mount_vertices, style["detector_metal"], 0.98)
+    add_box(d.horizontal_arm_vertices, style["detector_metal"], 0.92)
+    add_box(d.vertical_arm_vertices, style["detector_metal"], 0.96)
+    add_box(d.elbow_vertices, style["detector_metal"], 0.98)
+    add_box(d.mount_plate_vertices, style["detector_metal"], 0.94)
+
+    # Omit the -radial front face of the housing.  The four front-cover strips
+    # below form the actual frame around the recessed sensor aperture.
+    add_box(d.body_vertices, style["detector_body"], 1.0, faces=BOX_FACES[1:], linewidth=0.6)
+    for face in _detector_front_panel_frame_faces(d):
+        add_polygon(face, style["detector_face"], 1.0, 0.55)
+
+    # Lower service panel is flush with the outer front cover, not floating
+    # inside the housing volume.
+    add_polygon(d.service_panel_corners, style["detector_body"], 1.0, 0.5)
+
+    frame = np.asarray(d.window_frame_corners, dtype=float)
+    active = np.asarray(d.active_area_corners, dtype=float)
+    well_walls = [np.asarray((frame[i], frame[(i+1)%4],
+                              active[(i+1)%4], active[i])) for i in range(4)]
+    for wall in well_walls:
+        add_polygon(wall, style["detector_metal"], 0.98, 0.35)
+
+    # CdTe slab and the active entrance surface are separate: the entrance
+    # plane remains recessed by detector_matrix_recess_mm from the cover.
+    add_box(d.sensor_volume_vertices, style["detector_glass"], 0.58, linewidth=0.35)
+    add_polygon(active, style["detector_glass"], 1.0, 0.8)
+
+    for connector in d.connector_vertices:
+        add_box(connector, style["detector_metal"], 1.0, linewidth=0.4)
+
+    assembly_collection = Poly3DCollection(
+        polygons,
+        facecolors=facecolors,
+        edgecolors=style["text"],
+        linewidths=linewidths,
+        zsort="average",
+        antialiaseds=True,
+    )
+    ax.add_collection3d(assembly_collection)
+
+    # Fastener heads are small isolated points on the front panel; they do not
+    # participate in the solid painter ordering.
+    half_y = 0.5*g.detector_body_width_mm - 6.0
+    half_z = 0.5*g.detector_body_height_mm - 6.0
+    screw_points = [d.front_panel_center + sy*half_y*d.tangent + sz*half_z*_Z
+                    for sy in (-1, 1) for sz in (-1, 1)]
+    screw_points = np.asarray(screw_points)
+    ax.scatter(screw_points[:,0], screw_points[:,1], screw_points[:,2],
+               s=8, c=style["detector_metal"], edgecolors=style["text"],
+               linewidths=0.35, depthshade=False)
+
+
+
 def _psi_sample_locus(g: InstrumentGeometry, samples: int = 181) -> np.ndarray:
     """LAB locus of the specimen seat while only the psi motor is swept.
 
@@ -555,6 +846,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
                s=18, facecolors=style["canvas"], edgecolors=style["psi"], linewidths=0.9,
                depthshade=False, zorder=11)
     _draw_ring_3d(ax, g, style=style)
+    _draw_detector_3d(ax, g, style=style)
     _draw_prism_3d(ax, table, style["table"], 0.48, style["text"], 0.45)
     _draw_prism_3d(ax, specimen, style["sample"], 0.78, style["text"], 0.65)
 
@@ -609,8 +901,11 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     )
     beam_points = (np.vstack((beam_start, beam_point)) if monochromator_trace is None
                    else np.empty((0, 3), dtype=float))
+    detector_data = _detector_geometry(g)
+    detector_points = (detector_data.extent_points if detector_data is not None
+                       else np.empty((0, 3), dtype=float))
     all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus,
-                         beam_points, beam_point, optical_points))
+                         beam_points, beam_point, optical_points, detector_points))
     lo = all_pts.min(axis=0)
     hi = all_pts.max(axis=0)
     # Include the housing and a restrained viewing margin.
@@ -629,7 +924,10 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     # Match the established crystal-geometry isometric camera: position is
     # proportional to (+1.7, -2.3, +1.6) in the laboratory coordinate system.
     ax.set_proj_type("persp", focal_length=1.0)
-    camera_direction = np.asarray((1.7, -2.3, 1.6), dtype=float)
+    camera_direction = np.asarray(
+        (-2.1, -1.6, 1.5) if g.detector_enabled else (1.7, -2.3, 1.6),
+        dtype=float,
+    )
     camera_azimuth = math.degrees(math.atan2(camera_direction[1], camera_direction[0]))
     camera_elevation = math.degrees(math.atan2(
         camera_direction[2], math.hypot(camera_direction[0], camera_direction[1])
@@ -655,12 +953,20 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             f"Si({format_silicon_hkl(monochromator_trace.hkl)}), α={monochromator_trace.asymmetry_deg:+.2f}°; "
             f"Kα₂−Kα₁={monochromator_trace.exit_separation_arcsec:+.1f}″\n"
         )
+    if g.detector_enabled:
+        mono_caption += (
+            f"AdvaPIX TPX3: γD={g.detector_angle_deg:+.2f}°; "
+            f"r(aω→центр)={g.detector_distance_mm:.1f} мм; "
+            f"сенсор CdTe={g.detector_sensor_thickness_mm:.1f} мм; "
+            f"утопление={g.detector_matrix_recess_mm:.1f} мм\n"
+        )
     ax.text2D(0.02, 0.965,
               f"Пунктир: траектория посадки при изменении ψ; сама ось ψ не поворачивается\n"
               f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
               f"Пучок: ΔZ={g.incident_beam_height_offset_mm:+.1f} мм; Z_LAB={beam_point[2]:+.1f} мм\n"
               f"{mono_caption}",
-              transform=ax.transAxes, fontsize=5.8, color=style["muted"], va="top")
+              transform=ax.transAxes, fontsize=(5.2 if g.detector_enabled else 5.8),
+              color=style["muted"], va="top")
     ax.grid(True, color=style["grid"], linewidth=0.35)
     ax.patch.set_facecolor(style["canvas"])
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
@@ -691,6 +997,9 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         _monochromator_extent_points(monochromator_trace)
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
+    detector_data = _detector_geometry(g)
+    detector_points = (detector_data.extent_points if detector_data is not None
+                       else np.empty((0, 3), dtype=float))
     fig = Figure(figsize=(12.2, 8.0), dpi=120, facecolor=style["canvas"])
     grid = fig.add_gridspec(2, 2, left=0.055, right=0.975, bottom=0.075, top=0.91,
                             wspace=0.18, hspace=0.26)
@@ -712,6 +1021,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     _draw_housing_2d(ax_a, g, "side", style=style)
     (_draw_beam_2d(ax_a, "side", g, style=style) if monochromator_trace is None else None)
     _draw_silicon_monochromator_2d(ax_a, g, monochromator_trace, "side", style=style)
+    _draw_detector_2d(ax_a, g, "side", style=style)
     _draw_axis_2d(ax_a, st.omega_axis_point, st.omega_axis_direction, "side",
                   max(g.psi_axis_height_mm+g.ring_radius_mm, 90.0), style["omega"], 0.95)
     _draw_ring_2d(ax_a, g, "side", style=style)
@@ -748,6 +1058,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         *[transform_points(p,g) for p in (ring_paths(g)+[table_vertices(g),sample_vertices(g)])],
         housing_corners,
         optical_points,
+        detector_points,
     ])
     a_u,a_v = _project(a_pts,"side")
     a_lo,a_hi = a_u.min(),a_u.max()
@@ -768,6 +1079,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     _draw_housing_2d(ax_b,g,"end", style=style)
     (_draw_beam_2d(ax_b, "end", g, style=style) if monochromator_trace is None else None)
     _draw_silicon_monochromator_2d(ax_b, g, monochromator_trace, "end", style=style)
+    _draw_detector_2d(ax_b, g, "end", style=style)
     _draw_ring_2d(ax_b,g,"end", style=style)
     _draw_table_sample_2d(ax_b,g,"end", style=style)
     _draw_table_normal_2d(ax_b, g, "end", style=style)
@@ -796,6 +1108,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         *[transform_points(p,g) for p in (ring_paths(g)+[table_vertices(g),sample_vertices(g)])],
         housing_corners,
         b_optical_points,
+        detector_points,
     ])
     b_u,b_v = _project(b_pts,"end")
     bspan=max(g.ring_radius_mm*1.45,g.omega_stage_radius_mm*1.2,45.0)
@@ -808,6 +1121,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     _draw_housing_2d(ax_c,g,"plan", style=style)
     (_draw_beam_2d(ax_c, "plan", g, style=style) if monochromator_trace is None else None)
     _draw_silicon_monochromator_2d(ax_c, g, monochromator_trace, "plan", style=style)
+    _draw_detector_2d(ax_c, g, "plan", style=style)
     _draw_ring_2d(ax_c,g,"plan", style=style)
     _draw_table_sample_2d(ax_c,g,"plan", style=style)
     _draw_axis_2d(ax_c,st.psi_axis_point,st.psi_axis_direction,"plan",
@@ -831,6 +1145,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         housing_corners,
         np.asarray(omega_locus,dtype=float),
         optical_points,
+        detector_points,
     ])
     c_u,c_v=_project(c_pts,"plan")
     cspan=max(g.omega_stage_radius_mm*1.3,g.ring_to_sample_mm+g.ring_radius_mm,70.0)
@@ -1034,18 +1349,23 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _monochromator_extent_points(monochromator_trace)
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
+    detector_data = _detector_geometry(g)
+    detector_points = (detector_data.extent_points if detector_data is not None
+                       else np.empty((0, 3), dtype=float))
     housing_lo, housing_hi = omega_stage_bounds(g)
     housing_corners = _box_corners(housing_lo, housing_hi)
     hardware = [transform_points(p, g) for p in
                 (ring_paths(g) + [table_vertices(g), sample_vertices(g)])]
     if key == "a":
-        panel_extra = optical_points
+        panel_extra = np.vstack((optical_points, detector_points))
     elif key == "b" and monochromator_trace is not None:
         panel_extra = np.vstack((monochromator_trace.crystal_vertices,
                                  monochromator_trace.exit_endpoint_kalpha1,
                                  monochromator_trace.exit_endpoint_kalpha2))
     elif key == "c":
-        panel_extra = optical_points
+        panel_extra = np.vstack((optical_points, detector_points))
+    elif key == "b":
+        panel_extra = detector_points
     else:
         panel_extra = np.empty((0, 3), dtype=float)
     all_points = np.vstack([*hardware, housing_corners, panel_extra])
@@ -1059,6 +1379,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_housing_2d(ax, g, "side", style=style)
         (_draw_beam_2d(ax, "side", g, style=style) if monochromator_trace is None else None)
         _draw_silicon_monochromator_2d(ax, g, monochromator_trace, "side", style=style)
+        _draw_detector_2d(ax, g, "side", style=style)
         _draw_axis_2d(ax, st.omega_axis_point, st.omega_axis_direction, "side",
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 90.0), style["omega"], 0.95)
         _draw_ring_2d(ax, g, "side", style=style)
@@ -1091,6 +1412,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_housing_2d(ax, g, "end", style=style)
         (_draw_beam_2d(ax, "end", g, style=style) if monochromator_trace is None else None)
         _draw_silicon_monochromator_2d(ax, g, monochromator_trace, "end", style=style)
+        _draw_detector_2d(ax, g, "end", style=style)
         _draw_ring_2d(ax, g, "end", style=style)
         _draw_psi_locus_2d(ax, g, "end", style=style)
         _draw_table_sample_2d(ax, g, "end", style=style)
@@ -1128,6 +1450,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_housing_2d(ax, g, "plan", style=style)
         (_draw_beam_2d(ax, "plan", g, style=style) if monochromator_trace is None else None)
         _draw_silicon_monochromator_2d(ax, g, monochromator_trace, "plan", style=style)
+        _draw_detector_2d(ax, g, "plan", style=style)
         _draw_ring_2d(ax, g, "plan", style=style)
         _draw_table_sample_2d(ax, g, "plan", style=style)
         _draw_axis_2d(ax, st.psi_axis_point, st.psi_axis_direction, "plan",

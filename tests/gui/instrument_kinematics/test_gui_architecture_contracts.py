@@ -267,3 +267,24 @@ def test_optional_si_monochromator_is_separated_into_domain_gui_and_plotting_lay
     assert "def trace_silicon_bragg_monochromator(" in mono
     assert "@dataclass(frozen=True)" in mono
     assert "SiliconBraggRayTrace" in mono
+
+
+def test_detector_sidebar_exposes_only_mechanical_adjustments_and_one_shot_autoalign():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    # The 2026 enclosure selector and passport-defined housing controls were removed.
+    assert "detector_enclosure_combo" not in source
+    assert "MAGIC · переработанный корпус" not in source
+    assert '"detector_body_height_mm"' not in source
+    assert '"detector_matrix_size_mm"' not in source
+    # Expose only setup/arm controls and the uncertain inset depth.
+    for key in (
+        "detector_angle_deg", "detector_distance_mm",
+        "detector_vertical_offset_mm", "detector_scale_gap_mm",
+        "detector_scale_height_mm", "detector_matrix_recess_mm",
+    ):
+        assert f'("{key}"' in source
+    # One-shot action, not a checkable button that can remain visually latched.
+    assert "detector_auto_button.setCheckable(False)" in source
+    assert "detector_auto_button.setAutoDefault(False)" in source
+    assert "detector_auto_button.setDefault(False)" in source
+    assert "detector_auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)" in source

@@ -77,6 +77,87 @@ class InstrumentGeometry:
     monochromator_crystal_thickness_mm: float = 3.0
     monochromator_crystal_width_mm: float = 20.0
 
+    # Optional independent AdvaPIX TPX3 detector assembly. Its azimuth is an
+    # independent coordinate about the fixed LAB omega axis; it is not linked
+    # to the receiving ring, sample omega motor or psi motor. The scale radius
+    # is derived from omega_stage_radius_mm so both cylinders remain equal.
+    detector_enabled: bool = False
+    detector_angle_deg: float = 0.0
+    detector_distance_mm: float = 200.0
+    detector_vertical_offset_mm: float = 0.0
+    detector_scale_height_mm: float = 18.0
+    detector_scale_gap_mm: float = 3.0
+    # Deprecated fields retained for JSON compatibility with the first
+    # detector preview. The current cylinder-side mount uses scale_mount_*.
+    detector_hub_radius_mm: float = 12.0
+    detector_hub_height_mm: float = 6.0
+    # Vertical offset of the radial beam centreline from the lower scale drum's
+    # mid-height; zero places the bracket attachment at the cylinder mid-plane.
+    detector_arm_level_offset_mm: float = 0.0
+    detector_arm_section_width_mm: float = 12.0
+    detector_arm_section_height_mm: float = 10.0
+    detector_arm_section_depth_mm: float = 10.0
+    # AdvaPIX TPX3 legacy enclosure, 2024 manufacturer's covered mechanical drawing.
+    # These fields remain serialized for backwards compatibility, but
+    # __post_init__ normalizes them to the confirmed legacy TPX3 construction;
+    # only the mechanical setup parameters above remain editable in the GUI.
+    detector_body_height_mm: float = 125.0
+    detector_body_width_mm: float = 79.0
+    detector_body_depth_mm: float = 30.5
+    detector_matrix_size_mm: float = 14.08
+    detector_sensor_thickness_mm: float = 1.0
+    detector_matrix_recess_mm: float = 1.5
+    # Centre of the sensor window measured down from the upper end of the
+    # legacy TPX3 enclosure. The 2024 covered drawing shows 10.96 mm to the
+    # centre mark of the upper square feature; treat its identification as the
+    # sensitive window as a provisional, editable interpretation.
+    detector_matrix_center_from_top_mm: float = 10.96
+    detector_window_frame_mm: float = 2.0
+    detector_mount_plate_width_mm: float = 30.0
+    detector_mount_plate_height_mm: float = 30.0
+    detector_mount_plate_thickness_mm: float = 5.0
+    # Side attachment of the radial detector beam to the OUTER cylindrical
+    # wall of the lower detector scale.  The old hub fields above are kept
+    # only so JSON files created by the first detector preview still load.
+    detector_scale_mount_depth_mm: float = 8.0
+    detector_scale_mount_width_mm: float = 24.0
+    detector_scale_mount_height_mm: float = 14.0
+    detector_scale_mount_embed_mm: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Normalize legacy detector-construction fields to the confirmed TPX3 model.
+
+        These fields remain in the dataclass only so configurations saved by
+        intermediate previews continue to load. They are not user-adjustable
+        installation parameters. The detector version is the legacy TPX3
+        covered enclosure; stale values from the abandoned MAGIC/custom-size
+        selector are intentionally migrated to this single supported model.
+        """
+        fixed_tpx3 = {
+            "detector_hub_radius_mm": 12.0,
+            "detector_hub_height_mm": 6.0,
+            "detector_arm_level_offset_mm": 0.0,
+            "detector_arm_section_width_mm": 12.0,
+            "detector_arm_section_height_mm": 10.0,
+            "detector_arm_section_depth_mm": 10.0,
+            "detector_body_height_mm": 125.0,
+            "detector_body_width_mm": 79.0,
+            "detector_body_depth_mm": 30.5,
+            "detector_matrix_size_mm": 14.08,
+            "detector_sensor_thickness_mm": 1.0,
+            "detector_matrix_center_from_top_mm": 10.96,
+            "detector_window_frame_mm": 2.0,
+            "detector_mount_plate_width_mm": 30.0,
+            "detector_mount_plate_height_mm": 30.0,
+            "detector_mount_plate_thickness_mm": 5.0,
+            "detector_scale_mount_depth_mm": 8.0,
+            "detector_scale_mount_width_mm": 24.0,
+            "detector_scale_mount_height_mm": 14.0,
+            "detector_scale_mount_embed_mm": 1.0,
+        }
+        for name, value in fixed_tpx3.items():
+            setattr(self, name, value)
+
     def validate(self) -> None:
         for name, value in asdict(self).items():
             if isinstance(value, bool) or isinstance(value, str):
@@ -85,6 +166,8 @@ class InstrumentGeometry:
                 raise ValueError(f"{name}: значение должно быть конечным")
         if not isinstance(self.monochromator_enabled, bool):
             raise ValueError("monochromator_enabled должен быть логическим значением")
+        if not isinstance(self.detector_enabled, bool):
+            raise ValueError("detector_enabled должен быть логическим значением")
         from .silicon_monochromator import parse_silicon_hkl
         parse_silicon_hkl(self.monochromator_hkl)
         positive = (
@@ -114,6 +197,9 @@ class InstrumentGeometry:
                 "Основание образца не помещается на длине столика; "
                 "ring_to_sample_mm должно быть не меньше specimen_x_mm / 2"
             )
+        if self.detector_enabled:
+            from .detector_assembly import validate_detector_geometry
+            validate_detector_geometry(self)
         if self.monochromator_enabled:
             # Validate the full ray construction before a GUI update is committed.
             from .silicon_monochromator import trace_silicon_bragg_monochromator

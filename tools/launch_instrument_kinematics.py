@@ -8,6 +8,8 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -22,6 +24,10 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (  # noqa: E402
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (  # noqa: E402
     trace_silicon_bragg_monochromator,
+)
+from roc_mcs.diffraction_geometry.detector_assembly import (  # noqa: E402
+    detector_alignment_for_beam,
+    detector_assembly_geometry,
 )
 
 DEFAULT_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
@@ -70,6 +76,56 @@ def main(argv: list[str] | None = None) -> int:
                 f"θB2={mono.theta_kalpha2_deg:.8f}°, "
                 f"Kα₂−Kα₁={mono.exit_separation_arcsec:.4f}″."
             )
+
+            detector = InstrumentGeometry(detector_enabled=True)
+            detector.validate()
+            detector_parts = detector_assembly_geometry(detector)
+            if abs(detector_parts.scale_radius_mm-detector.omega_stage_radius_mm) > 1e-12:
+                raise RuntimeError("Радиус нижней шкалы детектора не совпадает с радиусом ступени ω")
+            if not all(abs(a-b) < 1e-12 for a, b in zip(
+                detector_parts.axis_point,
+                (detector.omega_eccentricity_x_mm, detector.omega_eccentricity_y_mm,
+                 detector.psi_axis_height_mm-detector.ring_radius_mm),
+            )):
+                raise RuntimeError("Ось детектора не совпадает с LAB-осью aω")
+            if abs(detector_parts.riser_top[2]-detector_parts.active_center[2]) > 1e-12:
+                raise RuntimeError("Вертикальная стойка не доходит до центра матрицы")
+            arm_start_radius = float(np.dot(
+                detector_parts.arm_start-detector_parts.axis_point,
+                detector_parts.radial,
+            ))
+            expected_arm_start_radius = (
+                detector_parts.scale_radius_mm
+                + detector.detector_scale_mount_depth_mm
+                - detector.detector_scale_mount_embed_mm
+            )
+            if abs(arm_start_radius-expected_arm_start_radius) > 1e-10:
+                raise RuntimeError(
+                    "Горизонтальная балка должна начинаться на наружной грани бокового крепления шкального цилиндра"
+                )
+            if arm_start_radius <= detector_parts.scale_radius_mm:
+                raise RuntimeError("Горизонтальная балка ошибочно начинается внутри шкального цилиндра")
+            detector_gamma, detector_dz = detector_alignment_for_beam(detector)
+            detector.detector_angle_deg = detector_gamma
+            detector.detector_vertical_offset_mm = detector_dz
+            aligned = detector_assembly_geometry(detector)
+            if abs(aligned.active_center[1]) > 1e-9 or abs(
+                aligned.active_center[2] - detector.psi_axis_height_mm + detector.ring_radius_mm
+                - detector.incident_beam_height_offset_mm
+            ) > 1e-9:
+                raise RuntimeError("Автовыравнивание детектора не совмещает центр матрицы с центральным пучком")
+            detector_moved = InstrumentGeometry(**{
+                **detector.__dict__, "omega_deg": 71.0, "psi_deg": -33.0,
+            })
+            moved_parts = detector_assembly_geometry(detector_moved)
+            if not all(abs(a-b) < 1e-12 for a, b in zip(
+                aligned.active_center, moved_parts.active_center,
+            )):
+                raise RuntimeError("Детектор ошибочно зависит от углов ω или ψ")
+            print("OK: детектор — отдельная сборка с осью, совпадающей с aω; привод независим от ω/ψ.")
+            print("OK: радиальная балка соединена с наружной боковой поверхностью нижней шкалы через монтажный башмак.")
+            print("OK: Г-образная опора доходит до центра матрицы; вертикальная стойка остаётся над балкой.")
+            print("OK: геометрическое автоцентрирование матрицы на LAB-луче выполнено.")
             return 0
 
         geometry = _load_config(args.config)

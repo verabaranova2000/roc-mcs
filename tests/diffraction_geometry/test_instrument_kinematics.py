@@ -137,6 +137,17 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "monochromator_source_distance_mm", "monochromator_to_sample_mm",
         "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
         "monochromator_crystal_width_mm",
+        "detector_enabled", "detector_angle_deg", "detector_distance_mm",
+        "detector_vertical_offset_mm", "detector_scale_height_mm", "detector_scale_gap_mm",
+        "detector_hub_radius_mm", "detector_hub_height_mm", "detector_arm_level_offset_mm",
+        "detector_arm_section_width_mm", "detector_arm_section_height_mm", "detector_arm_section_depth_mm",
+        "detector_body_height_mm", "detector_body_width_mm", "detector_body_depth_mm",
+        "detector_matrix_size_mm", "detector_sensor_thickness_mm", "detector_matrix_recess_mm",
+        "detector_matrix_center_from_top_mm", "detector_window_frame_mm",
+        "detector_mount_plate_width_mm", "detector_mount_plate_height_mm",
+        "detector_mount_plate_thickness_mm",
+        "detector_scale_mount_depth_mm", "detector_scale_mount_width_mm",
+        "detector_scale_mount_height_mm", "detector_scale_mount_embed_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
