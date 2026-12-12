@@ -20,6 +20,9 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (  # noqa: E402
     InstrumentGeometry,
     self_test,
 )
+from roc_mcs.diffraction_geometry.silicon_monochromator import (  # noqa: E402
+    trace_silicon_bragg_monochromator,
+)
 
 DEFAULT_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
 
@@ -48,10 +51,25 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.self_test:
             self_test()
+            mono = trace_silicon_bragg_monochromator(beam_point=(0.0, 0.0, 0.0), hkl="400")
+            if not all(abs(a - b) < 1e-10 for a, b in zip(
+                mono.exit_direction_kalpha1, (1.0, 0.0, 0.0)
+            )):
+                raise RuntimeError("Kα₁ монохроматора Si(400) не совпадает с LAB +X")
+            if abs(mono.exit_endpoint_kalpha1[2]) > 1e-10:
+                raise RuntimeError("Kα₁ не приходит в прежнюю опорную точку X=0")
+            if not mono.exit_separation_arcsec < 0.0:
+                raise RuntimeError("Знак углового расхождения Kα₂ не соответствует конвенции X–Z")
             print("OK: ось столика остаётся горизонтальной при ψ и ω; ΔZ=0.")
             print("OK: нижняя грань образца совпадает с верхней плоскостью столика.")
             print("OK: кольцо, столик и образец сохраняют взаимные расстояния как одно жёсткое тело.")
             print("OK: матрицы вращения ортогональны; det(R)=+1.")
+            print(
+                "OK: Si(400), Mo Kα — "
+                f"θB1={mono.theta_kalpha1_deg:.8f}°, "
+                f"θB2={mono.theta_kalpha2_deg:.8f}°, "
+                f"Kα₂−Kα₁={mono.exit_separation_arcsec:.4f}″."
+            )
             return 0
 
         geometry = _load_config(args.config)

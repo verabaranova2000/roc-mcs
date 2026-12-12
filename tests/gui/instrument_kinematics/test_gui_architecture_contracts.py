@@ -247,3 +247,23 @@ def test_incident_beam_height_is_an_explicit_persistable_parameter_not_a_display
     assert "incident_beam_point(g)" in plotting
     assert "beam_start" in plotting
     assert "не отображается в XY" in plotting
+
+
+def test_optional_si_monochromator_is_separated_into_domain_gui_and_plotting_layers():
+    domain = DOMAIN.read_text(encoding="utf-8")
+    mono = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "silicon_monochromator.py").read_text(encoding="utf-8")
+    window = (GUI / "window.py").read_text(encoding="utf-8")
+    plotting = (GUI / "plotting.py").read_text(encoding="utf-8")
+    assert "monochromator_enabled: bool = False" in domain
+    assert "trace_silicon_bragg_monochromator" in domain
+    assert "QCheckBox" in window and "QComboBox" in window
+    assert "setEditable(True)" in window
+    assert "lineEdit().editingFinished" in window
+    assert "МОНОХРОМАТОР Si" in window
+    assert "_apply_parameter_change(key, value)" in window
+    assert "_draw_silicon_monochromator_2d" in plotting
+    assert "_draw_silicon_monochromator_3d" in plotting
+    assert "PyQt6" not in mono and "matplotlib" not in mono.lower()
+    assert "def trace_silicon_bragg_monochromator(" in mono
+    assert "@dataclass(frozen=True)" in mono
+    assert "SiliconBraggRayTrace" in mono

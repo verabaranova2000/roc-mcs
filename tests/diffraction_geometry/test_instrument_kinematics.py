@@ -129,12 +129,18 @@ def test_incident_beam_height_offset_must_be_finite():
         g.validate()
 
 
-def test_new_beam_parameter_preserves_legacy_positional_constructor_order():
+def test_new_geometry_options_preserve_existing_positional_constructor_order():
     from dataclasses import fields
 
-    legacy_defaults = [
-        field.default for field in fields(InstrumentGeometry)
-        if field.name != "incident_beam_height_offset_mm"
-    ]
-    geometry = InstrumentGeometry(*legacy_defaults)
+    added_fields = {
+        "monochromator_enabled", "monochromator_hkl", "monochromator_asymmetry_deg",
+        "monochromator_source_distance_mm", "monochromator_to_sample_mm",
+        "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
+        "monochromator_crystal_width_mm",
+    }
+    existing_defaults = [field.default for field in fields(InstrumentGeometry)
+                         if field.name not in added_fields]
+    geometry = InstrumentGeometry(*existing_defaults)
     assert geometry.incident_beam_height_offset_mm == 0.0
+    assert geometry.monochromator_enabled is False
+    assert geometry.monochromator_hkl == "400"

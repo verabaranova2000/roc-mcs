@@ -13,13 +13,16 @@ import sys
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QApplication, QAbstractSpinBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
-    QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry, arm_endpoints, incident_beam_point, state,
+)
+from roc_mcs.diffraction_geometry.silicon_monochromator import (
+    SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
@@ -284,6 +287,112 @@ class InstrumentKinematicsWindow(QMainWindow):
             section.content_layout.addWidget(form_host)
             layout.addWidget(section)
 
+        monochromator = CollapsibleSection("МОНОХРОМАТОР Si · БРЭГГ", expanded=False, parent=body)
+        self._sections["monochromator"] = monochromator
+        monochromator.expandedChanged.connect(self._schedule_ui_preferences_save)
+        mono_layout = QVBoxLayout()
+        mono_layout.setContentsMargins(2, 2, 2, 2)
+        mono_layout.setSpacing(4)
+
+        self._mono_enabled_checkbox = QCheckBox(
+            "Показывать монохроматор и два лучевых пути Kα", monochromator.body
+        )
+        self._mono_enabled_checkbox.setObjectName("instrumentMonochromatorEnabled")
+        self._mono_enabled_checkbox.setChecked(self.geometry_model.monochromator_enabled)
+        self._mono_enabled_checkbox.setToolTip(
+            "Включает только оптический слой схемы. При выключении сохраняется прежняя схема "
+            "с неподвижным лучом +X; кинематика образца не изменяется."
+        )
+        self._mono_enabled_checkbox.toggled.connect(
+            lambda value: self._on_monochromator_parameter_changed("monochromator_enabled", bool(value))
+        )
+        mono_layout.addWidget(self._mono_enabled_checkbox)
+
+        mono_form_host = QWidget(monochromator.body)
+        mono_form = QFormLayout(mono_form_host)
+        mono_form.setContentsMargins(2, 1, 2, 1)
+        mono_form.setHorizontalSpacing(7)
+        mono_form.setVerticalSpacing(4)
+        mono_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        mono_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        self._mono_hkl_combo = QComboBox(mono_form_host)
+        self._mono_hkl_combo.setObjectName("instrumentMonochromatorReflection")
+        self._mono_hkl_combo.setEditable(True)
+        self._mono_hkl_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        for hkl in SILICON_ALLOWED_REFLECTIONS:
+            self._mono_hkl_combo.addItem("".join(map(str, hkl)))
+        self._mono_hkl_combo.setCurrentText(self.geometry_model.monochromator_hkl)
+        self._mono_hkl_combo.setToolTip(
+            "Выберите частый рефлекс из списка или введите h k l вручную. Для Si разрешены "
+            "все нечётные индексы либо все чётные при h+k+l=4n. При включённом слое обе "
+            "длины волн должны удовлетворять условию Брэгга; недоступные сочетания отклоняются."
+        )
+        self._mono_hkl_combo.activated.connect(
+            lambda _index: self._on_monochromator_parameter_changed(
+                "monochromator_hkl", self._mono_hkl_combo.currentText().strip()
+            )
+        )
+        self._mono_hkl_combo.lineEdit().editingFinished.connect(
+            lambda: self._on_monochromator_parameter_changed(
+                "monochromator_hkl", self._mono_hkl_combo.currentText().strip()
+            )
+        )
+        mono_form.addRow("Отражение Si (hkl)", self._mono_hkl_combo)
+
+        mono_specs = (
+            ("monochromator_asymmetry_deg", "Асимметрия α", -89.0, 89.0, 0.05, 3, "°",
+             "Знаковый угол между поверхностью пластины и отражающими плоскостями (hkl). "
+             "α=0° означает, что поверхность параллельна плоскостям. Для выбранного рефлекса "
+             "должно выполняться |α| < меньшего из двух углов Брэгга."),
+            ("monochromator_source_distance_mm", "Фокус трубки—Si", 10.0, 10000.0, 5.0, 1, " мм",
+             "Условное расстояние от общего точечного фокуса Mo-трубки до точки отражения Kα₁. "
+             "Не является измеренным размером/положением реального фокуса."),
+            ("monochromator_to_sample_mm", "Si—плоскость X=0", 10.0, 5000.0, 5.0, 1, " мм",
+             "Расстояние вдоль выходящего луча Kα₁ от точки отражения до плоскости X=0, "
+             "на которой задана существующая линия падающего пучка."),
+            ("monochromator_crystal_length_mm", "Длина пластины", 2.0, 500.0, 1.0, 1, " мм",
+             "Схематический размер пластины вдоль её поверхности; должен вмещать обе точки отражения."),
+            ("monochromator_crystal_thickness_mm", "Толщина пластины", 0.2, 100.0, 0.2, 1, " мм",
+             "Схематическая толщина пластины, не используемая в расчёте дифракционного условия."),
+            ("monochromator_crystal_width_mm", "Ширина пластины", 1.0, 500.0, 1.0, 1, " мм",
+             "Схематический размер пластины поперёк плоскости дисперсии X–Z."),
+        )
+        for key, label, low, high, step, decimals, suffix, tooltip in mono_specs:
+            spin = QDoubleSpinBox(mono_form_host)
+            spin.setRange(float(low), float(high))
+            spin.setDecimals(int(decimals))
+            spin.setSingleStep(float(step))
+            spin.setKeyboardTracking(False)
+            spin.setAccelerated(True)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setFixedWidth(112)
+            spin.setSuffix(suffix)
+            spin.setValue(float(getattr(self.geometry_model, key)))
+            spin.setToolTip(tooltip)
+            spin.setObjectName(f"instrumentParameter_{key}")
+            spin.valueChanged.connect(
+                lambda value, parameter=key: self._on_monochromator_parameter_changed(parameter, float(value))
+            )
+            self._controls[key] = spin
+            label_widget = QLabel(label, mono_form_host)
+            label_widget.setToolTip(tooltip)
+            mono_form.addRow(label_widget, spin)
+
+        mono_layout.addWidget(mono_form_host)
+        mono_note = QLabel(
+            "Геометрическая модель центральных лучей одного плоского Si-кристалла (Брэгг). "
+            "Выход Kα₁ совмещён с прежним LAB +X; два луча из общего условного точечного фокуса "
+            "попадают в разные точки пластины. Это не расчёт широкого пучка: не учитываются "
+            "Darwin-ширина, отражательная способность, конечный фокус и угловая расходимость.", monochromator.body
+        )
+        mono_note.setWordWrap(True)
+        mono_note.setObjectName("instrumentMonochromatorNote")
+        mono_layout.addWidget(mono_note)
+        monochromator.content_layout.addLayout(mono_layout)
+        layout.addWidget(monochromator)
+
         actions = CollapsibleSection("ФАЙЛЫ И ДЕЙСТВИЯ", expanded=True, parent=body)
         self._sections["actions"] = actions
         actions.expandedChanged.connect(self._schedule_ui_preferences_save)
@@ -352,18 +461,20 @@ class InstrumentKinematicsWindow(QMainWindow):
 
     # --------------------------------------------------------------- parameters
     def _on_parameter_changed(self, key: str, value: float) -> None:
+        self._apply_parameter_change(key, float(value))
+
+    def _on_monochromator_parameter_changed(self, key: str, value) -> None:
+        self._apply_parameter_change(key, value)
+
+    def _apply_parameter_change(self, key: str, value) -> None:
         if self._updating_controls:
             return
         candidate = InstrumentGeometry(**asdict(self.geometry_model))
-        setattr(candidate, key, float(value))
+        setattr(candidate, key, value)
         try:
             candidate.validate()
         except (ValueError, TypeError) as exc:
-            old = float(getattr(self.geometry_model, key))
-            control = self._controls[key]
-            control.blockSignals(True)
-            control.setValue(old)
-            control.blockSignals(False)
+            self._sync_parameter_controls(self.geometry_model)
             self.status_label.setText("Параметр отклонён; прежняя геометрия сохранена")
             self.status_label.setToolTip(str(exc))
             return
@@ -398,6 +509,14 @@ class InstrumentKinematicsWindow(QMainWindow):
                 control.blockSignals(True)
                 control.setValue(float(getattr(geometry, key)))
                 control.blockSignals(False)
+            if hasattr(self, "_mono_enabled_checkbox"):
+                self._mono_enabled_checkbox.blockSignals(True)
+                self._mono_enabled_checkbox.setChecked(bool(geometry.monochromator_enabled))
+                self._mono_enabled_checkbox.blockSignals(False)
+            if hasattr(self, "_mono_hkl_combo"):
+                self._mono_hkl_combo.blockSignals(True)
+                self._mono_hkl_combo.setCurrentText(str(geometry.monochromator_hkl))
+                self._mono_hkl_combo.blockSignals(False)
         finally:
             self._updating_controls = False
 
@@ -425,6 +544,26 @@ class InstrumentKinematicsWindow(QMainWindow):
             if eccentricity < 1e-9 else
             "Эксцентриситет ω задан ненулевым; положение линии ω участвует в переносах.\n"
         )
+        monochromator_note = "Монохроматор Si: отображение выключено; действует прежний луч +X.\n"
+        if self.geometry_model.monochromator_enabled:
+            mono = trace_silicon_bragg_monochromator(
+                beam_point=beam_point,
+                hkl=self.geometry_model.monochromator_hkl,
+                asymmetry_deg=self.geometry_model.monochromator_asymmetry_deg,
+                source_to_crystal_mm=self.geometry_model.monochromator_source_distance_mm,
+                crystal_to_sample_mm=self.geometry_model.monochromator_to_sample_mm,
+                crystal_length_mm=self.geometry_model.monochromator_crystal_length_mm,
+                crystal_thickness_mm=self.geometry_model.monochromator_crystal_thickness_mm,
+                crystal_width_mm=self.geometry_model.monochromator_crystal_width_mm,
+            )
+            monochromator_note = (
+                f"Si({format_silicon_hkl(mono.hkl)}), α={mono.asymmetry_deg:+.3f}°; "
+                f"θB₁={mono.theta_kalpha1_deg:.5f}°, θB₂={mono.theta_kalpha2_deg:.5f}°; "
+                f"направление Kα₂ относительно Kα₁: {mono.exit_separation_arcsec:+.2f}″; "
+                f"Δs поверхности={mono.surface_offset_kalpha2_mm:+.3f} мм; "
+                f"ΔZ(X=0)={mono.exit_endpoint_kalpha2[2]-mono.exit_endpoint_kalpha1[2]:+.3f} мм; "
+                f"b₁/b₂={mono.asymmetry_factor_magnitude:.4f}/{mono.asymmetry_factor_kalpha2_magnitude:.4f}.\n"
+            )
         self.diagnostics_label.setText(
             "КОНТРОЛЬ НЕЗАВИСИМОСТИ УГЛОВ\n"
             f"βψ = {self.geometry_model.psi_bearing_deg:+.2f}°  — УСТАНОВКА: направление оси/плоскости движения при ω=0\n"
@@ -437,6 +576,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"{delta_psi[1]:+.2f}, {delta_psi[2]:+.2f}) мм; |ΔS|={delta_psi_norm:.2f} мм\n"
             f"ΔZ продольного звена: {dz:+.3e} мм\n"
             "Различие: βψ меняет НАПРАВЛЕНИЕ оси; ψ двигает узел ВОКРУГ оси.\n"
+            + monochromator_note
             + beta_omega_note
             + "Посадка образца и жёсткие связи проверены."
         )

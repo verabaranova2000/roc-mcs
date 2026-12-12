@@ -60,20 +60,42 @@ class InstrumentGeometry:
     specimen_y_mm: float = 8.0
     specimen_z_mm: float = 20.0
 
-    # Appended to preserve the positional constructor order of older configs/API.
     # Fixed LAB beam height is an offset from the nominal table-top plane at psi=0.
+    # Keep this field in its historical positional slot for API compatibility.
     incident_beam_height_offset_mm: float = 0.0
+
+    # Optional single-crystal Si Bragg monochromator. It is a display/model
+    # layer only: when disabled, the historical fixed +X beam is unchanged.
+    # New options are appended after all pre-existing fields to preserve the
+    # positional constructor order used by earlier releases.
+    monochromator_enabled: bool = False
+    monochromator_hkl: str = "400"
+    monochromator_asymmetry_deg: float = 0.0
+    monochromator_source_distance_mm: float = 250.0
+    monochromator_to_sample_mm: float = 250.0
+    monochromator_crystal_length_mm: float = 36.0
+    monochromator_crystal_thickness_mm: float = 3.0
+    monochromator_crystal_width_mm: float = 20.0
 
     def validate(self) -> None:
         for name, value in asdict(self).items():
+            if isinstance(value, bool) or isinstance(value, str):
+                continue
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name}: значение должно быть конечным")
+        if not isinstance(self.monochromator_enabled, bool):
+            raise ValueError("monochromator_enabled должен быть логическим значением")
+        from .silicon_monochromator import parse_silicon_hkl
+        parse_silicon_hkl(self.monochromator_hkl)
         positive = (
             "ring_to_sample_mm", "psi_axis_height_mm", "ring_radius_mm",
             "omega_stage_radius_mm", "omega_stage_height_mm",
             "ring_radial_width_mm", "ring_axial_thickness_mm",
             "table_width_mm", "table_thickness_mm",
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
+            "monochromator_source_distance_mm", "monochromator_to_sample_mm",
+            "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
+            "monochromator_crystal_width_mm",
         )
         for name in positive:
             if float(getattr(self, name)) <= 0.0:
@@ -91,6 +113,20 @@ class InstrumentGeometry:
             raise ValueError(
                 "Основание образца не помещается на длине столика; "
                 "ring_to_sample_mm должно быть не меньше specimen_x_mm / 2"
+            )
+        if self.monochromator_enabled:
+            # Validate the full ray construction before a GUI update is committed.
+            from .silicon_monochromator import trace_silicon_bragg_monochromator
+            beam_z = self.psi_axis_height_mm - self.ring_radius_mm + self.incident_beam_height_offset_mm
+            trace_silicon_bragg_monochromator(
+                beam_point=(0.0, 0.0, beam_z),
+                hkl=self.monochromator_hkl,
+                asymmetry_deg=self.monochromator_asymmetry_deg,
+                source_to_crystal_mm=self.monochromator_source_distance_mm,
+                crystal_to_sample_mm=self.monochromator_to_sample_mm,
+                crystal_length_mm=self.monochromator_crystal_length_mm,
+                crystal_thickness_mm=self.monochromator_crystal_thickness_mm,
+                crystal_width_mm=self.monochromator_crystal_width_mm,
             )
 
 

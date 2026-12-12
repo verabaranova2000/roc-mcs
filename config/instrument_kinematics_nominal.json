@@ -16,5 +16,14 @@
   "specimen_x_mm": 8.0,
   "specimen_y_mm": 8.0,
   "specimen_z_mm": 20.0,
-  "omega_stage_top_clearance_mm": 0.0
+  "omega_stage_top_clearance_mm": 0.0,
+  "incident_beam_height_offset_mm": 0.0,
+  "monochromator_enabled": false,
+  "monochromator_hkl": "400",
+  "monochromator_asymmetry_deg": 0.0,
+  "monochromator_source_distance_mm": 250.0,
+  "monochromator_to_sample_mm": 250.0,
+  "monochromator_crystal_length_mm": 36.0,
+  "monochromator_crystal_thickness_mm": 3.0,
+  "monochromator_crystal_width_mm": 20.0
 }

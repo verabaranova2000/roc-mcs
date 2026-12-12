@@ -249,3 +249,50 @@ def test_incident_beam_height_is_consistent_across_orthographic_and_3d_views():
         for segments in quiver_segments
     )
     scene.clear()
+
+
+def test_optional_monochromator_renders_two_paths_in_all_four_views():
+    geometry = InstrumentGeometry(monochromator_enabled=True)
+    for key in "abcd":
+        figure = make_panel_figure(geometry, key)
+        FigureCanvasAgg(figure)
+        figure.canvas.draw()
+        axes = figure.axes[0]
+        if key in "abc":
+            assert any("Si(400)" in text.get_text() for text in axes.texts) or key == "b"
+            assert len(axes.collections) >= 1  # finite crystal footprint
+        else:
+            labels = [line.get_label() for line in axes.lines]
+            assert "вход Kα₁" in labels
+            assert "вход Kα₂" in labels
+            assert "выход Kα₁ → прежний +X" in labels
+            assert "выход Kα₂" in labels
+        figure.clear()
+
+
+def test_monochromator_disabled_keeps_original_beam_artists_and_hides_optics():
+    geometry = InstrumentGeometry(monochromator_enabled=False)
+    for key in "abc":
+        figure = make_panel_figure(geometry, key)
+        axes = figure.axes[0]
+        assert not any("Si(" in text.get_text() for text in axes.texts)
+        if key in "ac":
+            assert any(
+                line.get_color() == "#a8750d" and len(line.get_xdata()) >= 2
+                for line in axes.lines
+            )
+        figure.clear()
+
+
+def test_monochromator_enabled_replaces_the_old_upstream_beam_line_in_side_view():
+    from roc_mcs.diffraction_geometry.silicon_monochromator import trace_silicon_bragg_monochromator
+
+    geometry = InstrumentGeometry(monochromator_enabled=True)
+    figure = make_panel_figure(geometry, "a")
+    axes = figure.axes[0]
+    assert any("Mo-трубка" in text.get_text() for text in axes.texts)
+    assert any("Kα₁" in text.get_text() for text in axes.texts)
+    assert any("Kα₂" in text.get_text() for text in axes.texts)
+    # The former full-width +X beam annotation is not drawn before the crystal.
+    assert not any(text.get_text() == r"$\vec{k}_i$  (+X)" for text in axes.texts)
+    figure.clear()
