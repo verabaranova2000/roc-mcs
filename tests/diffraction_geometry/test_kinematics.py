@@ -6,7 +6,7 @@ import pytest
 from roc_mcs.theory.crystals import get_crystal_model
 from roc_mcs.diffraction_geometry import (
     MotorAxis, apply_motor_angles, assess_surface_path, build_cell_geometry,
-    build_sample_surface_frame, build_surface_orientation, calculate_geometry,
+    build_sample_orientation, build_sample_surface_frame, build_surface_orientation, calculate_geometry,
     rotation_matrix, solve_motor_angles,
 )
 
@@ -178,3 +178,97 @@ def test_sample_surface_frame_rejects_boolean_angles():
     cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
     with pytest.raises(ValueError, match="не логическими"):
         build_sample_surface_frame(cell, (1, 0, 0), (0, 1, 0), in_plane_rotation_deg=True)
+
+
+def test_sample_orientation_is_canonical_immutable_sample_to_crystal_transform():
+    cell = build_cell_geometry((5.1, 5.4, 6.2), (78.0, 94.0, 112.0))
+    orientation = build_sample_orientation(
+        cell, (0, 0, 1), (1, 0, 0),
+        in_plane_rotation_deg=21.0, miscut_angle_deg=2.3, miscut_azimuth_deg=37.0,
+    )
+
+    U_sc = orientation.U_sample_to_crystal
+    U_cs = orientation.U_crystal_to_sample
+    assert U_sc.shape == (3, 3)
+    assert np.allclose(U_sc.T @ U_sc, np.eye(3), atol=1e-12)
+    assert np.linalg.det(U_sc) == pytest.approx(1.0, abs=1e-12)
+    assert U_cs == pytest.approx(U_sc.T, abs=1e-14)
+    assert U_cs @ U_sc == pytest.approx(np.eye(3), abs=1e-12)
+    assert U_sc @ U_cs == pytest.approx(np.eye(3), abs=1e-12)
+
+    # The matrix columns are precisely the physical sample +u, +v and +n axes
+    # expressed in crystal-Cartesian coordinates.
+    assert U_sc[:, 0] == pytest.approx(orientation.u_axis_crystal, abs=1e-14)
+    assert U_sc[:, 1] == pytest.approx(orientation.v_axis_crystal, abs=1e-14)
+    assert U_sc[:, 2] == pytest.approx(orientation.surface_normal_crystal, abs=1e-14)
+    assert np.cross(U_sc[:, 2], U_sc[:, 0]) == pytest.approx(U_sc[:, 1], abs=1e-12)
+
+    sample_vector = np.array([0.31, -1.7, 2.4])
+    crystal_vector = orientation.to_crystal(sample_vector)
+    assert orientation.to_sample(crystal_vector) == pytest.approx(sample_vector, abs=1e-12)
+    assert orientation.to_crystal(orientation.to_sample(crystal_vector)) == pytest.approx(
+        crystal_vector, abs=1e-12
+    )
+
+    # The stored relative rotation must be the documented active composition.
+    U0 = orientation.U_nominal_sample_to_crystal
+    n0 = U0[:, 2]
+    R_twist = rotation_matrix(n0, 21.0)
+    psi = math.radians(37.0)
+    d_psi = math.cos(psi) * (R_twist @ U0[:, 0]) + math.sin(psi) * (R_twist @ U0[:, 1])
+    axis_miscut = np.cross(n0, d_psi)
+    R_miscut = rotation_matrix(axis_miscut, 2.3)
+    assert orientation.R_nominal_to_actual == pytest.approx(
+        R_miscut @ R_twist, abs=1e-12
+    )
+
+    assert not U_sc.flags.writeable
+    assert not orientation.nominal_surface_normal_crystal.flags.writeable
+    with pytest.raises(ValueError):
+        U_sc[0, 0] = 0.0
+
+
+def test_sample_orientation_matrix_preserves_legacy_frame_builder_order():
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    orientation = build_sample_orientation(
+        cell, (1, 0, 0), (0, 1, 0), 21.0, 1.5, 65.0,
+    )
+    normal, u_axis, v_axis = build_sample_surface_frame(
+        cell, (1, 0, 0), (0, 1, 0), 21.0, 1.5, 65.0,
+    )
+    assert normal == pytest.approx(orientation.surface_normal_crystal, abs=1e-14)
+    assert u_axis == pytest.approx(orientation.u_axis_crystal, abs=1e-14)
+    assert v_axis == pytest.approx(orientation.v_axis_crystal, abs=1e-14)
+
+
+def test_sample_orientation_rejects_improper_or_inconsistent_rotation_matrix():
+    from roc_mcs.diffraction_geometry import SampleOrientation
+
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    orientation = build_sample_orientation(cell, (1, 0, 0), (0, 1, 0))
+    kwargs = dict(
+        surface_hkl_nominal=orientation.surface_hkl_nominal,
+        in_plane_uvw_reference=orientation.in_plane_uvw_reference,
+        in_plane_rotation_deg=orientation.in_plane_rotation_deg,
+        miscut_angle_deg=orientation.miscut_angle_deg,
+        miscut_azimuth_deg=orientation.miscut_azimuth_deg,
+        U_nominal_sample_to_crystal=orientation.U_nominal_sample_to_crystal,
+        R_nominal_to_actual=orientation.R_nominal_to_actual,
+    )
+    reflected = orientation.U_sample_to_crystal.copy()
+    reflected[:, 1] *= -1.0
+    with pytest.raises(ValueError, match=r"det=\+1"):
+        SampleOrientation(**kwargs, U_sample_to_crystal=reflected)
+
+    tilted = orientation.U_sample_to_crystal.copy()
+    tilted[:, 0] = (1.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="ортогональной"):
+        SampleOrientation(**kwargs, U_sample_to_crystal=tilted)
+
+    inconsistent = dict(kwargs)
+    inconsistent["in_plane_rotation_deg"] = 10.0
+    with pytest.raises(ValueError, match="не соответствует заданным"):
+        SampleOrientation(
+            **inconsistent,
+            U_sample_to_crystal=orientation.U_sample_to_crystal,
+        )

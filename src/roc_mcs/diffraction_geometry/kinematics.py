@@ -88,32 +88,177 @@ def rotation_matrix(axis: Iterable[float], angle_deg: float) -> np.ndarray:
     return _rodrigues(_vec3(axis, "ось вращения"), angle)
 
 
-def build_sample_surface_frame(
+@dataclass(frozen=True, slots=True, eq=False)
+class SampleOrientation:
+    """Validated rigid orientation of the sample frame inside crystal Cartesian space.
+
+    All vectors are column vectors. ``U_nominal_sample_to_crystal`` and
+    ``U_sample_to_crystal`` have the sample axes ``(+u,+v,+n)`` as columns,
+    expressed in crystal-Cartesian coordinates. The relative rotation
+    ``R_nominal_to_actual`` maps the nominal cut frame to the actual frame:
+
+        U_sample_to_crystal = R_nominal_to_actual @ U_nominal_sample_to_crystal
+
+    Consequently ``r_crystal = U_sample_to_crystal @ r_sample`` and the inverse
+    is the transpose. Owned arrays are copied and made read-only. ``eq=False``
+    avoids NumPy's ambiguous element-wise dataclass equality semantics.
+    """
+
+    surface_hkl_nominal: tuple[int, int, int]
+    in_plane_uvw_reference: tuple[int, int, int]
+    in_plane_rotation_deg: float
+    miscut_angle_deg: float
+    miscut_azimuth_deg: float
+    U_nominal_sample_to_crystal: np.ndarray
+    R_nominal_to_actual: np.ndarray
+    U_sample_to_crystal: np.ndarray
+
+    def __post_init__(self) -> None:
+        hkl = _validate_hkl(self.surface_hkl_nominal, "срез")
+        uvw_values = tuple(self.in_plane_uvw_reference)
+        if len(uvw_values) != 3 or any(
+            isinstance(value, bool) or int(value) != value for value in uvw_values
+        ):
+            raise ValueError("[uvw]: нужны три целых индекса")
+        uvw = tuple(int(value) for value in uvw_values)
+        if uvw == (0, 0, 0) or sum(h * u for h, u in zip(hkl, uvw)) != 0:
+            raise ValueError("[uvw] должно быть ненулевым и лежать в плоскости (hkl)")
+
+        raw_angles = (
+            self.in_plane_rotation_deg,
+            self.miscut_angle_deg,
+            self.miscut_azimuth_deg,
+        )
+        if any(isinstance(value, (bool, np.bool_)) for value in raw_angles):
+            raise ValueError("Углы ориентации поверхности должны быть числовыми, не логическими")
+        angles = tuple(float(value) for value in raw_angles)
+        if not all(math.isfinite(value) for value in angles):
+            raise ValueError("Углы ориентации поверхности должны быть конечными")
+        if not 0.0 <= angles[1] < 90.0:
+            raise ValueError("Угол miscut должен лежать в диапазоне [0°, 90°)")
+
+        matrices: dict[str, np.ndarray] = {}
+        for name, value in (
+            ("U_nominal_sample_to_crystal", self.U_nominal_sample_to_crystal),
+            ("R_nominal_to_actual", self.R_nominal_to_actual),
+            ("U_sample_to_crystal", self.U_sample_to_crystal),
+        ):
+            matrix = np.array(value, dtype=np.float64, copy=True)
+            if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+                raise ValueError(f"{name} должна быть конечной матрицей 3×3")
+            if not np.allclose(matrix.T @ matrix, np.eye(3), atol=1e-10, rtol=0.0):
+                raise ValueError(f"{name} должна быть ортогональной")
+            determinant = float(np.linalg.det(matrix))
+            if not math.isclose(determinant, 1.0, rel_tol=0.0, abs_tol=1e-10):
+                raise ValueError(f"{name} должна быть правильным вращением (det=+1)")
+            matrices[name] = matrix
+
+        U_nominal = matrices["U_nominal_sample_to_crystal"]
+        nominal_normal = U_nominal[:, 2]
+        twist_rotation = rotation_matrix(nominal_normal, angles[0])
+        if angles[1] == 0.0:
+            miscut_rotation = np.eye(3, dtype=np.float64)
+        else:
+            psi_rad = math.radians(angles[2])
+            tilt_direction = (
+                math.cos(psi_rad) * (twist_rotation @ U_nominal[:, 0])
+                + math.sin(psi_rad) * (twist_rotation @ U_nominal[:, 1])
+            )
+            tilt_axis = _unit(
+                np.cross(nominal_normal, tilt_direction), "Ось miscut"
+            )
+            miscut_rotation = rotation_matrix(tilt_axis, angles[1])
+        expected_relative = miscut_rotation @ twist_rotation
+        if not np.allclose(
+            expected_relative, matrices["R_nominal_to_actual"],
+            atol=1e-10, rtol=0.0,
+        ):
+            raise ValueError(
+                "R_nominal_to_actual не соответствует заданным φₛ, α и ψ"
+            )
+
+        expected_actual = (
+            matrices["R_nominal_to_actual"] @ U_nominal
+        )
+        if not np.allclose(
+            expected_actual, matrices["U_sample_to_crystal"], atol=1e-10, rtol=0.0
+        ):
+            raise ValueError(
+                "U_sample_to_crystal не согласована с R_nominal_to_actual "
+                "и U_nominal_sample_to_crystal"
+            )
+        actual_normal = matrices["U_sample_to_crystal"][:, 2]
+        normal_cross = float(np.linalg.norm(np.cross(nominal_normal, actual_normal)))
+        normal_dot = float(np.clip(np.dot(nominal_normal, actual_normal), -1.0, 1.0))
+        measured_miscut = math.degrees(math.atan2(normal_cross, normal_dot))
+        if not math.isclose(measured_miscut, angles[1], rel_tol=0.0, abs_tol=1e-7):
+            raise ValueError("U_sample_to_crystal не соответствует заданному углу miscut")
+
+        for matrix in matrices.values():
+            matrix.setflags(write=False)
+        object.__setattr__(self, "surface_hkl_nominal", hkl)
+        object.__setattr__(self, "in_plane_uvw_reference", uvw)
+        object.__setattr__(self, "in_plane_rotation_deg", angles[0])
+        object.__setattr__(self, "miscut_angle_deg", angles[1])
+        object.__setattr__(self, "miscut_azimuth_deg", angles[2])
+        for name, matrix in matrices.items():
+            object.__setattr__(self, name, matrix)
+
+    @property
+    def U_crystal_to_sample(self) -> np.ndarray:
+        """Inverse rotation: crystal-Cartesian column vector → sample column vector."""
+        return self.U_sample_to_crystal.T
+
+    @property
+    def R_actual_to_nominal(self) -> np.ndarray:
+        """Inverse of the nominal-cut → actual-cut relative rotation."""
+        return self.R_nominal_to_actual.T
+
+    @property
+    def nominal_surface_normal_crystal(self) -> np.ndarray:
+        return self.U_nominal_sample_to_crystal[:, 2]
+
+    @property
+    def u_axis_crystal(self) -> np.ndarray:
+        """Physical sample +u unit axis expressed in crystal-Cartesian coordinates."""
+        return self.U_sample_to_crystal[:, 0]
+
+    @property
+    def v_axis_crystal(self) -> np.ndarray:
+        """Physical sample +v unit axis expressed in crystal-Cartesian coordinates."""
+        return self.U_sample_to_crystal[:, 1]
+
+    @property
+    def surface_normal_crystal(self) -> np.ndarray:
+        """Actual sample +n surface normal expressed in crystal-Cartesian coordinates."""
+        return self.U_sample_to_crystal[:, 2]
+
+    def to_crystal(self, sample_vector: Iterable[float]) -> np.ndarray:
+        """Transform a sample-frame column vector into crystal-Cartesian coordinates."""
+        return self.U_sample_to_crystal @ _vec3(sample_vector, "Вектор в системе образца")
+
+    def to_sample(self, crystal_vector: Iterable[float]) -> np.ndarray:
+        """Transform a crystal-Cartesian column vector into sample coordinates."""
+        return self.U_crystal_to_sample @ _vec3(
+            crystal_vector, "Вектор в кристаллической системе"
+        )
+
+
+def build_sample_orientation(
     cell: CellGeometry,
     surface_hkl: Iterable[int],
     in_plane_uvw: Iterable[int],
     in_plane_rotation_deg: float = 0.0,
     miscut_angle_deg: float = 0.0,
     miscut_azimuth_deg: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build the orthonormal sample frame in crystal Cartesian coordinates.
+) -> SampleOrientation:
+    """Build the canonical sample→crystal orientation matrix from cut parameters.
 
-    The nominal cut is specified by a reciprocal-lattice plane ``(hkl)`` and
-    a direct-lattice direction ``[uvw]`` contained in that plane.  The latter
-    defines the unrotated sample ``+u`` edge.  Three independent operations
-    are then applied, in this order:
-
-    1. ``in_plane_rotation_deg`` (twist/azimuth) actively rotates ``u`` and
-       ``v`` about the *nominal* ``+n`` surface normal; it leaves ``n`` fixed.
-    2. ``miscut_angle_deg`` tilts the actual surface normal away from the
-       nominal normal by the specified angle, toward an in-plane direction
-       whose azimuth is ``miscut_azimuth_deg`` measured from ``+u`` toward
-       ``+v`` after the twist.
-
-    Both rotations follow the right-hand rule.  The returned ``(n, u, v)``
-    satisfy ``v = n × u`` and form a right-handed orthonormal basis.  The
-    miscut magnitude is restricted to ``[0, 90)`` degrees because the model
-    represents a surface that remains on the nominal side of the crystal.
+    Matrix columns are the orthonormal sample axes ``(+u,+v,+n)`` expressed in
+    crystal-Cartesian coordinates. Rotations are active right-handed rotations
+    on column vectors: in-plane twist about the nominal normal, followed by
+    miscut tilt. This object is the single sample-frame representation used by
+    the rocking simulator.
     """
     hkl = _validate_hkl(surface_hkl, "срез")
     uvw_values = tuple(in_plane_uvw)
@@ -142,10 +287,10 @@ def build_sample_surface_frame(
 
     n0 = cell.plane_normal(hkl)
     u0 = cell.direct_direction(uvw)
-    # Project to the mathematical plane to suppress round-off in non-cubic
-    # cells; the exact index condition above remains the authoritative check.
+    # Projection removes round-off only; integer-index membership above is authoritative.
     u0 = _unit(u0 - n0 * float(np.dot(u0, n0)), "Ось u в плоскости среза")
     v0 = _unit(np.cross(n0, u0), "Ось v в плоскости среза")
+    U_nominal_sample_to_crystal = np.column_stack((u0, v0, n0))
 
     twist_rotation = rotation_matrix(n0, twist)
     u_twisted = _unit(twist_rotation @ u0, "Повернутая ось u")
@@ -155,23 +300,59 @@ def build_sample_surface_frame(
         n_actual, u_actual, v_actual = n0, u_twisted, v_twisted
     else:
         psi = math.radians(miscut_azimuth)
-        tilt_direction = (
-            math.cos(psi) * u_twisted + math.sin(psi) * v_twisted
-        )
+        tilt_direction = math.cos(psi) * u_twisted + math.sin(psi) * v_twisted
         tilt_axis = _unit(np.cross(n0, tilt_direction), "Ось miscut")
         miscut_rotation = rotation_matrix(tilt_axis, miscut)
         n_actual = _unit(miscut_rotation @ n0, "Фактическая нормаль поверхности")
         u_actual = _unit(miscut_rotation @ u_twisted, "Фактическая ось u")
         v_actual = _unit(miscut_rotation @ v_twisted, "Фактическая ось v")
 
-    frame = np.column_stack((u_actual, v_actual, n_actual))
+    U_sample_to_crystal = np.column_stack((u_actual, v_actual, n_actual))
     if (
-        not np.allclose(frame.T @ frame, np.eye(3), atol=1e-10)
-        or np.linalg.det(frame) < 0.999999999
+        not np.allclose(U_sample_to_crystal.T @ U_sample_to_crystal, np.eye(3), atol=1e-10)
+        or not math.isclose(
+            float(np.linalg.det(U_sample_to_crystal)), 1.0,
+            rel_tol=0.0, abs_tol=1e-10,
+        )
         or not np.allclose(np.cross(n_actual, u_actual), v_actual, atol=1e-10)
     ):
         raise RuntimeError("Не удалось построить правый ортонормированный базис образца")
-    return n_actual, u_actual, v_actual
+
+    R_nominal_to_actual = U_sample_to_crystal @ U_nominal_sample_to_crystal.T
+    return SampleOrientation(
+        surface_hkl_nominal=hkl,
+        in_plane_uvw_reference=uvw,
+        in_plane_rotation_deg=twist,
+        miscut_angle_deg=miscut,
+        miscut_azimuth_deg=miscut_azimuth,
+        U_nominal_sample_to_crystal=U_nominal_sample_to_crystal,
+        R_nominal_to_actual=R_nominal_to_actual,
+        U_sample_to_crystal=U_sample_to_crystal,
+    )
+
+
+def build_sample_surface_frame(
+    cell: CellGeometry,
+    surface_hkl: Iterable[int],
+    in_plane_uvw: Iterable[int],
+    in_plane_rotation_deg: float = 0.0,
+    miscut_angle_deg: float = 0.0,
+    miscut_azimuth_deg: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compatibility wrapper returning ``(normal, u, v)`` from SampleOrientation.
+
+    New calculations should retain :class:`SampleOrientation` and use its
+    canonical ``U_sample_to_crystal`` matrix instead of carrying three vectors.
+    """
+    orientation = build_sample_orientation(
+        cell, surface_hkl, in_plane_uvw, in_plane_rotation_deg,
+        miscut_angle_deg, miscut_azimuth_deg,
+    )
+    return (
+        orientation.surface_normal_crystal.copy(),
+        orientation.u_axis_crystal.copy(),
+        orientation.v_axis_crystal.copy(),
+    )
 
 
 def build_surface_orientation(cell: CellGeometry, surface_hkl: Iterable[int], in_plane_uvw: Iterable[int], surface_normal_lab: Iterable[float] = (0.0, 0.0, 1.0), in_plane_azimuth_deg: float = 0.0, miscut_x_deg: float = 0.0, miscut_y_deg: float = 0.0) -> tuple[np.ndarray, np.ndarray]:

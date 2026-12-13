@@ -13,8 +13,8 @@ from typing import Literal
 import numpy as np
 
 from .kinematics import (
-    CellGeometry, MotorAxis, apply_motor_angles, build_cell_geometry,
-    build_sample_surface_frame, rotation_matrix,
+    CellGeometry, MotorAxis, SampleOrientation, apply_motor_angles, build_cell_geometry,
+    build_sample_orientation, rotation_matrix,
 )
 from .sample_volume import (
     gauss_legendre_path_quadrature,
@@ -321,7 +321,7 @@ class SimulationParameters:
         # Constructing the frame also validates the exact index relationship
         # and all orientation angles before a worker is started.
         try:
-            build_sample_surface_frame(
+            build_sample_orientation(
                 cell, self.sample.surface_hkl, self.sample.in_plane_uvw,
                 self.sample.in_plane_rotation_deg, self.sample.miscut_angle_deg,
                 self.sample.miscut_azimuth_deg,
@@ -375,23 +375,17 @@ def _frame_from_correspondence(source_a: np.ndarray, source_b: np.ndarray, targe
 
 
 def _make_initial_orientation(
-    cell: CellGeometry, hkl, sample: SampleParameters, qhat_lab,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Map the reciprocal vector and actual sample frame into the lab frame.
+    cell: CellGeometry, hkl, sample_orientation: SampleOrientation, qhat_lab,
+) -> np.ndarray:
+    """Map crystal Cartesian coordinates into LAB using a canonical sample frame.
 
-    The reflection vector is aligned with the nominal Ewald vector.  The roll
-    is fixed by the actual (possibly miscut) sample normal; if that normal is
-    parallel to G, the sample +u direction provides the second reference.
-    The cut rotations change the physical surface frame, not the reciprocal
-    lattice metric and not the reflection indices.
+    ``sample_orientation`` is the single source of the physical sample frame;
+    its ``U_sample_to_crystal`` matrix is used by the roll reference and later
+    by every sample-frame motor and sample-volume transform.
     """
     g_cr = _unit(cell.reciprocal_vector(hkl), "G кристалла")
-    ns_cr, u_cr, v_cr = build_sample_surface_frame(
-        cell, sample.surface_hkl, sample.in_plane_uvw,
-        sample.in_plane_rotation_deg, sample.miscut_angle_deg,
-        sample.miscut_azimuth_deg,
-    )
-    # Use the component of the face normal perpendicular to G to fix the roll.
+    ns_cr = sample_orientation.surface_normal_crystal
+    u_cr = sample_orientation.u_axis_crystal
     roll_ref_cr = ns_cr - g_cr * float(np.dot(ns_cr, g_cr))
     if np.linalg.norm(roll_ref_cr) <= 1e-9:
         roll_ref_cr = u_cr - g_cr * float(np.dot(u_cr, g_cr))
@@ -400,14 +394,7 @@ def _make_initial_orientation(
     if np.linalg.norm(roll_ref_lab) <= 1e-9:
         lab_up = np.array([0.0, 1.0, 0.0])
         roll_ref_lab = lab_up - qhat_lab * float(np.dot(lab_up, qhat_lab))
-    R0 = _frame_from_correspondence(g_cr, roll_ref_cr, qhat_lab, roll_ref_lab)
-    ns_lab = _unit(R0 @ ns_cr, "Нормаль поверхности в LAB")
-    u_lab = _unit(R0 @ u_cr, "Первая ось поверхности в LAB")
-    v_lab = _unit(R0 @ v_cr, "Вторая ось поверхности в LAB")
-    if float(np.dot(ns_lab, np.array([1.0, 0.0, 0.0]))) > 0.0:
-        ns_lab = -ns_lab
-        v_lab = -v_lab
-    return R0, ns_cr, u_cr, v_cr
+    return _frame_from_correspondence(g_cr, roll_ref_cr, qhat_lab, roll_ref_lab)
 
 
 def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -539,7 +526,7 @@ def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np
 
 def _compose_goniometer_orientation(
     initial_orientation: np.ndarray,
-    sample_basis_crystal: np.ndarray,
+    U_sample_to_crystal: np.ndarray,
     parameters: GoniometerParameters,
     omega_deg: float,
 ) -> np.ndarray:
@@ -554,7 +541,7 @@ def _compose_goniometer_orientation(
     )
     motors = (azimuth_motor, omega_motor) if parameters.rotation_order == "omega_outer" else (omega_motor, azimuth_motor)
     angles = (float(parameters.azimuth_deg), float(omega_deg)) if parameters.rotation_order == "omega_outer" else (float(omega_deg), float(parameters.azimuth_deg))
-    return apply_motor_angles(initial_orientation, motors, angles, sample_basis_crystal)
+    return apply_motor_angles(initial_orientation, motors, angles, U_sample_to_crystal)
 
 
 def _bilinear_splat(image: np.ndarray, x: np.ndarray, y: np.ndarray, weights: np.ndarray) -> None:
@@ -625,16 +612,25 @@ def simulate_ideal_crystal_detector(
     ])
     q0 = k * (sf0 - si0)
     qhat0 = _unit(q0, "Номинальный вектор рассеяния")
+    # Build the immutable sample→crystal transform once. Every downstream
+    # sample-frame calculation consumes this exact matrix rather than rebuilding
+    # an independent trio of axis vectors.
+    sample_orientation = build_sample_orientation(
+        cell, parameters.sample.surface_hkl, parameters.sample.in_plane_uvw,
+        parameters.sample.in_plane_rotation_deg, parameters.sample.miscut_angle_deg,
+        parameters.sample.miscut_azimuth_deg,
+    )
     # The orientation is referenced to the exact Bragg scattering vector. If
     # detector 2theta is overridden, magnitude mismatch is retained in metadata.
-    R0, ns_cr, su_cr, sv_cr = _make_initial_orientation(
-        cell, hkl, parameters.sample, qhat0
-    )
+    R0 = _make_initial_orientation(cell, hkl, sample_orientation, qhat0)
+    ns_cr = sample_orientation.surface_normal_crystal
+    su_cr = sample_orientation.u_axis_crystal
+    sv_cr = sample_orientation.v_axis_crystal
     # A roll about G leaves the selected Bragg vector unchanged but changes
     # the physical cut/plate orientation and therefore its beam footprint.
     if abs(float(parameters.sample.mount_roll_about_G_deg)) > 0.0:
         R0 = rotation_matrix(qhat0, parameters.sample.mount_roll_about_G_deg) @ R0
-    sample_basis_crystal = np.column_stack((su_cr, sv_cr, ns_cr))
+    U_sample_to_crystal = sample_orientation.U_sample_to_crystal
     detector_q_mismatch = (float(np.linalg.norm(q0)) - g_mag) / g_mag
 
     # Fixed detector plane. u is tangent to increasing 2theta; v is the
@@ -668,7 +664,7 @@ def simulate_ideal_crystal_detector(
 
     for frame_index, omega_arcsec in enumerate(omega_values):
         omega_deg = float(omega_arcsec) / 3600.0
-        R = _compose_goniometer_orientation(R0, sample_basis_crystal, parameters.goniometer, omega_deg)
+        R = _compose_goniometer_orientation(R0, U_sample_to_crystal, parameters.goniometer, omega_deg)
         orientations[frame_index] = R
 
         g_lab = R @ g_cr
@@ -844,7 +840,7 @@ def simulate_ideal_crystal_detector(
     # omega_zero_arcsec) after the fixed azimuth setting. This is included so downstream tools can
     # inspect the exact reference pose without guessing Euler angles.
     R_reference = _compose_goniometer_orientation(
-        R0, sample_basis_crystal, parameters.goniometer,
+        R0, U_sample_to_crystal, parameters.goniometer,
         float(parameters.goniometer.omega_zero_arcsec) / 3600.0,
     )
     # The companion planner receives the pre-motor pose and the two explicit
@@ -888,7 +884,34 @@ def simulate_ideal_crystal_detector(
             ],
         },
         "initial_orientation_crystal_to_lab": R0.tolist(),
-        "sample_basis_crystal": sample_basis_crystal.tolist(),
+        "initial_orientation_sample_to_lab": (R0 @ U_sample_to_crystal).tolist(),
+        # Legacy alias retained for existing 3D companion consumers.
+        "sample_basis_crystal": U_sample_to_crystal.tolist(),
+        "sample_orientation_transform": {
+            "matrix_name": "U_sample_to_crystal",
+            "U_nominal_sample_to_crystal": sample_orientation.U_nominal_sample_to_crystal.tolist(),
+            "R_nominal_to_actual": sample_orientation.R_nominal_to_actual.tolist(),
+            "U_sample_to_crystal": sample_orientation.U_sample_to_crystal.tolist(),
+            "U_crystal_to_sample": sample_orientation.U_crystal_to_sample.tolist(),
+            "vector_convention": "column vectors; matrix acts from the left",
+            "sample_to_crystal_mapping": "r_crystal = U_sample_to_crystal @ r_sample",
+            "crystal_to_sample_mapping": "r_sample = U_crystal_to_sample @ r_crystal",
+            "matrix_columns": [
+                "+u_sample expressed in crystal Cartesian coordinates",
+                "+v_sample expressed in crystal Cartesian coordinates",
+                "+n_sample expressed in crystal Cartesian coordinates",
+            ],
+            "inverse_relation": "U_crystal_to_sample = transpose(U_sample_to_crystal)",
+            "determinant": float(np.linalg.det(sample_orientation.U_sample_to_crystal)),
+            "orthogonality_residual_fro": float(np.linalg.norm(
+                sample_orientation.U_sample_to_crystal.T @ sample_orientation.U_sample_to_crystal - np.eye(3)
+            )),
+            "literature_crosswalk": (
+                "xrayutilities defines its U as crystal-to-sample for orthonormal frames; "
+                "under matching Cartesian frame definitions that is U_crystal_to_sample here"
+            ),
+            "sample_to_lab_mapping": "R_crystal_to_lab @ U_sample_to_crystal",
+        },
         "sample_cut_orientation": {
             "surface_hkl_nominal": list(parameters.sample.surface_hkl),
             "in_plane_uvw_reference": list(parameters.sample.in_plane_uvw),
@@ -909,6 +932,7 @@ def simulate_ideal_crystal_detector(
         "initial_surface_u_lab": initial_surface_u.tolist(),
         "initial_surface_v_lab": initial_surface_v.tolist(),
         "scan_reference_orientation_crystal_to_lab": R_reference.tolist(),
+        "scan_reference_orientation_sample_to_lab": (R_reference @ U_sample_to_crystal).tolist(),
         "scan_reference_surface_normal_lab": sample_normal_reference.tolist(),
         "scan_reference_surface_u_lab": sample_u_reference.tolist(),
         "scan_reference_surface_v_lab": sample_v_reference.tolist(),
@@ -1004,17 +1028,20 @@ def estimate_rotation_sensitivity(
     eta = math.radians(detector.azimuth_deg)
     sf0 = np.array([math.cos(two_theta), math.sin(two_theta) * math.cos(eta), math.sin(two_theta) * math.sin(eta)])
     qhat = _unit(k * (sf0 - np.array([1.0, 0.0, 0.0])), "Qhat")
-    R0, ns_cr, su_cr, sv_cr = _make_initial_orientation(
-        cell, parameters.hkl, parameters.sample, qhat
+    sample_orientation = build_sample_orientation(
+        cell, parameters.sample.surface_hkl, parameters.sample.in_plane_uvw,
+        parameters.sample.in_plane_rotation_deg, parameters.sample.miscut_angle_deg,
+        parameters.sample.miscut_azimuth_deg,
     )
+    R0 = _make_initial_orientation(cell, parameters.hkl, sample_orientation, qhat)
     if abs(float(parameters.sample.mount_roll_about_G_deg)) > 0.0:
         R0 = rotation_matrix(qhat, parameters.sample.mount_roll_about_G_deg) @ R0
-    sample_basis_crystal = np.column_stack((su_cr, sv_cr, ns_cr))
+    U_sample_to_crystal = sample_orientation.U_sample_to_crystal
     si = np.array([1.0, 0.0, 0.0])
 
     def local_theta(omega_arcsec):
         R = _compose_goniometer_orientation(
-            R0, sample_basis_crystal, parameters.goniometer,
+            R0, U_sample_to_crystal, parameters.goniometer,
             float(omega_arcsec) / 3600.0,
         )
         gh = _unit(R @ g_cr, "Ghat")

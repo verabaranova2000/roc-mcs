@@ -493,3 +493,33 @@ def test_sample_orientation_rejects_nonfinite_and_out_of_range_miscut(quartz_cel
     with pytest.raises(ValueError, match="конечными"):
         invalid = replace(base, sample=replace(base.sample, miscut_azimuth_deg=float("nan")))
         invalid.validate(quartz_cell)
+
+
+def test_simulation_metadata_exports_canonical_orientation_and_inverse(quartz_cell):
+    result = simulate_ideal_crystal_detector(quartz_cell, compact_parameters())
+    metadata = result.metadata
+    transform = metadata["sample_orientation_transform"]
+    U_0 = np.asarray(transform["U_nominal_sample_to_crystal"], dtype=np.float64)
+    R_0a = np.asarray(transform["R_nominal_to_actual"], dtype=np.float64)
+    U_sc = np.asarray(transform["U_sample_to_crystal"], dtype=np.float64)
+    U_cs = np.asarray(transform["U_crystal_to_sample"], dtype=np.float64)
+    sample_basis = np.asarray(metadata["sample_basis_crystal"], dtype=np.float64)
+    R0 = np.asarray(metadata["initial_orientation_crystal_to_lab"], dtype=np.float64)
+    R0_sample = np.asarray(metadata["initial_orientation_sample_to_lab"], dtype=np.float64)
+
+    assert transform["matrix_name"] == "U_sample_to_crystal"
+    assert U_sc == pytest.approx(sample_basis, abs=1e-14)
+    assert U_sc == pytest.approx(R_0a @ U_0, abs=1e-12)
+    assert U_cs == pytest.approx(U_sc.T, abs=1e-14)
+    assert U_0.T @ U_0 == pytest.approx(np.eye(3), abs=1e-12)
+    assert R_0a.T @ R_0a == pytest.approx(np.eye(3), abs=1e-12)
+    assert U_cs @ U_sc == pytest.approx(np.eye(3), abs=1e-12)
+    assert U_sc.T @ U_sc == pytest.approx(np.eye(3), abs=1e-12)
+    assert np.linalg.det(U_sc) == pytest.approx(1.0, abs=1e-12)
+    assert R0_sample == pytest.approx(R0 @ U_sc, abs=1e-12)
+    assert transform["sample_to_crystal_mapping"].startswith("r_crystal =")
+    assert transform["crystal_to_sample_mapping"].startswith("r_sample =")
+    assert np.asarray(metadata["scan_reference_orientation_sample_to_lab"]) == pytest.approx(
+        np.asarray(metadata["scan_reference_orientation_crystal_to_lab"]) @ U_sc,
+        abs=1e-12,
+    )
