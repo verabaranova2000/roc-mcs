@@ -18,6 +18,7 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
+from roc_mcs.diffraction_geometry.beam_envelope import BeamEnvelope, build_beam_envelope
 
 # Geometry semantics use per-theme colors in _PLOT_THEMES below.
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
@@ -280,6 +281,190 @@ def _monochromator_extent_points(trace) -> np.ndarray:
         trace.exit_endpoint_kalpha2,
         trace.crystal_vertices,
     ))
+
+
+def _beam_envelope_for(g: InstrumentGeometry, trace) -> BeamEnvelope | None:
+    """Construct one shared finite-beam model for all projections."""
+    if trace is None or not g.beam_envelope_enabled:
+        return None
+    return build_beam_envelope(g, trace)
+
+
+def _beam_envelope_extent_points(envelope: BeamEnvelope | None) -> np.ndarray:
+    if envelope is None:
+        return np.empty((0, 3), dtype=float)
+    points = []
+    for branch in envelope.branches:
+        for value in (branch.exit_corners, branch.sample_plane_polygon,
+                      branch.detector_polygon, branch.specimen_entry_points):
+            if len(value):
+                points.append(np.asarray(value, dtype=float))
+    return np.vstack(points) if points else np.empty((0, 3), dtype=float)
+
+
+def _add_projected_beam_polygon(ax, points: np.ndarray, view: str, color: str,
+                                *, alpha: float, linewidth: float = 0.65,
+                                linestyle: str = "-", zorder: int = 15) -> None:
+    """Add one non-degenerate projected finite-beam polygon."""
+    from matplotlib.patches import Polygon
+    from matplotlib.colors import to_rgba
+
+    polygon = np.asarray(points, dtype=float)
+    if polygon.ndim != 2 or len(polygon) < 3:
+        return
+    u, v = _project(polygon, view)
+    projected = np.column_stack((u, v))
+    # The projection can collapse a real 3-D face to a line in a given view.
+    area = 0.5 * abs(float(np.dot(projected[:, 0], np.roll(projected[:, 1], -1))
+                           - np.dot(projected[:, 1], np.roll(projected[:, 0], -1))))
+    if area <= 1.0e-8:
+        return
+    patch = Polygon(projected, closed=True, facecolor=to_rgba(color, alpha),
+                    edgecolor=color, linewidth=linewidth, linestyle=linestyle,
+                    zorder=zorder, joinstyle="round")
+    ax.add_patch(patch)
+
+
+def _draw_beam_envelope_2d(ax, envelope: BeamEnvelope | None, view: str, *, style=None) -> None:
+    """Render wavelength-specific beam volumes and their sample/detector traces."""
+    if envelope is None:
+        return
+    style = style or _PLOT_THEMES["light"]
+    colors = (style["beam"], style["kalpha2"])
+    for branch, color in zip(envelope.branches, colors):
+        # Four side faces between the post-crystal section and the sample plane.
+        if len(branch.sample_edge_rays) == 4:
+            for i in range(4):
+                j = (i + 1) % 4
+                face = np.asarray((branch.exit_corners[i], branch.exit_corners[j],
+                                   branch.sample_edge_rays[j], branch.sample_edge_rays[i]))
+                _add_projected_beam_polygon(ax, face, view, color,
+                                            alpha=0.045, linewidth=0.45, zorder=14)
+        _add_projected_beam_polygon(ax, branch.sample_plane_polygon, view, color,
+                                    alpha=0.13, linewidth=0.8, zorder=16)
+        _add_projected_beam_polygon(ax, branch.specimen_entry_polygon, view, color,
+                                    alpha=0.30, linewidth=0.9, zorder=21)
+        _add_projected_beam_polygon(ax, branch.detector_polygon, view, color,
+                                    alpha=0.10, linewidth=0.8, linestyle="--", zorder=18)
+        # The crystal-exit and sample-plane contours remain crisp; interior
+        # rays are deliberately omitted to avoid a visually noisy ray fan.
+        _line2d(ax, np.vstack((branch.exit_corners, branch.exit_corners[0])), view,
+                color=color, lw=0.75, alpha=0.92, zorder=17)
+        if len(branch.sample_plane_polygon) >= 3:
+            _line2d(ax, np.vstack((branch.sample_plane_polygon,
+                                   branch.sample_plane_polygon[0])), view,
+                    color=color, lw=0.85, zorder=17)
+        if len(branch.detector_polygon) >= 3:
+            _line2d(ax, np.vstack((branch.detector_polygon,
+                                   branch.detector_polygon[0])), view,
+                    color=color, lw=0.75, ls="--", zorder=18)
+
+
+def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope | None,
+                             *, style=None) -> None:
+    """Add a small sensor-plane magnification view to the beam-axis panel."""
+    if envelope is None:
+        return
+    from matplotlib.patches import Polygon
+    style = style or _PLOT_THEMES["light"]
+    detector = _detector_geometry(g)
+    # The detail belongs to the dedicated B-panel window, not the compact
+    # four-view overview. Keep it in the otherwise unused upper-right margin.
+    inset = ax.inset_axes([0.71, 0.63, 0.27, 0.31], zorder=30)
+    inset.set_facecolor(style["canvas"])
+    inset.patch.set_alpha(0.985)
+    for spine in inset.spines.values():
+        spine.set_color(style["border"])
+        spine.set_linewidth(0.65)
+    colors = (style["beam"], style["kalpha2"])
+    extents = []
+    for branch, color in zip(envelope.branches, colors):
+        polygon = branch.detector_polygon if detector is not None else branch.sample_plane_polygon
+        if len(polygon) < 3:
+            continue
+        if detector is not None:
+            u = (polygon - detector.active_center) @ detector.tangent
+            v = (polygon - detector.active_center) @ np.array((0.0, 0.0, 1.0))
+        else:
+            u = polygon[:, 1]
+            v = polygon[:, 2]
+        points = np.column_stack((u, v))
+        extents.append(points)
+        inset.add_patch(Polygon(
+            points, closed=True, facecolor=color, edgecolor=color,
+            linewidth=0.9, alpha=0.20, joinstyle="round",
+        ))
+        inset.plot(np.r_[u, u[0]], np.r_[v, v[0]], color=color, lw=0.85)
+        inset.plot(float(np.mean(u)), float(np.mean(v)), marker="+", ms=4.2,
+                   mew=0.85, color=color)
+    if not extents:
+        inset.remove()
+        return
+    all_xy = np.vstack(extents)
+    low = all_xy.min(axis=0)
+    high = all_xy.max(axis=0)
+    span = np.maximum(high - low, np.array((1.0, 1.0)))
+    pad = np.maximum(0.10 * span, np.array((0.5, 0.5)))
+    inset.set_xlim(low[0] - pad[0], high[0] + pad[0])
+    inset.set_ylim(low[1] - pad[1], high[1] + pad[1])
+    inset.set_aspect("equal", adjustable="box")
+    inset.tick_params(labelsize=5.0, length=2.0, pad=1.0, colors=style["muted"])
+    inset.set_xlabel("uD, мм" if detector is not None else "Y, мм",
+                      fontsize=5.4, labelpad=0.5, color=style["muted"])
+    inset.set_ylabel("vD, мм" if detector is not None else "Z, мм",
+                      fontsize=5.4, labelpad=0.5, color=style["muted"])
+    inset.axvline(0.0, color=style["grid"], lw=0.45, ls=(0, (2, 2)), zorder=0)
+    inset.axhline(0.0, color=style["grid"], lw=0.45, ls=(0, (2, 2)), zorder=0)
+    inset.set_title("Сечение на активной плоскости" if detector is not None
+                    else "Сечение в плоскости образца",
+                    fontsize=5.8, color=style["text"], pad=1.7)
+    inset.grid(False)
+
+
+def _draw_beam_envelope_3d(ax, envelope: BeamEnvelope | None, *, style=None) -> None:
+    """Draw restrained translucent beam volumes in the laboratory 3-D view."""
+    if envelope is None:
+        return
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    style = style or _PLOT_THEMES["light"]
+    colors = (style["beam"], style["kalpha2"])
+    for branch, color in zip(envelope.branches, colors):
+        faces = [branch.exit_corners]
+        if len(branch.sample_plane_polygon) >= 3:
+            faces.append(branch.sample_plane_polygon)
+        if len(branch.sample_edge_rays) == 4:
+            for i in range(4):
+                j = (i + 1) % 4
+                faces.append(np.asarray((branch.exit_corners[i], branch.exit_corners[j],
+                                         branch.sample_edge_rays[j], branch.sample_edge_rays[i])))
+        if len(branch.detector_polygon) >= 3:
+            faces.append(branch.detector_polygon)
+        if len(branch.specimen_entry_polygon) >= 3:
+            faces.append(branch.specimen_entry_polygon)
+        if faces:
+            collection = Poly3DCollection(
+                faces, facecolors=color, edgecolors=color,
+                linewidths=0.48, alpha=0.085, zsort="average",
+            )
+            ax.add_collection3d(collection)
+        if len(branch.sample_edge_rays) == 4:
+            for start, end in zip(branch.exit_corners, branch.sample_edge_rays):
+                ax.plot((start[0], end[0]), (start[1], end[1]), (start[2], end[2]),
+                        color=color, lw=0.52, alpha=0.55)
+        for polygon, linestyle, linewidth in (
+            (branch.exit_corners, "-", 0.75),
+            (branch.sample_plane_polygon, "-", 0.85),
+            (branch.detector_polygon, "--", 0.75),
+            (branch.specimen_entry_polygon, "-", 0.9),
+        ):
+            if len(polygon) >= 3:
+                closed = np.vstack((polygon, polygon[0]))
+                ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
+                        color=color, lw=linewidth, ls=linestyle, alpha=0.95)
+        if len(branch.specimen_entry_points) and len(branch.specimen_entry_polygon) < 3:
+            points = branch.specimen_entry_points
+            ax.scatter(points[:, 0], points[:, 1], points[:, 2],
+                       s=5, color=color, depthshade=False, alpha=0.8)
 
 
 def _draw_silicon_monochromator_2d(ax, g: InstrumentGeometry, trace, view: str, *, style=None) -> None:
@@ -919,19 +1104,22 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     beam_span = max(1.7*g.ring_to_sample_mm, 180.0)
     beam_point = incident_beam_point(g)
     monochromator_trace = _silicon_monochromator_trace(g)
+    beam_envelope = _beam_envelope_for(g, monochromator_trace)
     if monochromator_trace is None:
         beam_start = np.array((-beam_span, 0.0, beam_point[2]), dtype=float)
         ax.quiver(*beam_start, beam_span, 0.0, 0.0,
                   color=style["beam"], linewidth=1.05, arrow_length_ratio=0.075, label=r"$\vec{k}_i$")
     else:
         _draw_silicon_monochromator_3d(ax, monochromator_trace, style=style)
+        _draw_beam_envelope_3d(ax, beam_envelope, style=style)
 
     # No 3-D bar, hook or pivot is drawn between the nominal table reference
     # and the translated specimen. The specimen is supported by the table face;
     # its polar placement is a coordinate parameter, not a mechanical part.
 
     optical_points = (
-        _monochromator_extent_points(monochromator_trace)
+        np.vstack((_monochromator_extent_points(monochromator_trace),
+                   _beam_envelope_extent_points(beam_envelope)))
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
     beam_points = (np.vstack((beam_start, beam_point)) if monochromator_trace is None
@@ -1030,8 +1218,10 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     q = nominal_points(g)
     st = state(g)
     monochromator_trace = _silicon_monochromator_trace(g)
+    beam_envelope = _beam_envelope_for(g, monochromator_trace)
     optical_points = (
-        _monochromator_extent_points(monochromator_trace)
+        np.vstack((_monochromator_extent_points(monochromator_trace),
+                   _beam_envelope_extent_points(beam_envelope)))
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
     detector_data = _detector_geometry(g)
@@ -1063,6 +1253,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
                   max(g.psi_axis_height_mm+g.ring_radius_mm, 90.0), style["omega"], 0.95)
     _draw_ring_2d(ax_a, g, "side", style=style)
     _draw_table_sample_2d(ax_a, g, "side", style=style)
+    _draw_beam_envelope_2d(ax_a, beam_envelope, "side", style=style)
     _draw_table_normal_2d(ax_a, g, "side", style=style)
     _arm_line_2d(ax_a, g, "side", style=style)
     endpoints = arm_endpoints(g)
@@ -1119,6 +1310,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     _draw_detector_2d(ax_b, g, "end", style=style)
     _draw_ring_2d(ax_b,g,"end", style=style)
     _draw_table_sample_2d(ax_b,g,"end", style=style)
+    _draw_beam_envelope_2d(ax_b, beam_envelope, "end", style=style)
     _draw_table_normal_2d(ax_b, g, "end", style=style)
     _draw_axis_2d(ax_b,st.omega_axis_point,st.omega_axis_direction,"end",
                   max(g.psi_axis_height_mm+g.ring_radius_mm,100.0),style["omega"],0.9)
@@ -1161,6 +1353,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     _draw_detector_2d(ax_c, g, "plan", style=style)
     _draw_ring_2d(ax_c,g,"plan", style=style)
     _draw_table_sample_2d(ax_c,g,"plan", style=style)
+    _draw_beam_envelope_2d(ax_c, beam_envelope, "plan", style=style)
     _draw_axis_2d(ax_c,st.psi_axis_point,st.psi_axis_direction,"plan",
                   max(g.ring_to_sample_mm*0.8,70.0),style["psi"],1.0)
     _arm_line_2d(ax_c,g,"plan", style=style)
@@ -1382,8 +1575,10 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
     q = nominal_points(g)
     st = state(g)
     monochromator_trace = _silicon_monochromator_trace(g)
+    beam_envelope = _beam_envelope_for(g, monochromator_trace)
     optical_points = (
-        _monochromator_extent_points(monochromator_trace)
+        np.vstack((_monochromator_extent_points(monochromator_trace),
+                   _beam_envelope_extent_points(beam_envelope)))
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
     detector_data = _detector_geometry(g)
@@ -1396,9 +1591,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
     if key == "a":
         panel_extra = np.vstack((optical_points, detector_points))
     elif key == "b" and monochromator_trace is not None:
-        panel_extra = np.vstack((monochromator_trace.crystal_vertices,
-                                 monochromator_trace.exit_endpoint_kalpha1,
-                                 monochromator_trace.exit_endpoint_kalpha2))
+        panel_extra = optical_points
     elif key == "c":
         panel_extra = np.vstack((optical_points, detector_points))
     elif key == "b":
@@ -1421,6 +1614,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 90.0), style["omega"], 0.95)
         _draw_ring_2d(ax, g, "side", style=style)
         _draw_table_sample_2d(ax, g, "side", style=style)
+        _draw_beam_envelope_2d(ax, beam_envelope, "side", style=style)
         _draw_table_normal_2d(ax, g, "side", style=style)
         _arm_line_2d(ax, g, "side", style=style)
         endpoints = arm_endpoints(g)
@@ -1453,6 +1647,8 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_ring_2d(ax, g, "end", style=style)
         _draw_psi_locus_2d(ax, g, "end", style=style)
         _draw_table_sample_2d(ax, g, "end", style=style)
+        _draw_beam_envelope_2d(ax, beam_envelope, "end", style=style)
+        _draw_beam_profile_inset(ax, g, beam_envelope, style=style)
         _draw_table_normal_2d(ax, g, "end", style=style)
         _draw_axis_2d(ax, st.omega_axis_point, st.omega_axis_direction, "end",
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 100.0), style["omega"], 0.9)
@@ -1490,6 +1686,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_detector_2d(ax, g, "plan", style=style)
         _draw_ring_2d(ax, g, "plan", style=style)
         _draw_table_sample_2d(ax, g, "plan", style=style)
+        _draw_beam_envelope_2d(ax, beam_envelope, "plan", style=style)
         _draw_axis_2d(ax, st.psi_axis_point, st.psi_axis_direction, "plan",
                       max(g.ring_to_sample_mm * 0.8, 70.0), style["psi"], 1.0)
         _arm_line_2d(ax, g, "plan", style=style)

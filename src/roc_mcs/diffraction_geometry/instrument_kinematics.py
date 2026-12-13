@@ -141,6 +141,20 @@ class InstrumentGeometry:
     specimen_position_azimuth_deg: float = 0.0
     specimen_yaw_deg: float = 0.0
 
+    # Finite rectangular beam envelope. Width/height are full dimensions of the
+    # incident cross-section immediately before the Si crystal. The profile
+    # azimuth rotates that rectangle around the central ray independently of
+    # the monochromator's roll (which controls the Kα dispersion direction).
+    beam_envelope_enabled: bool = True
+    beam_input_width_mm: float = 8.25
+    beam_input_height_mm: float = 14.08
+    beam_profile_azimuth_deg: float = 0.0
+    beam_meridional_half_divergence_mrad: float = 0.0
+    beam_sagittal_half_divergence_mrad: float = 0.0
+    # Observed detector displacement is a reference measurement, never a fit
+    # constraint and never used to steer the calculated optical paths.
+    beam_observed_detector_dx_px: float = 17.0
+
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
 
@@ -183,6 +197,8 @@ class InstrumentGeometry:
                 raise ValueError(f"{name}: значение должно быть конечным")
         if not isinstance(self.monochromator_enabled, bool):
             raise ValueError("monochromator_enabled должен быть логическим значением")
+        if not isinstance(self.beam_envelope_enabled, bool):
+            raise ValueError("beam_envelope_enabled должен быть логическим значением")
         if not isinstance(self.detector_enabled, bool):
             raise ValueError("detector_enabled должен быть логическим значением")
         from .silicon_monochromator import parse_silicon_hkl
@@ -203,11 +219,17 @@ class InstrumentGeometry:
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
-            "monochromator_crystal_width_mm",
+            "monochromator_crystal_width_mm", "beam_input_width_mm", "beam_input_height_mm",
         )
         for name in positive:
             if float(getattr(self, name)) <= 0.0:
                 raise ValueError(f"{name}: размер должен быть положительным")
+        for name in ("beam_meridional_half_divergence_mrad", "beam_sagittal_half_divergence_mrad"):
+            value = float(getattr(self, name))
+            if value < 0.0 or value > 20.0:
+                raise ValueError(f"{name}: полурасходимость должна лежать в диапазоне 0–20 мрад")
+        if abs(float(self.beam_profile_azimuth_deg)) > 90.0:
+            raise ValueError("beam_profile_azimuth_deg должен лежать в диапазоне ±90°")
         if self.omega_stage_top_clearance_mm < 0.0:
             raise ValueError("Зазор между корпусом ω и нижней плоскостью столика должен быть неотрицательным")
         if self.ring_radial_width_mm >= self.ring_radius_mm:

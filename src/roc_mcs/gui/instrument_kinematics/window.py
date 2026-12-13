@@ -25,6 +25,7 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
+from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.icon_provider import svg_icon
@@ -402,10 +403,11 @@ class InstrumentKinematicsWindow(QMainWindow):
              "Знаковый угол между поверхностью пластины и отражающими плоскостями (hkl). "
              "α=0° означает, что поверхность параллельна плоскостям. Для выбранного рефлекса "
              "должно выполняться |α| < меньшего из двух углов Брэгга."),
-            ("monochromator_roll_deg", "Поворот вокруг Kα₁", -180.0, 180.0, 0.5, 2, "°",
-             "Правосторонний поворот всего узла Si И условного источника вокруг линии выхода Kα₁ "
-             "(LAB +X, через точку отражения Kα₁). При +90° исходная вертикальная дисперсия "
-             "Kα₂ поворачивается к +Y: смещение на образце становится горизонтальным. Луч Kα₁ остаётся неизменным."),
+            ("monochromator_roll_deg", "roll · азимут дисперсии Kα", -180.0, 180.0, 0.5, 2, "°",
+             "Правосторонний поворот всего узла Si и условного источника вокруг линии выхода Kα₁ "
+             "(LAB +X, через точку отражения Kα₁). При +90° дисперсия Kα₂ направлена по +Y, "
+             "а поперечное сечение пучка ориентируется относительно LAB; для вертикальных длинных "
+             "сторон на детекторе дополнительно учитываются азимут профиля и γD. Луч Kα₁ остаётся неизменным."),
             ("monochromator_source_distance_mm", "Фокус трубки—Si", 10.0, 10000.0, 5.0, 1, " мм",
              "Условное расстояние от общего точечного фокуса Mo-трубки до точки отражения Kα₁. "
              "Не является измеренным размером/положением реального фокуса."),
@@ -447,14 +449,103 @@ class InstrumentKinematicsWindow(QMainWindow):
             "лучевые направления и пересечения строятся векторной геометрией. Mo-трубка не задаёт две фиксированные направления: "
             "обе линии испускаются из одного фокального пятна, а кристалл Брэгга выбирает "
             "соответствующие центральные лучи. Поворот вокруг Kα₁ согласованно перемещает "
-            "источник и пластину, не меняя выход Kα₁. Это центрально-лучевая модель, не расчёт "
-            "Darwin-ширины, отражательной способности, конечного пятна и расходимости.", monochromator.body
+            "источник и пластину, не меняя выход Kα₁. Конечное прямоугольное сечение и ограниченная "
+            "расходимость задаются в отдельном разделе ниже; динамическая отражательная способность, "
+            "Darwin-ширина, поглощение и поляризация здесь не рассчитываются.", monochromator.body
         )
         mono_note.setWordWrap(True)
         mono_note.setObjectName("instrumentMonochromatorNote")
         mono_layout.addWidget(mono_note)
         monochromator.content_layout.addLayout(mono_layout)
         layout.addWidget(monochromator)
+
+        beam_section = CollapsibleSection(
+            "КОНЕЧНЫЙ ПУЧОК · ПРЯМОУГОЛЬНАЯ ОГИБАЮЩАЯ", expanded=True, parent=body
+        )
+        self._sections["beam_envelope"] = beam_section
+        beam_section.expandedChanged.connect(self._schedule_ui_preferences_save)
+        beam_layout = QVBoxLayout()
+        beam_layout.setContentsMargins(2, 2, 2, 2)
+        beam_layout.setSpacing(4)
+        self._beam_enabled_checkbox = QCheckBox(
+            "Показывать конечную огибающую пучков Kα₁/Kα₂", beam_section.body
+        )
+        self._beam_enabled_checkbox.setObjectName("instrumentBeamEnvelopeEnabled")
+        self._beam_enabled_checkbox.setChecked(self.geometry_model.beam_envelope_enabled)
+        self._beam_enabled_checkbox.setToolTip(
+            "Включает конечный прямоугольный пучок, сформированный из заданного поперечного "
+            "сечения и углового диапазона. Не меняет центральные лучи и не подгоняет геометрию "
+            "по измеренному смещению на детекторе."
+        )
+        self._beam_enabled_checkbox.toggled.connect(
+            lambda value: self._apply_parameter_change("beam_envelope_enabled", bool(value))
+        )
+        beam_layout.addWidget(self._beam_enabled_checkbox)
+
+        beam_form_host = QWidget(beam_section.body)
+        beam_form = QFormLayout(beam_form_host)
+        beam_form.setContentsMargins(2, 1, 2, 1)
+        beam_form.setHorizontalSpacing(7)
+        beam_form.setVerticalSpacing(4)
+        beam_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        beam_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        beam_specs = (
+            ("beam_input_width_mm", "Ширина до Si", 0.05, 100.0, 0.25, 2, " мм",
+             "Полная ширина входного сечения пучка в меридиональном направлении до отражения "
+             "на Si. После асимметричного отражения этот размер масштабируется на 1/|b|."),
+            ("beam_input_height_mm", "Высота до Si", 0.05, 100.0, 0.25, 2, " мм",
+             "Полная высота входного сечения пучка в сагиттальном направлении. В текущем "
+             "первом приближении идеального плоского кристалла не изменяется фактором b."),
+            ("beam_profile_azimuth_deg", "Азимут профиля", -90.0, 90.0, 0.5, 1, "°",
+             "Поворот прямоугольного входного сечения вокруг центрального луча относительно "
+             "меридиональной/сагиттальной осей. Это калибровочный параметр ориентации формы "
+             "пучка, а не асимметрия α и не поворот центральной дисперсии roll. Определяет "
+             "наклон длинных границ прямоугольника на детекторе совместно с roll и γD."),
+            ("beam_meridional_half_divergence_mrad", "Полурасходимость меридиональная", 0.0, 20.0, 0.01, 3, " мрад",
+             "Предельная половина углового диапазона входного пучка в плоскости дифракции. "
+             "В первом приближении после асимметричного отражения умножается на |b|."),
+            ("beam_sagittal_half_divergence_mrad", "Полурасходимость сагиттальная", 0.0, 20.0, 0.01, 3, " мрад",
+             "Предельная половина углового диапазона поперёк плоскости дифракции. В этой "
+             "геометрической модели не преобразуется фактором b."),
+            ("beam_observed_detector_dx_px", "Измеренное Δx(Kα₂−Kα₁)", -256.0, 256.0, 1.0, 1, " px",
+             "Экспериментальное смещение центров двух профилей на детекторе (17 px по текущему "
+             "наблюдению). Используется только для сравнения с расчётом; не влияет на лучи."),
+        )
+        for key, label, low, high, step, decimals, suffix, tooltip in beam_specs:
+            spin = QDoubleSpinBox(beam_form_host)
+            spin.setRange(float(low), float(high))
+            spin.setDecimals(int(decimals))
+            spin.setSingleStep(float(step))
+            spin.setKeyboardTracking(False)
+            spin.setAccelerated(True)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setFixedWidth(112)
+            spin.setSuffix(suffix)
+            spin.setValue(float(getattr(self.geometry_model, key)))
+            spin.setToolTip(tooltip)
+            spin.setObjectName(f"instrumentParameter_{key}")
+            spin.valueChanged.connect(
+                lambda value, parameter=key: self._on_parameter_changed(parameter, float(value))
+            )
+            self._controls[key] = spin
+            label_widget = QLabel(label, beam_form_host)
+            label_widget.setToolTip(tooltip)
+            beam_form.addRow(label_widget, spin)
+        beam_layout.addWidget(beam_form_host)
+        beam_note = QLabel(
+            "Огибающая строится как конечный фазовый объём: прямоугольное поперечное сечение "
+            "× ограниченный диапазон направлений. Показаны сечения в плоскости образца и, "
+            "при включённом детекторе, на его активной плоскости; фактическое пересечение "
+            "пучка с образцом выделяется отдельно. Это геометрическая модель, не расчёт "
+            "отражательной способности, кривой Дарвина, поглощения или интенсивности.",
+            beam_section.body,
+        )
+        beam_note.setWordWrap(True)
+        beam_note.setObjectName("instrumentBeamEnvelopeNote")
+        beam_layout.addWidget(beam_note)
+        beam_section.content_layout.addLayout(beam_layout)
+        layout.addWidget(beam_section)
 
         detector = CollapsibleSection("ДЕТЕКТОР AdvaPIX TPX3 · НЕЗАВИСИМЫЙ УЗЕЛ", expanded=False, parent=body)
         self._sections["detector"] = detector
@@ -713,6 +804,10 @@ class InstrumentKinematicsWindow(QMainWindow):
                 cell_index = self._mono_cell_source_combo.findData(geometry.monochromator_cell_source)
                 self._mono_cell_source_combo.setCurrentIndex(max(cell_index, 0))
                 self._mono_cell_source_combo.blockSignals(False)
+            if hasattr(self, "_beam_enabled_checkbox"):
+                self._beam_enabled_checkbox.blockSignals(True)
+                self._beam_enabled_checkbox.setChecked(bool(geometry.beam_envelope_enabled))
+                self._beam_enabled_checkbox.blockSignals(False)
             if hasattr(self, "_detector_enabled_checkbox"):
                 self._detector_enabled_checkbox.blockSignals(True)
                 self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
@@ -790,6 +885,32 @@ class InstrumentKinematicsWindow(QMainWindow):
                 f"{mono.energy_kalpha2_kev:.6f} keV; b₁/b₂="
                 f"{mono.asymmetry_factor_magnitude:.4f}/{mono.asymmetry_factor_kalpha2_magnitude:.4f}.\n"
             )
+            if self.geometry_model.beam_envelope_enabled:
+                envelope = build_beam_envelope(self.geometry_model, mono)
+                beam_note = (
+                    f"Конечная огибающая: W₁/W₂={envelope.branches[0].output_width_mm:.3f}/"
+                    f"{envelope.branches[1].output_width_mm:.3f} мм; "
+                    f"H₁/H₂={envelope.branches[0].output_height_mm:.3f}/"
+                    f"{envelope.branches[1].output_height_mm:.3f} мм; "
+                    f"азимут профиля={self.geometry_model.beam_profile_azimuth_deg:+.2f}°.\n"
+                )
+                if envelope.vertical_edge_deviation_deg is not None:
+                    beam_note += (
+                        f"Отклонение длинных границ от вертикали детектора="
+                        f"{envelope.vertical_edge_deviation_deg:.2f}°. "
+                    )
+                if envelope.detector_delta_u_px is not None:
+                    residual = envelope.detector_delta_u_px - self.geometry_model.beam_observed_detector_dx_px
+                    beam_note += (
+                        f"Расчётное Δu={envelope.detector_delta_u_mm:+.4f} мм "
+                        f"({envelope.detector_delta_u_px:+.2f} px при шаге "
+                        f"{envelope.detector_pixel_pitch_mm*1000:.1f} мкм); "
+                        f"измерено={self.geometry_model.beam_observed_detector_dx_px:+.1f} px; "
+                        f"остаток={residual:+.2f} px.\n"
+                    )
+                monochromator_note += beam_note
+            else:
+                monochromator_note += "Конечная огибающая пучка выключена.\n"
         self.diagnostics_label.setText(
             "КОНТРОЛЬ НЕЗАВИСИМОСТИ УГЛОВ\n"
             f"βψ = {self.geometry_model.psi_bearing_deg:+.2f}°  — УСТАНОВКА: направление оси/плоскости движения при ω=0\n"

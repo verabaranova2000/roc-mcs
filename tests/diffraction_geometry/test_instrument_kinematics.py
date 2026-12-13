@@ -317,6 +317,9 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "detector_scale_mount_depth_mm", "detector_scale_mount_width_mm",
         "detector_scale_mount_height_mm", "detector_scale_mount_embed_mm",
         "specimen_position_radius_mm", "specimen_position_azimuth_deg", "specimen_yaw_deg",
+        "beam_envelope_enabled", "beam_input_width_mm", "beam_input_height_mm",
+        "beam_profile_azimuth_deg", "beam_meridional_half_divergence_mrad",
+        "beam_sagittal_half_divergence_mrad", "beam_observed_detector_dx_px",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
@@ -324,3 +327,36 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
     assert geometry.incident_beam_height_offset_mm == 0.0
     assert geometry.monochromator_enabled is False
     assert geometry.monochromator_hkl == "400"
+
+
+def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
+    import json
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parents[2]
+    with (project_root / "config" / "instrument_kinematics_nominal.json").open(
+        "r", encoding="utf-8"
+    ) as stream:
+        legacy_data = json.load(stream)
+
+    geometry = InstrumentGeometry(**legacy_data)
+    geometry.validate()
+    assert geometry.beam_envelope_enabled is True
+    assert geometry.beam_input_width_mm == pytest.approx(8.25)
+    assert geometry.beam_input_height_mm == pytest.approx(14.08)
+    assert geometry.beam_observed_detector_dx_px == pytest.approx(17.0)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        {"beam_profile_azimuth_deg": 91.0},
+        {"beam_profile_azimuth_deg": -91.0},
+        {"beam_meridional_half_divergence_mrad": 20.01},
+        {"beam_sagittal_half_divergence_mrad": -0.01},
+    ],
+)
+def test_finite_beam_parameters_reject_out_of_domain_values(parameters):
+    geometry = InstrumentGeometry(**parameters)
+    with pytest.raises(ValueError):
+        geometry.validate()

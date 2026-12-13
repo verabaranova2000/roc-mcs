@@ -387,3 +387,119 @@ def test_selecting_nist_metric_does_not_mutate_cached_xraylib_crystal_record():
     assert silicon_d_spacing_angstrom("400", cell_source="xraylib_database") == pytest.approx(
         database_a / 4.0, abs=1e-11
     )
+
+
+def test_rectangular_beam_envelope_preserves_finite_section_for_symmetric_cut():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_roll_deg=90.0,
+        detector_enabled=True,
+    )
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        hkl=geometry.monochromator_hkl,
+        asymmetry_deg=geometry.monochromator_asymmetry_deg,
+        roll_deg=geometry.monochromator_roll_deg,
+        wavelength_source=geometry.monochromator_line_source,
+        cell_source=geometry.monochromator_cell_source,
+        source_to_crystal_mm=geometry.monochromator_source_distance_mm,
+        crystal_to_sample_mm=geometry.monochromator_to_sample_mm,
+        crystal_length_mm=geometry.monochromator_crystal_length_mm,
+        crystal_thickness_mm=geometry.monochromator_crystal_thickness_mm,
+        crystal_width_mm=geometry.monochromator_crystal_width_mm,
+    )
+    envelope = build_beam_envelope(geometry, trace)
+    assert envelope.branches[0].output_width_mm == pytest.approx(geometry.beam_input_width_mm)
+    assert envelope.branches[0].output_height_mm == pytest.approx(geometry.beam_input_height_mm)
+    assert envelope.branches[0].sample_plane_polygon.shape[0] == 4
+    assert envelope.branches[0].detector_polygon.shape[0] == 4
+    # Interior phase-space samples are required to find specimen illumination
+    # when the finite specimen lies inside the beam and all corner rays miss it.
+    assert envelope.branches[0].specimen_entry_polygon.shape[0] >= 3
+    assert envelope.detector_delta_u_px is not None
+    assert envelope.vertical_edge_deviation_deg == pytest.approx(0.0, abs=1.0e-9)
+
+
+def test_asymmetric_bragg_cut_expands_or_compresses_meridional_beam_width():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(monochromator_enabled=True, monochromator_asymmetry_deg=1.0)
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        asymmetry_deg=geometry.monochromator_asymmetry_deg,
+    )
+    envelope = build_beam_envelope(geometry, trace)
+    assert envelope.branches[0].output_width_mm == pytest.approx(
+        geometry.beam_input_width_mm / trace.asymmetry_factor_magnitude
+    )
+    assert envelope.branches[0].output_width_mm > geometry.beam_input_width_mm
+
+
+def test_profile_azimuth_controls_long_edge_deviation_from_detector_vertical():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_roll_deg=90.0,
+        beam_profile_azimuth_deg=12.0,
+        detector_enabled=True,
+    )
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        roll_deg=geometry.monochromator_roll_deg,
+    )
+    envelope = build_beam_envelope(geometry, trace)
+    assert envelope.vertical_edge_deviation_deg == pytest.approx(12.0, abs=1.0e-8)
+
+
+
+def test_observed_detector_offset_is_reference_only_and_does_not_steer_rays():
+    from dataclasses import replace
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_roll_deg=90.0,
+        detector_enabled=True,
+        beam_observed_detector_dx_px=17.0,
+    )
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        roll_deg=geometry.monochromator_roll_deg,
+    )
+    reference = build_beam_envelope(geometry, trace)
+    changed_reference = build_beam_envelope(
+        replace(geometry, beam_observed_detector_dx_px=43.0), trace
+    )
+    assert changed_reference.detector_delta_u_px == pytest.approx(reference.detector_delta_u_px)
+    for first, second in zip(reference.branches, changed_reference.branches):
+        np.testing.assert_allclose(first.detector_polygon, second.detector_polygon)
+
+
+def test_finite_beam_envelope_renders_without_artist_errors_in_all_panels():
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    from roc_mcs.gui.instrument_kinematics.plotting import make_figure, make_panel_figure
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_roll_deg=90.0,
+        detector_enabled=True,
+        beam_profile_azimuth_deg=7.5,
+        beam_meridional_half_divergence_mrad=0.1,
+        beam_sagittal_half_divergence_mrad=0.05,
+    )
+    for key in ("a", "b", "c", "d"):
+        figure = make_panel_figure(geometry, key)
+        figure.canvas.draw()
+        plt.close(figure)
+    overview = make_figure(geometry)
+    overview.canvas.draw()
+    plt.close(overview)

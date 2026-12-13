@@ -303,3 +303,24 @@ def test_sample_placement_ui_exposes_only_planar_translation_and_vertical_axis_y
     assert "specimen_roll_deg" not in source
     assert "нижняя грань остаётся в полном плоском контакте" in source.lower()
     assert "номинальной опорной точки столика" in source.lower()
+
+
+def test_finite_beam_envelope_has_a_separate_domain_model_and_explicit_ui_controls():
+    envelope_module = ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "beam_envelope.py"
+    assert envelope_module.is_file()
+    domain_source = envelope_module.read_text(encoding="utf-8")
+    assert "def build_beam_envelope" in domain_source
+    assert "_ray_box_entry" in domain_source
+    plotting = (GUI / "plotting.py").read_text(encoding="utf-8")
+    assert "build_beam_envelope" in plotting
+    window = (GUI / "window.py").read_text(encoding="utf-8")
+    for field in (
+        "beam_envelope_enabled",
+        "beam_input_width_mm",
+        "beam_input_height_mm",
+        "beam_profile_azimuth_deg",
+        "beam_meridional_half_divergence_mrad",
+        "beam_sagittal_half_divergence_mrad",
+        "beam_observed_detector_dx_px",
+    ):
+        assert field in window
