@@ -523,3 +523,106 @@ def test_simulation_metadata_exports_canonical_orientation_and_inverse(quartz_ce
         np.asarray(metadata["scan_reference_orientation_crystal_to_lab"]) @ U_sc,
         abs=1e-12,
     )
+
+
+def test_wide_rectangular_beam_uses_full_dimensions_and_uniform_half_ranges():
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    beam = BeamParameters(
+        beam_model="wide_rectangular",
+        wide_width_mm=10.0,
+        wide_height_mm=6.0,
+        wide_half_divergence_h_mrad=1.0,
+        wide_half_divergence_v_mrad=0.5,
+        angular_order=3,
+        spatial_order=3,
+        source_distance_mm=200.0,
+    )
+    beam.validate()
+    directions, origins, weights = _build_beam_bundle(beam)
+    assert directions.shape == origins.shape == (3**4, 3)
+    assert np.sum(weights) == pytest.approx(1.0, abs=1e-14)
+    assert np.all(weights > 0.0)
+    assert np.max(np.abs(origins[:, 1])) == pytest.approx(
+        0.5 * beam.wide_width_mm * math.sqrt(3.0 / 5.0)
+    )
+    assert np.max(np.abs(origins[:, 2])) == pytest.approx(
+        0.5 * beam.wide_height_mm * math.sqrt(3.0 / 5.0)
+    )
+    alpha_h = np.rad2deg(np.arctan2(directions[:, 1], directions[:, 0])) * 3600.0
+    alpha_v = np.rad2deg(np.arctan2(directions[:, 2], directions[:, 0])) * 3600.0
+    expected_node = math.sqrt(3.0 / 5.0)
+    arcsec_per_mrad = 180.0 * 3600.0 / math.pi / 1000.0
+    assert np.max(np.abs(alpha_h)) == pytest.approx(expected_node * arcsec_per_mrad, rel=1e-10)
+    assert np.max(np.abs(alpha_v)) == pytest.approx(0.5 * expected_node * arcsec_per_mrad, rel=1e-10)
+
+
+def test_wide_rectangular_beam_azimuth_rotates_positions_and_slopes_consistently():
+    from dataclasses import replace
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    base = BeamParameters(
+        beam_model="wide_rectangular", wide_width_mm=8.0, wide_height_mm=4.0,
+        wide_half_divergence_h_mrad=0.3, wide_half_divergence_v_mrad=0.1,
+        angular_order=3, spatial_order=3,
+    )
+    d0, o0, w0 = _build_beam_bundle(base)
+    d90, o90, w90 = _build_beam_bundle(replace(base, wide_profile_azimuth_deg=90.0))
+    np.testing.assert_allclose(o90[:, 1], -o0[:, 2], atol=2e-12)
+    np.testing.assert_allclose(o90[:, 2], o0[:, 1], atol=2e-12)
+    np.testing.assert_allclose(d90[:, 1], -d0[:, 2], atol=2e-12)
+    np.testing.assert_allclose(d90[:, 2], d0[:, 1], atol=2e-12)
+    np.testing.assert_allclose(w90, w0, atol=1e-15)
+
+
+def test_wide_rectangular_beam_sobol_is_bounded_deterministic_and_normalized():
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    beam = BeamParameters(
+        beam_model="wide_rectangular", wide_width_mm=9.0, wide_height_mm=5.0,
+        wide_half_divergence_h_mrad=0.8, wide_half_divergence_v_mrad=0.4,
+        wide_profile_azimuth_deg=27.0, sampling_method="sobol_qmc",
+        qmc_power=12, qmc_seed=19,
+    )
+    first = _build_beam_bundle(beam)
+    second = _build_beam_bundle(beam)
+    for a, b in zip(first, second):
+        np.testing.assert_array_equal(a, b)
+    directions, origins, weights = first
+    assert directions.shape == origins.shape == (4096, 3)
+    assert np.sum(weights) == pytest.approx(1.0, abs=1e-14)
+    # The rotated rectangular support is contained inside the rotated corner radius.
+    transverse_radius = np.hypot(origins[:, 1], origins[:, 2])
+    assert transverse_radius.max() <= math.hypot(beam.wide_width_mm / 2, beam.wide_height_mm / 2)
+    angular_h = np.rad2deg(np.arctan2(directions[:, 1], directions[:, 0])) * 3600.0
+    angular_v = np.rad2deg(np.arctan2(directions[:, 2], directions[:, 0])) * 3600.0
+    assert np.isfinite(angular_h).all() and np.isfinite(angular_v).all()
+
+
+def test_wide_beam_validation_rejects_invalid_width_divergence_and_model():
+    with pytest.raises(ValueError, match="Модель пучка д"):
+        BeamParameters(beam_model="elliptic").validate()
+    with pytest.raises(ValueError, match="положительными"):
+        BeamParameters(beam_model="wide_rectangular", wide_width_mm=0.0).validate()
+    with pytest.raises(ValueError, match="неотрицательными"):
+        BeamParameters(beam_model="wide_rectangular", wide_half_divergence_v_mrad=-0.1).validate()
+
+
+def test_wide_beam_is_used_by_the_full_simulation_pipeline(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    wide = replace(base, beam=replace(
+        base.beam,
+        beam_model="wide_rectangular",
+        wide_width_mm=3.0,
+        wide_height_mm=2.0,
+        wide_half_divergence_h_mrad=0.04,
+        wide_half_divergence_v_mrad=0.04,
+    ))
+    result = simulate_ideal_crystal_detector(quartz_cell, wide)
+    assert result.intensity.shape == (7, 64, 64)
+    assert np.isfinite(result.intensity).all()
+    assert np.all(result.intensity >= 0.0)
+    assert result.integrated_intensity.max() > 0.0
+    assert result.metadata["parameters"]["beam"]["beam_model"] == "wide_rectangular"

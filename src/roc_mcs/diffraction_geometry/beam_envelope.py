@@ -111,6 +111,119 @@ def _hull_3d(points: np.ndarray, axis_u: np.ndarray, axis_v: np.ndarray) -> np.n
     return points[indices]
 
 
+def _clip_polygon_to_rectangle(points: np.ndarray, half_u: float, half_v: float) -> np.ndarray:
+    """Clip a 2-D convex polygon to the specimen face rectangle."""
+    polygon = [np.asarray(point, dtype=float) for point in np.asarray(points, dtype=float)]
+    boundaries = (
+        (0, -float(half_u), True),
+        (0, +float(half_u), False),
+        (1, -float(half_v), True),
+        (1, +float(half_v), False),
+    )
+    for axis, bound, keep_greater in boundaries:
+        if not polygon:
+            break
+        output = []
+        previous = polygon[-1]
+        previous_inside = (previous[axis] >= bound - 1e-10 if keep_greater
+                           else previous[axis] <= bound + 1e-10)
+        for current in polygon:
+            current_inside = (current[axis] >= bound - 1e-10 if keep_greater
+                              else current[axis] <= bound + 1e-10)
+            if current_inside != previous_inside:
+                delta = float(current[axis] - previous[axis])
+                if abs(delta) > _EPS:
+                    fraction = (bound - float(previous[axis])) / delta
+                    output.append(previous + fraction * (current - previous))
+            if current_inside:
+                output.append(current)
+            previous, previous_inside = current, current_inside
+        polygon = output
+    if len(polygon) < 3:
+        return np.empty((0, 2), dtype=float)
+    result = np.asarray(polygon, dtype=float)
+    # Remove consecutive duplicates introduced when a hull vertex lies on a clip edge.
+    kept = [result[0]]
+    for point in result[1:]:
+        if np.linalg.norm(point - kept[-1]) > 1e-9:
+            kept.append(point)
+    if len(kept) > 2 and np.linalg.norm(kept[0] - kept[-1]) <= 1e-9:
+        kept.pop()
+    result = np.asarray(kept, dtype=float)
+    if len(result) < 3:
+        return np.empty((0, 2), dtype=float)
+    area2 = float(np.dot(result[:, 0], np.roll(result[:, 1], -1))
+                  - np.dot(result[:, 1], np.roll(result[:, 0], -1)))
+    if abs(area2) <= 1e-10:
+        return np.empty((0, 2), dtype=float)
+    if area2 < 0.0:
+        result = result[::-1]
+    return result
+
+
+def _specimen_face_footprints(
+    ray_origins: np.ndarray,
+    ray_directions: np.ndarray,
+    center: np.ndarray,
+    axes: np.ndarray,
+    half_sizes: np.ndarray,
+) -> tuple[tuple[int, np.ndarray, np.ndarray], ...]:
+    """Return the exact convex ray-bundle footprint clipped to each entry face.
+
+    The finite phase-space bundle is sampled on a deterministic stratified
+    lattice. Intersections are grouped by physical entry face, convex-hulled
+    within that face, and clipped to its exact rectangular boundary. Each face
+    is handled independently; no hull is ever formed from points belonging
+    to different faces. The footprint is a geometric approximation at the
+    stated phase-space sampling density, not an intensity distribution.
+    """
+    origins = np.asarray(ray_origins, dtype=float).reshape((-1, 3))
+    directions = np.asarray(ray_directions, dtype=float).reshape((-1, 3))
+    center = np.asarray(center, dtype=float)
+    axes = np.asarray(axes, dtype=float)
+    half_sizes = np.asarray(half_sizes, dtype=float)
+    patches: list[tuple[int, np.ndarray, np.ndarray]] = []
+
+    for axis_index in range(3):
+        other = [index for index in range(3) if index != axis_index]
+        axis_normal = axes[:, axis_index]
+        u_axis = axes[:, other[0]]
+        v_axis = axes[:, other[1]]
+        for sign in (-1.0, +1.0):
+            outward_normal = sign * axis_normal
+            face_center = center + sign * half_sizes[axis_index] * axis_normal
+            denominators = directions @ outward_normal
+            # Only rays entering this face contribute to its illuminated patch.
+            candidate = denominators < -_EPS
+            if not np.any(candidate):
+                continue
+            distances = np.full(len(origins), np.nan, dtype=float)
+            distances[candidate] = (
+                (face_center[None, :] - origins[candidate]) @ outward_normal
+            ) / denominators[candidate]
+            candidate &= np.isfinite(distances) & (distances >= -_EPS)
+            if np.count_nonzero(candidate) < 3:
+                continue
+            hits = origins[candidate] + np.maximum(distances[candidate], 0.0)[:, None] * directions[candidate]
+            relative = hits - center[None, :]
+            coordinates = np.column_stack((relative @ u_axis, relative @ v_axis))
+            hull = coordinates[_convex_hull_2d(coordinates)]
+            clipped = _clip_polygon_to_rectangle(
+                hull, half_sizes[other[0]], half_sizes[other[1]]
+            )
+            if len(clipped) < 3:
+                continue
+            polygon = (
+                center[None, :]
+                + clipped[:, 0, None] * u_axis[None, :]
+                + clipped[:, 1, None] * v_axis[None, :]
+                + sign * half_sizes[axis_index] * axis_normal[None, :]
+            )
+            face_id = axis_index * 2 + (1 if sign > 0.0 else 0)
+            patches.append((face_id, polygon, outward_normal.copy()))
+    return tuple(patches)
+
+
 @dataclass(frozen=True)
 class BeamBranchEnvelope:
     """One wavelength-resolved rectangular ray bundle."""
@@ -131,6 +244,7 @@ class BeamBranchEnvelope:
     specimen_entry_points: np.ndarray
     specimen_entry_polygon: np.ndarray
     specimen_entry_face: int | None
+    specimen_face_patches: tuple[tuple[int, np.ndarray, np.ndarray], ...]
     output_width_mm: float
     output_height_mm: float
     half_divergence_meridional_mrad: float
@@ -204,13 +318,14 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
         ), dtype=float)
 
         # Four spatial corners x four independent angular corners form the
-        # corners of the bounded 4-D phase-space hyperrectangle (16 edge rays).
+        # vertices of the bounded 4-D phase-space hyperrectangle. Their rays
+        # define both the free-beam envelope and the specimen-face footprints.
         sample_hits: list[np.ndarray] = []
         detector_hits: list[np.ndarray] = []
-        specimen_hits: list[np.ndarray] = []
-        specimen_faces: list[int] = []
         sample_edge_rays: list[np.ndarray] = []
         detector_edge_rays: list[np.ndarray] = []
+        phase_ray_origins: list[np.ndarray] = []
+        phase_ray_directions: list[np.ndarray] = []
         corner_signs = ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
         for corner_index, corner in enumerate(exit_corners):
             edge_sign_m, edge_sign_s = corner_signs[corner_index]
@@ -220,6 +335,8 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
                         k + sign_m * math.tan(b * divergence_m) * meridional
                         + sign_s * math.tan(divergence_s) * sagittal
                     )
+                    phase_ray_origins.append(np.asarray(corner, dtype=float))
+                    phase_ray_directions.append(ray_direction)
                     if ray_direction[0] <= _EPS:
                         continue
                     distance_to_sample = -float(corner[0]) / float(ray_direction[0])
@@ -239,39 +356,46 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
                             if is_edge_ray:
                                 detector_edge_rays.append(detector_hit)
 
-        # The 16 phase-space vertices are sufficient for the free-beam hull,
-        # but not for clipping against a finite specimen: all boundary rays can
-        # miss a small specimen even when the specimen lies wholly inside the
-        # illuminated cross-section. A modest 5x5 spatial sampling grid with
-        # the four angular-extreme combinations detects this case without
-        # polluting the exact free-beam contour with interior rays.
         specimen_half_sizes = np.asarray((
             0.5 * g.specimen_x_mm,
             0.5 * g.specimen_y_mm,
             0.5 * g.specimen_z_mm,
         ), dtype=float)
-        for profile_u_fraction in np.linspace(-1.0, 1.0, 5):
-            for profile_v_fraction in np.linspace(-1.0, 1.0, 5):
-                sample_origin = (
+        # The free-space outlines above use only phase-space corner rays.
+        # A specimen-face footprint is different: the sample clips the ray
+        # bundle, so its boundary can also contain intersections generated by
+        # clipping planes through the interior of the 4-D phase-space domain.
+        # Use a deterministic stratified phase-space lattice for that surface
+        # intersection only; this resolves such clipped boundaries without
+        # adding interior ray fans to the rendered optical envelope.
+        footprint_origins: list[np.ndarray] = []
+        footprint_directions: list[np.ndarray] = []
+        spatial_nodes = np.linspace(-1.0, 1.0, 7)
+        angular_nodes = np.linspace(-1.0, 1.0, 5)
+        for coordinate_u in spatial_nodes:
+            for coordinate_v in spatial_nodes:
+                origin = (
                     np.asarray(point, dtype=float)
-                    + profile_u_fraction * half_width * profile_u
-                    + profile_v_fraction * half_height * profile_v
+                    + coordinate_u * half_width * profile_u
+                    + coordinate_v * half_height * profile_v
                 )
-                for sign_m in (-1.0, 1.0):
-                    for sign_s in (-1.0, 1.0):
-                        sample_direction = _unit(
-                            k + sign_m * math.tan(b * divergence_m) * meridional
-                            + sign_s * math.tan(divergence_s) * sagittal
+                for angle_m in angular_nodes:
+                    for angle_s in angular_nodes:
+                        direction_sample = _unit(
+                            k + angle_m * math.tan(b * divergence_m) * meridional
+                            + angle_s * math.tan(divergence_s) * sagittal
                         )
-                        if sample_direction[0] <= _EPS:
-                            continue
-                        entry, face = _ray_box_entry(
-                            sample_origin, sample_direction, st.sample_center,
-                            st.sample_rotation, specimen_half_sizes,
-                        )
-                        if entry is not None:
-                            specimen_hits.append(entry)
-                            specimen_faces.append(face)
+                        footprint_origins.append(origin)
+                        footprint_directions.append(direction_sample)
+        specimen_face_patches = _specimen_face_footprints(
+            np.asarray(footprint_origins, dtype=float),
+            np.asarray(footprint_directions, dtype=float),
+            st.sample_center, st.sample_rotation, specimen_half_sizes,
+        )
+        specimen_points = (
+            np.vstack([patch[1] for patch in specimen_face_patches])
+            if specimen_face_patches else np.empty((0, 3), dtype=float)
+        )
 
         sample_points = np.asarray(sample_hits, dtype=float).reshape((-1, 3))
         sample_polygon = _hull_3d(sample_points, meridional, sagittal) if len(sample_points) else sample_points
@@ -281,22 +405,24 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
         else:
             detector_polygon = detector_points
 
-        specimen_points = np.asarray(specimen_hits, dtype=float).reshape((-1, 3))
         face_value: int | None = None
         specimen_polygon = np.empty((0, 3), dtype=float)
-        if len(specimen_points) >= 3:
-            unique_faces, counts = np.unique(np.asarray(specimen_faces, dtype=int), return_counts=True)
-            selected = int(np.argmax(counts))
-            if int(counts[selected]) >= 3:
-                face_value = int(unique_faces[selected])
-                if face_value // 2 == 0:
-                    u_axis, v_axis = st.sample_v_direction, st.sample_normal
-                elif face_value // 2 == 1:
-                    u_axis, v_axis = st.sample_u_direction, st.sample_normal
-                else:
-                    u_axis, v_axis = st.sample_u_direction, st.sample_v_direction
-                selected_points = specimen_points[np.asarray(specimen_faces) == face_value]
-                specimen_polygon = _hull_3d(selected_points, u_axis, v_axis)
+        if specimen_face_patches:
+            # Preserve the historical single-polygon fields as a compatibility
+            # view of the largest illuminated face. Rendering uses every face
+            # patch independently through ``specimen_face_patches``.
+            def patch_area(patch):
+                polygon = patch[1]
+                if len(polygon) < 3:
+                    return 0.0
+                area = 0.0
+                for first, second in zip(polygon, np.roll(polygon, -1, axis=0)):
+                    area += float(np.linalg.norm(np.cross(first - st.sample_center,
+                                                          second - st.sample_center)))
+                return 0.5 * area
+            selected_patch = max(specimen_face_patches, key=patch_area)
+            face_value = int(selected_patch[0])
+            specimen_polygon = np.asarray(selected_patch[1], dtype=float)
 
         centre_hit = None
         if detector is not None:
@@ -322,6 +448,7 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
             specimen_entry_points=specimen_points,
             specimen_entry_polygon=specimen_polygon,
             specimen_entry_face=face_value,
+            specimen_face_patches=specimen_face_patches,
             output_width_mm=output_width,
             output_height_mm=output_height,
             half_divergence_meridional_mrad=float(g.beam_meridional_half_divergence_mrad) * b,

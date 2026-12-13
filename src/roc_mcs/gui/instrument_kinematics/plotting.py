@@ -100,9 +100,49 @@ def _line2d(ax, points: np.ndarray, view: str, **kwargs) -> None:
     u, v = _project(points, view)
     ax.plot(u, v, **kwargs)
 
+def _projection_view_vector(view: str) -> np.ndarray:
+    """Unit direction from a projected object toward the orthographic viewer."""
+    vectors = {
+        "side": np.array((0.0, -1.0, 0.0)),  # camera on the −Y side, looking along +Y
+        "end": np.array((-1.0, 0.0, 0.0)),   # camera upstream, looking along +X
+        "plan": np.array((0.0, 0.0, 1.0)),   # camera above the tabletop
+    }
+    try:
+        return vectors[view]
+    except KeyError as exc:
+        raise ValueError(f"Неизвестный ортографический вид: {view}") from exc
+
+
+def _visible_box_faces(vertices: np.ndarray, view: str) -> tuple[tuple[int, ...], ...]:
+    """Return outward-facing box facets for a true orthographic projection."""
+    box = np.asarray(vertices, dtype=float)
+    center = np.mean(box, axis=0)
+    viewer = _projection_view_vector(view)
+    visible = []
+    for face in BOX_FACES:
+        points = box[list(face)]
+        normal = np.cross(points[1] - points[0], points[2] - points[0])
+        norm = float(np.linalg.norm(normal))
+        if norm <= 1e-12:
+            continue
+        normal /= norm
+        if float(np.dot(normal, np.mean(points, axis=0) - center)) < 0.0:
+            normal = -normal
+        if float(np.dot(normal, viewer)) > 1e-9:
+            visible.append(face)
+    return tuple(visible)
+
+
 def _draw_box_edges_2d(ax, vertices: np.ndarray, view: str, **kwargs) -> None:
-    for i, j in BOX_EDGES:
+    """Draw only edges belonging to visible facets; never expose hidden back edges."""
+    edges = set()
+    for face in _visible_box_faces(vertices, view):
+        for index in range(len(face)):
+            a, b = face[index], face[(index + 1) % len(face)]
+            edges.add((min(a, b), max(a, b)))
+    for i, j in sorted(edges):
         _line2d(ax, np.vstack((vertices[i], vertices[j])), view, **kwargs)
+
 
 def _draw_box_fill_2d(ax, vertices: np.ndarray, view: str, facecolor: str,
                       edgecolor: str, alpha: float = 0.26) -> None:
@@ -110,7 +150,7 @@ def _draw_box_fill_2d(ax, vertices: np.ndarray, view: str, facecolor: str,
     from matplotlib.colors import to_rgba
 
     projected_faces = []
-    for face in BOX_FACES:
+    for face in _visible_box_faces(vertices, view):
         u, v = _project(vertices[list(face)], view)
         poly = np.column_stack((u, v))
         edge1 = poly[1] - poly[0]
@@ -326,13 +366,21 @@ def _add_projected_beam_polygon(ax, points: np.ndarray, view: str, color: str,
 
 
 def _draw_beam_envelope_2d(ax, envelope: BeamEnvelope | None, view: str, *, style=None) -> None:
-    """Render wavelength-specific beam volumes and their sample/detector traces."""
+    """Render free-space envelopes first and visible specimen decals last.
+
+    A projected orthographic view has no per-pixel depth buffer. Therefore
+    only the specimen face directed toward that view's camera receives a
+    footprint; rear-face polygons are not allowed to overlay the visible face.
+    The two wavelength footprints are rendered in a separate final pass so
+    one branch's free-space fill cannot paint over the other's sample patch.
+    """
     if envelope is None:
         return
     style = style or _PLOT_THEMES["light"]
     colors = (style["beam"], style["kalpha2"])
+
+    # Pass 1: free-space and reference-plane geometry for both wavelengths.
     for branch, color in zip(envelope.branches, colors):
-        # Four side faces between the post-crystal section and the sample plane.
         if len(branch.sample_edge_rays) == 4:
             for i in range(4):
                 j = (i + 1) % 4
@@ -341,13 +389,9 @@ def _draw_beam_envelope_2d(ax, envelope: BeamEnvelope | None, view: str, *, styl
                 _add_projected_beam_polygon(ax, face, view, color,
                                             alpha=0.045, linewidth=0.45, zorder=14)
         _add_projected_beam_polygon(ax, branch.sample_plane_polygon, view, color,
-                                    alpha=0.13, linewidth=0.8, zorder=16)
-        _add_projected_beam_polygon(ax, branch.specimen_entry_polygon, view, color,
-                                    alpha=0.30, linewidth=0.9, zorder=21)
+                                    alpha=0.12, linewidth=0.75, zorder=16)
         _add_projected_beam_polygon(ax, branch.detector_polygon, view, color,
-                                    alpha=0.10, linewidth=0.8, linestyle="--", zorder=18)
-        # The crystal-exit and sample-plane contours remain crisp; interior
-        # rays are deliberately omitted to avoid a visually noisy ray fan.
+                                    alpha=0.09, linewidth=0.75, linestyle="--", zorder=18)
         _line2d(ax, np.vstack((branch.exit_corners, branch.exit_corners[0])), view,
                 color=color, lw=0.75, alpha=0.92, zorder=17)
         if len(branch.sample_plane_polygon) >= 3:
@@ -358,6 +402,15 @@ def _draw_beam_envelope_2d(ax, envelope: BeamEnvelope | None, view: str, *, styl
             _line2d(ax, np.vstack((branch.detector_polygon,
                                    branch.detector_polygon[0])), view,
                     color=color, lw=0.75, ls="--", zorder=18)
+
+    # Pass 2: only the face that is actually visible in this projection.
+    viewer = _projection_view_vector(view)
+    for branch, color in zip(envelope.branches, colors):
+        for _face_id, face_polygon, outward_normal in branch.specimen_face_patches:
+            if float(np.dot(outward_normal, viewer)) <= 1.0e-9:
+                continue
+            _add_projected_beam_polygon(ax, face_polygon, view, color,
+                                        alpha=0.22, linewidth=0.80, zorder=20)
 
 
 def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope | None,
@@ -422,7 +475,12 @@ def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope |
 
 
 def _draw_beam_envelope_3d(ax, envelope: BeamEnvelope | None, *, style=None) -> None:
-    """Draw restrained translucent beam volumes in the laboratory 3-D view."""
+    """Draw free-space beam volumes behind opaque mechanical solids.
+
+    The sample-entry patches are intentionally not drawn here; they are added
+    as face decals to the single depth-sorted mechanical mesh. This prevents
+    the beam fill from appearing through the specimen or the support table.
+    """
     if envelope is None:
         return
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -439,32 +497,26 @@ def _draw_beam_envelope_3d(ax, envelope: BeamEnvelope | None, *, style=None) -> 
                                          branch.sample_edge_rays[j], branch.sample_edge_rays[i])))
         if len(branch.detector_polygon) >= 3:
             faces.append(branch.detector_polygon)
-        if len(branch.specimen_entry_polygon) >= 3:
-            faces.append(branch.specimen_entry_polygon)
         if faces:
             collection = Poly3DCollection(
                 faces, facecolors=color, edgecolors=color,
-                linewidths=0.48, alpha=0.085, zsort="average",
+                linewidths=0.42, alpha=0.075, zsort="average",
             )
+            collection.set_zorder(1.0)
             ax.add_collection3d(collection)
         if len(branch.sample_edge_rays) == 4:
             for start, end in zip(branch.exit_corners, branch.sample_edge_rays):
-                ax.plot((start[0], end[0]), (start[1], end[1]), (start[2], end[2]),
-                        color=color, lw=0.52, alpha=0.55)
+                line, = ax.plot((start[0], end[0]), (start[1], end[1]), (start[2], end[2]),
+                                color=color, lw=0.45, alpha=0.52, zorder=1.1)
         for polygon, linestyle, linewidth in (
-            (branch.exit_corners, "-", 0.75),
-            (branch.sample_plane_polygon, "-", 0.85),
-            (branch.detector_polygon, "--", 0.75),
-            (branch.specimen_entry_polygon, "-", 0.9),
+            (branch.exit_corners, "-", 0.65),
+            (branch.sample_plane_polygon, "-", 0.72),
+            (branch.detector_polygon, "--", 0.65),
         ):
             if len(polygon) >= 3:
                 closed = np.vstack((polygon, polygon[0]))
                 ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
-                        color=color, lw=linewidth, ls=linestyle, alpha=0.95)
-        if len(branch.specimen_entry_points) and len(branch.specimen_entry_polygon) < 3:
-            points = branch.specimen_entry_points
-            ax.scatter(points[:, 0], points[:, 1], points[:, 2],
-                       s=5, color=color, depthshade=False, alpha=0.8)
+                        color=color, lw=linewidth, ls=linestyle, alpha=0.9, zorder=1.2)
 
 
 def _draw_silicon_monochromator_2d(ax, g: InstrumentGeometry, trace, view: str, *, style=None) -> None:
@@ -595,7 +647,7 @@ def _draw_silicon_monochromator_3d(ax, trace, *, style=None) -> None:
     if trace is None:
         return
     style = style or _PLOT_THEMES["light"]
-    _draw_prism_3d(ax, trace.crystal_vertices, style["mono"], 0.54,
+    _draw_prism_3d(ax, trace.crystal_vertices, style["mono"], 1.0,
                    style["mono_plane"], 0.65)
     paths = (
         (trace.source_point, trace.reflection_point_kalpha1, style["beam"], (0, (4, 2)), 0.95,
@@ -961,6 +1013,165 @@ def _draw_detector_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 
 
 
+def _draw_mechanical_solid_mesh_3d(
+    ax, g: InstrumentGeometry, table: np.ndarray, specimen: np.ndarray, *,
+    detector=None, envelope: BeamEnvelope | None = None, style=None,
+) -> None:
+    """Render all principal opaque instrument solids in one depth-sorted mesh.
+
+    ``mplot3d`` painter-sorts separate Poly3DCollections as separate artists.
+    A transparent table collection and a transparent specimen collection can
+    therefore be painted in the wrong relative order, exposing rear faces.
+    Combining the physical faces in one collection makes mplot3d sort the
+    individual polygons together. Opaque support parts then occlude rear parts
+    according to their projected depth instead of relying on call order.
+    """
+    from matplotlib.colors import to_rgba
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    style = style or _PLOT_THEMES["light"]
+    polygons: list[np.ndarray] = []
+    facecolors: list[tuple[float, float, float, float]] = []
+    edgecolors: list[str] = []
+    linewidths: list[float] = []
+
+    def add_face(points, color, alpha=1.0, linewidth=0.42, edge=None):
+        poly = np.asarray(points, dtype=float)
+        if poly.ndim != 2 or poly.shape[1] != 3 or len(poly) < 3:
+            return
+        polygons.append(poly)
+        facecolors.append(to_rgba(color, alpha))
+        edgecolors.append(edge or style["text"])
+        linewidths.append(float(linewidth))
+
+    def add_box(vertices, color, alpha=1.0, *, skip_faces=(), linewidth=0.48, edge=None):
+        box = np.asarray(vertices, dtype=float)
+        for face_index, face in enumerate(BOX_FACES):
+            if face_index in skip_faces:
+                continue
+            add_face(box[list(face)], color, alpha, linewidth, edge)
+
+    # Receiving ring: each quadrilateral is a physical surface facet; opaque
+    # faces remove the false see-through appearance of the ring/table stack.
+    q = nominal_points(g)
+    ring_u, ring_v = q["psi_axis_direction"], q["table_width_axis"]
+    ring_center = q["ring_center"]
+    theta = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+    outer = float(g.ring_radius_mm)
+    inner = outer - float(g.ring_radial_width_mm)
+    half_t = 0.5 * float(g.ring_axial_thickness_mm)
+    for radius in (outer, inner):
+        for index, angle in enumerate(theta):
+            next_angle = theta[(index + 1) % len(theta)]
+            def ring_point(a, axial):
+                return ring_center + axial * ring_u + radius * (math.cos(a) * _Z + math.sin(a) * ring_v)
+            face = np.asarray((ring_point(angle, -half_t), ring_point(next_angle, -half_t),
+                               ring_point(next_angle, half_t), ring_point(angle, half_t)))
+            add_face(transform_points(face, g), style["ring_face"], 1.0, 0.20, style["ring_edge"])
+    for axial in (-half_t, half_t):
+        for index, angle in enumerate(theta):
+            next_angle = theta[(index + 1) % len(theta)]
+            def annulus_point(a, radius):
+                return ring_center + axial * ring_u + radius * (math.cos(a) * _Z + math.sin(a) * ring_v)
+            face = np.asarray((annulus_point(angle, inner), annulus_point(next_angle, inner),
+                               annulus_point(next_angle, outer), annulus_point(angle, outer)))
+            add_face(transform_points(face, g), style["ring_face"], 1.0, 0.20, style["ring_edge"])
+
+    # Detector scale cylinder. Keep both end caps; the common collection
+    # handles their mutual occlusion with the table instead of drawing order.
+    if detector is not None:
+        d = detector
+        theta_d = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
+        c = d.axis_point
+        r = d.scale_radius_mm
+        z0, z1 = d.scale_bottom_z_mm, d.scale_top_z_mm
+        lo = np.column_stack((c[0] + r * np.cos(theta_d),
+                              c[1] + r * np.sin(theta_d), np.full_like(theta_d, z0)))
+        hi = np.column_stack((c[0] + r * np.cos(theta_d),
+                              c[1] + r * np.sin(theta_d), np.full_like(theta_d, z1)))
+        for index in range(len(theta_d)):
+            next_index = (index + 1) % len(theta_d)
+            add_face((lo[index], lo[next_index], hi[next_index], hi[index]),
+                     style["detector_scale"], 1.0, 0.18, style["detector_metal"])
+        add_face(hi, style["detector_face"], 1.0, 0.25, style["detector_metal"])
+        add_face(lo[::-1], style["detector_scale"], 1.0, 0.18, style["detector_metal"])
+
+    # sample_vertices stores its four lower vertices first, so BOX_FACES[0]
+    # is exactly the underside (−n) in the domain topology. It is coplanar
+    # with the tabletop and omitted to avoid z-fighting; no side wall is dropped.
+    add_box(table, style["table"], 1.0, linewidth=0.55)
+    add_box(specimen, style["sample"], 1.0, skip_faces=(0,), linewidth=0.65)
+
+    # Add the detector support/body faces to this same painter-sorted mesh.
+    screw_points = np.empty((0, 3), dtype=float)
+    if detector is not None:
+        d = detector
+        add_box(d.scale_mount_vertices, style["detector_metal"], 1.0, linewidth=0.42)
+        add_box(d.horizontal_arm_vertices, style["detector_metal"], 1.0, linewidth=0.42)
+        add_box(d.vertical_arm_vertices, style["detector_metal"], 1.0, linewidth=0.42)
+        add_box(d.elbow_vertices, style["detector_metal"], 1.0, linewidth=0.42)
+        add_box(d.mount_plate_vertices, style["detector_metal"], 1.0, linewidth=0.42)
+        # Omit the body front face; four opaque rails form a real aperture.
+        add_box(d.body_vertices, style["detector_body"], 1.0, skip_faces=(0,), linewidth=0.58)
+        for face in _detector_front_panel_frame_faces(d):
+            add_face(face, style["detector_face"], 1.0, 0.50)
+        add_face(d.service_panel_corners, style["detector_body"], 1.0, 0.45)
+        frame = np.asarray(d.window_frame_corners, dtype=float)
+        active = np.asarray(d.active_area_corners, dtype=float)
+        for index in range(4):
+            next_index = (index + 1) % 4
+            add_face((frame[index], frame[next_index], active[next_index], active[index]),
+                     style["detector_metal"], 1.0, 0.32)
+        # The CdTe volume is translucent only inside the recessed aperture;
+        # its active entrance plane is opaque and remains a separately sorted face.
+        add_box(d.sensor_volume_vertices, style["detector_glass"], 0.56, linewidth=0.30)
+        add_face(active, style["detector_glass"], 1.0, 0.70, style["detector_window"])
+        for connector in d.connector_vertices:
+            add_box(connector, style["detector_metal"], 1.0, linewidth=0.38)
+        half_y = 0.5 * float(g.detector_body_width_mm) - 6.0
+        half_z = 0.5 * float(g.detector_body_height_mm) - 6.0
+        screw_points = np.asarray([
+            d.front_panel_center + sy * half_y * d.tangent + sz * half_z * _Z
+            for sy in (-1, 1) for sz in (-1, 1)
+        ], dtype=float)
+
+    # The incidence patch is a surface decal. A 0.05 mm graphics-only normal
+    # offset prevents z-fighting with the specimen face; model coordinates and
+    # ray intersections remain unchanged. All faces are sorted in this mesh.
+    if envelope is not None:
+        decal_offset_mm = 0.05
+        for branch, color in zip(envelope.branches, (style["beam"], style["kalpha2"])):
+            for _face_id, polygon, outward_normal in branch.specimen_face_patches:
+                decal = np.asarray(polygon, dtype=float) + decal_offset_mm * np.asarray(outward_normal, dtype=float)
+                add_face(decal, color, 0.34, 0.75, color)
+
+    if polygons:
+        collection = Poly3DCollection(
+            polygons, facecolors=facecolors, edgecolors=edgecolors,
+            linewidths=linewidths, zsort="average", antialiaseds=True,
+        )
+        collection.set_zorder(4.0)
+        ax.add_collection3d(collection)
+    if len(screw_points):
+        ax.scatter(screw_points[:, 0], screw_points[:, 1], screw_points[:, 2],
+                   s=8, c=style["detector_metal"], edgecolors=style["text"],
+                   linewidths=0.35, depthshade=False, zorder=9.0)
+    if detector is not None:
+        # Engraved graduations lie on the upper rim of the scale and are drawn
+        # after the solid mesh as fine mechanical markings, not as surfaces.
+        d = detector
+        c, r, z1 = d.axis_point, d.scale_radius_mm, d.scale_top_z_mm + 0.02
+        for degree in range(0, 360, 5):
+            angle = math.radians(degree)
+            length = 0.11 * r if degree % 15 == 0 else 0.055 * r
+            p0 = c + np.asarray(((r - length) * math.cos(angle),
+                                 (r - length) * math.sin(angle), z1 - c[2]))
+            p1 = c + np.asarray((r * math.cos(angle), r * math.sin(angle), z1 - c[2]))
+            ax.plot((p0[0], p1[0]), (p0[1], p1[1]), (p0[2], p1[2]),
+                    color=style["text"], lw=0.55 if degree % 15 == 0 else 0.30,
+                    alpha=0.88, zorder=9.2)
+
+
 def _psi_sample_locus(g: InstrumentGeometry, samples: int = 181) -> np.ndarray:
     """LAB locus of the actual specimen centre while only psi is swept.
 
@@ -1055,6 +1266,9 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     ring_pts = np.vstack(ring_paths_now)
 
     ax.set_facecolor(style["canvas"])
+    # Explicit painter layers are used for non-solid annotations. Main physical
+    # surfaces are depth-sorted together in _draw_mechanical_solid_mesh_3d.
+    ax.computed_zorder = False
     _draw_housing_3d(ax, g, style=style)
     # The dashed orbit is the trace of the actual specimen centre while psi
     # changes and beta_psi / omega are held fixed. It is not a physical linkage.
@@ -1066,10 +1280,6 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     ax.scatter([psi_reference[0]], [psi_reference[1]], [psi_reference[2]],
                s=18, facecolors=style["canvas"], edgecolors=style["psi"], linewidths=0.9,
                depthshade=False, zorder=11)
-    _draw_ring_3d(ax, g, style=style)
-    _draw_detector_3d(ax, g, style=style)
-    _draw_prism_3d(ax, table, style["table"], 0.48, style["text"], 0.45)
-    _draw_prism_3d(ax, specimen, style["sample"], 0.78, style["text"], 0.65)
 
     # The arm reference line is shown explicitly: this is the horizontal invariant.
     endpoints = arm_endpoints(g)
@@ -1108,10 +1318,19 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     if monochromator_trace is None:
         beam_start = np.array((-beam_span, 0.0, beam_point[2]), dtype=float)
         ax.quiver(*beam_start, beam_span, 0.0, 0.0,
-                  color=style["beam"], linewidth=1.05, arrow_length_ratio=0.075, label=r"$\vec{k}_i$")
+                  color=style["beam"], linewidth=1.05, arrow_length_ratio=0.075, label=r"$\vec{k}_i$", zorder=1.3)
     else:
         _draw_silicon_monochromator_3d(ax, monochromator_trace, style=style)
         _draw_beam_envelope_3d(ax, beam_envelope, style=style)
+
+    # One common polygon collection sorts the tabletop, specimen, ring,
+    # detector scale and detector housing faces against one another. The beam
+    # volume has already been drawn behind this opaque assembly.
+    detector_data = _detector_geometry(g)
+    _draw_mechanical_solid_mesh_3d(
+        ax, g, table, specimen, detector=detector_data,
+        envelope=beam_envelope, style=style,
+    )
 
     # No 3-D bar, hook or pivot is drawn between the nominal table reference
     # and the translated specimen. The specimen is supported by the table face;

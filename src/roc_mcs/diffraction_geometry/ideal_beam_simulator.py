@@ -27,6 +27,7 @@ _ROTATION_ORDER = Literal["omega_outer", "azimuth_outer"]
 FINITE_THICKNESS_QUADRATURE_ORDER = 7
 _AXIS_FRAME = Literal["lab", "stage", "sample"]
 _ARCSEC_PER_RAD = 180.0 * 3600.0 / math.pi
+_ARCSEC_PER_MRAD = _ARCSEC_PER_RAD / 1000.0
 _TOL = 1.0e-12
 
 
@@ -96,6 +97,14 @@ class BeamParameters:
     # rho_y_alpha_h = corr(y0, alpha_h), rho_z_alpha_v = corr(z0, alpha_v).
     rho_y_alpha_h: float = 0.0
     rho_z_alpha_v: float = 0.0
+    # Optional top-hat beam model. Legacy Gaussian fields above remain intact
+    # so switching models never overwrites the user's Gaussian configuration.
+    beam_model: Literal["gaussian", "wide_rectangular"] = "gaussian"
+    wide_width_mm: float = 8.25
+    wide_height_mm: float = 14.08
+    wide_half_divergence_h_mrad: float = 0.0
+    wide_half_divergence_v_mrad: float = 0.0
+    wide_profile_azimuth_deg: float = 0.0
 
     def validate(self) -> None:
         values = (
@@ -109,13 +118,26 @@ class BeamParameters:
             raise ValueError("Параметры пучка должны быть конечными и неотрицательными")
         if self.source_distance_mm <= 0.0:
             raise ValueError("Расстояние входной опорной плоскости должно быть положительным")
+        if self.beam_model not in {"gaussian", "wide_rectangular"}:
+            raise ValueError("Модель пучка должна быть gaussian или wide_rectangular")
+        wide_values = (
+            self.wide_width_mm, self.wide_height_mm,
+            self.wide_half_divergence_h_mrad, self.wide_half_divergence_v_mrad,
+            self.wide_profile_azimuth_deg,
+        )
+        if not all(math.isfinite(float(v)) for v in wide_values):
+            raise ValueError("Параметры широкого пучка должны быть конечными")
+        if self.wide_width_mm <= 0.0 or self.wide_height_mm <= 0.0:
+            raise ValueError("Ширина и высота широкого пучка должны быть положительными")
+        if self.wide_half_divergence_h_mrad < 0.0 or self.wide_half_divergence_v_mrad < 0.0:
+            raise ValueError("Полурасходимости широкого пучка должны быть неотрицательными")
         for name, rho in (
             ("rho_y_alpha_h", self.rho_y_alpha_h),
             ("rho_z_alpha_v", self.rho_z_alpha_v),
         ):
             if not math.isfinite(float(rho)) or not -1.0 <= float(rho) <= 1.0:
                 raise ValueError(f"{name} должен лежать в диапазоне [-1, 1]")
-            if float(rho) != 0.0:
+            if float(rho) != 0.0 and self.beam_model == "gaussian":
                 if self.angular_profile != "gaussian" or self.spatial_profile != "gaussian":
                     raise ValueError("Ненулевая фазовая корреляция реализована только для Gaussian-профилей")
                 if name == "rho_y_alpha_h" and (self.divergence_h_fwhm_arcsec <= 0.0 or self.width_fwhm_mm <= 0.0):
@@ -397,6 +419,39 @@ def _make_initial_orientation(
     return _frame_from_correspondence(g_cr, roll_ref_cr, qhat_lab, roll_ref_lab)
 
 
+def _effective_beam_sampling(beam: BeamParameters):
+    """Resolve the selected UI beam model to one phase-space distribution.
+
+    The wide model is a uniform rectangular top-hat at x=-L with independent
+    uniform angular half-ranges. The azimuth rotates both transverse position
+    and transverse slope coordinates about the incident +X axis. Gaussian mode
+    returns the legacy values unchanged (including its original correlations).
+    """
+    if beam.beam_model == "gaussian":
+        return (
+            float(beam.divergence_h_fwhm_arcsec),
+            float(beam.divergence_v_fwhm_arcsec),
+            float(beam.width_fwhm_mm),
+            float(beam.height_fwhm_mm),
+            beam.angular_profile,
+            beam.spatial_profile,
+            float(beam.rho_y_alpha_h),
+            float(beam.rho_z_alpha_v),
+            0.0,
+        )
+    return (
+        2.0 * float(beam.wide_half_divergence_h_mrad) * _ARCSEC_PER_MRAD,
+        2.0 * float(beam.wide_half_divergence_v_mrad) * _ARCSEC_PER_MRAD,
+        float(beam.wide_width_mm),
+        float(beam.wide_height_mm),
+        "uniform",
+        "uniform",
+        0.0,
+        0.0,
+        math.radians(float(beam.wide_profile_azimuth_deg)),
+    )
+
+
 def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return incident directions, upstream origins and normalized ray weights.
 
@@ -405,6 +460,9 @@ def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np
     input phase space. Both are deterministic and preserve the requested beam
     probability distribution; they have different convergence/error behaviour.
     """
+    (div_h, div_v, width, height, angular_profile, spatial_profile,
+     rho_y_alpha_h, rho_z_alpha_v, profile_azimuth) = _effective_beam_sampling(beam)
+    cos_phi, sin_phi = math.cos(profile_azimuth), math.sin(profile_azimuth)
     if beam.sampling_method == "sobol_qmc":
         try:
             from scipy.special import ndtri
@@ -429,65 +487,70 @@ def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np
         # Sobol coordinates are ordered (y0, z0, alpha_h, alpha_v). For a
         # correlated Gaussian pair, transform independent normal coordinates
         # with the exact Cholesky factor of its 2x2 covariance matrix.
-        if beam.spatial_profile == "gaussian":
+        if spatial_profile == "gaussian":
             z_y = ndtri(np.clip(uv[:, 0], eps, 1.0 - eps))
             z_z = ndtri(np.clip(uv[:, 1], eps, 1.0 - eps))
         else:
             z_y = z_z = None
-        y = marginal(uv[:, 0], beam.width_fwhm_mm, beam.spatial_profile)
-        z = marginal(uv[:, 1], beam.height_fwhm_mm, beam.spatial_profile)
-        if beam.rho_y_alpha_h != 0.0:
+        y = marginal(uv[:, 0], width, spatial_profile)
+        z = marginal(uv[:, 1], height, spatial_profile)
+        if rho_y_alpha_h != 0.0:
             z_alpha_h = ndtri(np.clip(uv[:, 2], eps, 1.0 - eps))
-            sigma_alpha_h = beam.divergence_h_fwhm_arcsec / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+            sigma_alpha_h = div_h / (2.0 * math.sqrt(2.0 * math.log(2.0)))
             alpha_h = sigma_alpha_h * (
-                beam.rho_y_alpha_h * z_y
-                + math.sqrt(max(0.0, 1.0 - beam.rho_y_alpha_h ** 2)) * z_alpha_h
+                rho_y_alpha_h * z_y
+                + math.sqrt(max(0.0, 1.0 - rho_y_alpha_h ** 2)) * z_alpha_h
             )
         else:
-            alpha_h = marginal(uv[:, 2], beam.divergence_h_fwhm_arcsec, beam.angular_profile)
-        if beam.rho_z_alpha_v != 0.0:
+            alpha_h = marginal(uv[:, 2], div_h, angular_profile)
+        if rho_z_alpha_v != 0.0:
             z_alpha_v = ndtri(np.clip(uv[:, 3], eps, 1.0 - eps))
-            sigma_alpha_v = beam.divergence_v_fwhm_arcsec / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+            sigma_alpha_v = div_v / (2.0 * math.sqrt(2.0 * math.log(2.0)))
             alpha_v = sigma_alpha_v * (
-                beam.rho_z_alpha_v * z_z
-                + math.sqrt(max(0.0, 1.0 - beam.rho_z_alpha_v ** 2)) * z_alpha_v
+                rho_z_alpha_v * z_z
+                + math.sqrt(max(0.0, 1.0 - rho_z_alpha_v ** 2)) * z_alpha_v
             )
         else:
-            alpha_v = marginal(uv[:, 3], beam.divergence_v_fwhm_arcsec, beam.angular_profile)
+            alpha_v = marginal(uv[:, 3], div_v, angular_profile)
 
-        tan_h = np.tan(np.deg2rad(alpha_h / 3600.0))
-        tan_v = np.tan(np.deg2rad(alpha_v / 3600.0))
+        # Rotate the transverse rectangular phase-space frame about +X.
+        y_rot = cos_phi * y - sin_phi * z
+        z_rot = sin_phi * y + cos_phi * z
+        tan_h_local = np.tan(np.deg2rad(alpha_h / 3600.0))
+        tan_v_local = np.tan(np.deg2rad(alpha_v / 3600.0))
+        tan_h = cos_phi * tan_h_local - sin_phi * tan_v_local
+        tan_v = sin_phi * tan_h_local + cos_phi * tan_v_local
         directions = np.column_stack((np.ones_like(tan_h), tan_h, tan_v))
         directions /= np.linalg.norm(directions, axis=1)[:, None]
         origins = np.column_stack((
-            np.full(len(uv), -beam.source_distance_mm, dtype=np.float64), y, z,
+            np.full(len(uv), -beam.source_distance_mm, dtype=np.float64), y_rot, z_rot,
         ))
         weights = np.full(len(uv), 1.0 / len(uv), dtype=np.float64)
         return directions, origins, weights
 
-    ah, wh = _quadrature_1d(beam.angular_order, beam.divergence_h_fwhm_arcsec, beam.angular_profile)
-    av, wv = _quadrature_1d(beam.angular_order, beam.divergence_v_fwhm_arcsec, beam.angular_profile)
-    py, wy = _quadrature_1d(beam.spatial_order, beam.width_fwhm_mm, beam.spatial_profile)
-    pz, wz = _quadrature_1d(beam.spatial_order, beam.height_fwhm_mm, beam.spatial_profile)
+    ah, wh = _quadrature_1d(beam.angular_order, div_h, angular_profile)
+    av, wv = _quadrature_1d(beam.angular_order, div_v, angular_profile)
+    py, wy = _quadrature_1d(beam.spatial_order, width, spatial_profile)
+    pz, wz = _quadrature_1d(beam.spatial_order, height, spatial_profile)
 
-    if beam.rho_y_alpha_h != 0.0:
-        sigma_y = beam.width_fwhm_mm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-        sigma_ah = beam.divergence_h_fwhm_arcsec / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+    if rho_y_alpha_h != 0.0:
+        sigma_y = width / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+        sigma_ah = div_h / (2.0 * math.sqrt(2.0 * math.log(2.0)))
         z_y = py / sigma_y
         z_ah = ah / sigma_ah
-        rho = float(beam.rho_y_alpha_h)
+        rho = float(rho_y_alpha_h)
         ah_by_y = sigma_ah * (
             rho * z_y[:, None] + math.sqrt(max(0.0, 1.0 - rho * rho)) * z_ah[None, :]
         )
     else:
         ah_by_y = np.broadcast_to(ah[None, :], (len(py), len(ah)))
 
-    if beam.rho_z_alpha_v != 0.0:
-        sigma_z = beam.height_fwhm_mm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
-        sigma_av = beam.divergence_v_fwhm_arcsec / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+    if rho_z_alpha_v != 0.0:
+        sigma_z = height / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+        sigma_av = div_v / (2.0 * math.sqrt(2.0 * math.log(2.0)))
         z_z = pz / sigma_z
         z_av = av / sigma_av
-        rho = float(beam.rho_z_alpha_v)
+        rho = float(rho_z_alpha_v)
         av_by_z = sigma_av * (
             rho * z_z[:, None] + math.sqrt(max(0.0, 1.0 - rho * rho)) * z_av[None, :]
         )
@@ -502,14 +565,19 @@ def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np
         ah_by_y[:, None, :, None],
         av_by_z[None, :, None, :],
     )
-    tan_h = np.tan(np.deg2rad(ah_grid.ravel() / 3600.0))
-    tan_v = np.tan(np.deg2rad(av_grid.ravel() / 3600.0))
+    # Rotate the transverse rectangular phase-space frame about +X.
+    y_rot = cos_phi * y_grid - sin_phi * z_grid
+    z_rot = sin_phi * y_grid + cos_phi * z_grid
+    tan_h_local = np.tan(np.deg2rad(ah_grid.ravel() / 3600.0))
+    tan_v_local = np.tan(np.deg2rad(av_grid.ravel() / 3600.0))
+    tan_h = cos_phi * tan_h_local - sin_phi * tan_v_local
+    tan_v = sin_phi * tan_h_local + cos_phi * tan_v_local
     directions = np.column_stack((np.ones_like(tan_h), tan_h, tan_v))
     directions /= np.linalg.norm(directions, axis=1)[:, None]
     origins = np.column_stack((
         np.full(y_grid.size, -beam.source_distance_mm, dtype=np.float64),
-        y_grid.ravel(),
-        z_grid.ravel(),
+        y_rot.ravel(),
+        z_rot.ravel(),
     ))
     weights = (
         wy[:, None, None, None]

@@ -363,3 +363,99 @@ def test_monochromator_roll_is_visible_as_horizontal_dispersion_in_plan_and_end_
     assert "ΔZ=+0.000" in end_text or "ΔZ=-0.000" in end_text
     end.canvas.draw()
     end.clear()
+
+
+def test_orthographic_box_fills_and_edges_use_only_camera_visible_faces():
+    import numpy as np
+    from roc_mcs.gui.instrument_kinematics.plotting import (
+        _projection_view_vector, _visible_box_faces,
+    )
+    from roc_mcs.diffraction_geometry.instrument_kinematics import sample_vertices, transform_points
+
+    box = transform_points(sample_vertices(InstrumentGeometry()), InstrumentGeometry())
+    for view in ("side", "end", "plan"):
+        viewer = _projection_view_vector(view)
+        visible = _visible_box_faces(box, view)
+        assert visible
+        for face in visible:
+            points = box[list(face)]
+            normal = np.cross(points[1] - points[0], points[2] - points[0])
+            normal /= np.linalg.norm(normal)
+            if np.dot(normal, points.mean(axis=0) - box.mean(axis=0)) < 0:
+                normal = -normal
+            assert float(np.dot(normal, viewer)) > 0.0
+        assert len(visible) == 1  # Axis-aligned sample: one front face per orthographic view.
+
+
+def test_combined_mechanical_mesh_keeps_table_and_specimen_opaque_and_omits_only_contact_face(monkeypatch):
+    import numpy as np
+    import mpl_toolkits.mplot3d.art3d as art3d
+    from roc_mcs.diffraction_geometry.instrument_kinematics import sample_vertices, table_vertices, transform_points
+    from roc_mcs.gui.instrument_kinematics.plotting import (
+        BOX_FACES, _draw_mechanical_solid_mesh_3d,
+    )
+
+    captured = {}
+
+    class CaptureCollection:
+        def __init__(self, polygons, **kwargs):
+            captured["polygons"] = [np.asarray(polygon, dtype=float) for polygon in polygons]
+            captured["kwargs"] = kwargs
+        def set_zorder(self, value):
+            captured["zorder"] = value
+
+    class CaptureAxes:
+        def add_collection3d(self, collection):
+            captured["collection"] = collection
+
+    monkeypatch.setattr(art3d, "Poly3DCollection", CaptureCollection)
+    geometry = InstrumentGeometry()
+    sample = transform_points(sample_vertices(geometry), geometry)
+    table = transform_points(table_vertices(geometry), geometry)
+    _draw_mechanical_solid_mesh_3d(CaptureAxes(), geometry, table, sample)
+
+    polygons = captured["polygons"]
+    # sample_vertices stores its four lower vertices first: face 0 is the
+    # −n underside, coincident with the table top.
+    underside = sample[list(BOX_FACES[0])]
+    assert not any(np.allclose(poly, underside) for poly in polygons)
+    # The other five specimen faces are present; no lateral wall is discarded.
+    for face_index in (1, 2, 3, 4, 5):
+        expected = sample[list(BOX_FACES[face_index])]
+        assert any(np.allclose(poly, expected) for poly in polygons)
+    # All physical surfaces are opaque; there is no alpha-through tabletop/sample mesh.
+    colors = captured["kwargs"]["facecolors"]
+    assert all(float(color[3]) == pytest.approx(1.0) for color in colors)
+
+
+def test_detector_scale_and_table_are_built_in_the_same_physical_depth_mesh(monkeypatch):
+    import mpl_toolkits.mplot3d.art3d as art3d
+    from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
+    from roc_mcs.gui.instrument_kinematics.plotting import _draw_mechanical_solid_mesh_3d
+    captured = {}
+
+    class CaptureCollection:
+        def __init__(self, polygons, **kwargs):
+            captured["polygons"] = list(polygons)
+        def set_zorder(self, value):
+            pass
+
+    class CaptureAxes:
+        def add_collection3d(self, collection):
+            captured["collection"] = collection
+        def scatter(self, *args, **kwargs):
+            pass
+        def plot(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(art3d, "Poly3DCollection", CaptureCollection)
+    geometry = InstrumentGeometry(detector_enabled=True)
+    from roc_mcs.diffraction_geometry.instrument_kinematics import sample_vertices, table_vertices, transform_points
+    _draw_mechanical_solid_mesh_3d(
+        CaptureAxes(), geometry,
+        transform_points(table_vertices(geometry), geometry),
+        transform_points(sample_vertices(geometry), geometry),
+        detector=detector_assembly_geometry(geometry),
+    )
+    # One collection contains both the detector scale side facets and table faces.
+    assert len(captured["polygons"]) > 150

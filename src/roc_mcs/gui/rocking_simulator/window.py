@@ -317,16 +317,26 @@ class RockingSimulatorWindow(QMainWindow):
 
         # Incident beam phase space
         box, form = self._group("ПАДАЮЩИЙ ПУЧОК · ФАЗОВОЕ ПРОСТРАНСТВО", body)
+        self.beam_model_combo = QComboBox()
+        self.beam_model_combo.addItem("Гауссов пучок (прежняя модель)", "gaussian")
+        self.beam_model_combo.addItem("Широкий прямоугольный пучок", "wide_rectangular")
+        self.beam_model_combo.setToolTip(
+            "Гауссов режим сохраняет прежнюю модель и её FWHM/корреляции. "
+            "Широкий режим задаёт равномерное прямоугольное сечение и независимые "
+            "равномерные угловые диапазоны в общей входной плоскости x=−L."
+        )
+        form.addRow("Модель пучка:", self.beam_model_combo)
+
+        # Legacy Gaussian controls. They remain instantiated and keep their
+        # values while hidden, so switching modes is lossless.
         self.div_h = self._dspin(0.0, 20000.0, 30.0, 2, 5.0, " arcsec", 108)
         self.div_v = self._dspin(0.0, 20000.0, 30.0, 2, 5.0, " arcsec", 108)
         self.beam_width = self._dspin(0.0, 200.0, 8.0, 3, 0.5, " mm", 94)
         self.beam_height = self._dspin(0.0, 200.0, 8.0, 3, 0.5, " mm", 94)
-        self.source_distance = self._dspin(1.0, 10000.0, 250.0, 1, 10.0, " mm", 94)
         form.addRow("Расходимость H FWHM:", self.div_h)
         form.addRow("Расходимость V FWHM:", self.div_v)
         form.addRow("Ширина в плоскости x=−L:", self.beam_width)
         form.addRow("Высота в плоскости x=−L:", self.beam_height)
-        form.addRow("Входная плоскость L:", self.source_distance)
         self.angular_profile = QComboBox()
         self.angular_profile.addItem("Гауссов профиль", "gaussian")
         self.angular_profile.addItem("Равномерный профиль", "uniform")
@@ -335,15 +345,6 @@ class RockingSimulatorWindow(QMainWindow):
         self.spatial_profile.addItem("Равномерный профиль", "uniform")
         form.addRow("Угловой профиль:", self.angular_profile)
         form.addRow("Пространственный профиль:", self.spatial_profile)
-        self.sampling_method = QComboBox()
-        self.sampling_method.addItem("Sobol QMC · карта (рекомендуется)", "sobol_qmc")
-        self.sampling_method.addItem("Тензорная квадратура Гаусса", "tensor_gauss")
-        self.sampling_method.setToolTip(
-            "Sobol QMC равномерно покрывает 4D фазовое пространство и обычно лучше разрешает узкие "
-            "слои Брэгга на детекторной карте. Тензорная квадратура полезна для проверки сходимости "
-            "интегралов, но при узкой acceptance возможен grid aliasing. Сравнивайте оба метода."
-        )
-        form.addRow("Метод интегрирования:", self.sampling_method)
         self.rho_y_alpha_h = self._dspin(-1.0, 1.0, 0.0, 3, 0.05, "", 94)
         self.rho_z_alpha_v = self._dspin(-1.0, 1.0, 0.0, 3, 0.05, "", 94)
         self.rho_y_alpha_h.setToolTip(
@@ -358,6 +359,58 @@ class RockingSimulatorWindow(QMainWindow):
         )
         form.addRow("Корреляция ρ(y₀, αH):", self.rho_y_alpha_h)
         form.addRow("Корреляция ρ(z₀, αV):", self.rho_z_alpha_v)
+        self._gaussian_beam_fields = (
+            self.div_h, self.div_v, self.beam_width, self.beam_height,
+            self.angular_profile, self.spatial_profile,
+            self.rho_y_alpha_h, self.rho_z_alpha_v,
+        )
+
+        # Independent wide rectangular / top-hat controls. Width and height
+        # are full extents; divergence values are one-sided half-ranges.
+        self.wide_width = self._dspin(0.01, 200.0, 8.25, 3, 0.25, " mm", 94)
+        self.wide_height = self._dspin(0.01, 200.0, 14.08, 3, 0.25, " mm", 94)
+        self.wide_div_h_half = self._dspin(0.0, 1000.0, 0.0, 4, 0.05, " mrad", 94)
+        self.wide_div_v_half = self._dspin(0.0, 1000.0, 0.0, 4, 0.05, " mrad", 94)
+        self.wide_profile_azimuth = self._dspin(-180.0, 180.0, 0.0, 3, 0.5, "°", 94)
+        self.wide_width.setToolTip("Полная ширина прямоугольного top-hat сечения в локальной поперечной оси H, мм.")
+        self.wide_height.setToolTip("Полная высота прямоугольного top-hat сечения в локальной поперечной оси V, мм.")
+        self.wide_div_h_half.setToolTip("Односторонняя граница горизонтального угла: −ΔαH…+ΔαH, mrad.")
+        self.wide_div_v_half.setToolTip("Односторонняя граница вертикального угла: −ΔαV…+ΔαV, mrad.")
+        self.wide_profile_azimuth.setToolTip(
+            "Правый поворот поперечного прямоугольного фазового базиса вокруг падающего направления +X. "
+            "Одинаково поворачивает пространственные и угловые оси; не изменяет геометрию кристалла."
+        )
+        form.addRow("Полная ширина прямоугольника:", self.wide_width)
+        form.addRow("Полная высота прямоугольника:", self.wide_height)
+        form.addRow("Полурасходимость H:", self.wide_div_h_half)
+        form.addRow("Полурасходимость V:", self.wide_div_v_half)
+        form.addRow("Азимут профиля:", self.wide_profile_azimuth)
+        self._wide_beam_fields = (
+            self.wide_width, self.wide_height, self.wide_div_h_half,
+            self.wide_div_v_half, self.wide_profile_azimuth,
+        )
+        self.wide_beam_note = QLabel(
+            "Равномерный прямоугольный пучок: размеры — полные ширина/высота в мм; "
+            "полурасходимости задают границы ±Δα в mrad. Пространственное и угловое "
+            "распределения независимы и равномерны. Азимут поворачивает обе поперечные "
+            "системы вокруг +X. Параметры описывают пучок в опорной плоскости x=−L; "
+            "эффекты асимметричного отражения на монохроматоре сюда не добавляются повторно."
+        )
+        self.wide_beam_note.setWordWrap(True)
+        self.wide_beam_note.setObjectName("simulatorNote")
+        form.addRow(self.wide_beam_note)
+
+        self.source_distance = self._dspin(1.0, 10000.0, 250.0, 1, 10.0, " mm", 94)
+        form.addRow("Входная плоскость L:", self.source_distance)
+        self.sampling_method = QComboBox()
+        self.sampling_method.addItem("Sobol QMC · карта (рекомендуется)", "sobol_qmc")
+        self.sampling_method.addItem("Тензорная квадратура Гаусса", "tensor_gauss")
+        self.sampling_method.setToolTip(
+            "Sobol QMC равномерно покрывает 4D фазовое пространство и обычно лучше разрешает узкие "
+            "слои Брэгга на детекторной карте. Тензорная квадратура полезна для проверки сходимости "
+            "интегралов, но при узкой acceptance возможен grid aliasing. Сравнивайте оба метода."
+        )
+        form.addRow("Метод интегрирования:", self.sampling_method)
         self.angular_order = QComboBox()
         self.spatial_order = QComboBox()
         for combo in (self.angular_order, self.spatial_order):
@@ -373,17 +426,19 @@ class RockingSimulatorWindow(QMainWindow):
         self.qmc_seed = self._ispin(0, 2147483647, 1731, 92)
         form.addRow("Число лучей Sobol:", self.qmc_power)
         form.addRow("Seed Sobol:", self.qmc_seed)
-        self.sampling_method.currentIndexChanged.connect(self._update_sampling_controls)
-        self._update_sampling_controls()
-        beam_note = QLabel(
-            "Профиль задаётся в фиксированной входной плоскости x=−L. ρ задаёт корреляцию "
-            "поперечная координата–угол в каждой плоскости фазового пространства (только Gaussian). "
-            "Sobol QMC — детерминированная низкодисперсная выборка с фиксированным seed; "
-            "тензорная квадратура — отдельный метод для контрольного сравнения."
+        self.gaussian_beam_note = QLabel(
+            "Профиль задаётся в фиксированной входной плоскости x=−L. В гауссовом режиме ρ задаёт "
+            "корреляцию поперечная координата–угол. В широком режиме используется независимый "
+            "равномерный top-hat. Оба метода интегрирования применяются к выбранному распределению."
         )
-        beam_note.setWordWrap(True)
-        beam_note.setObjectName("simulatorNote")
-        form.addRow(beam_note)
+        self.gaussian_beam_note.setWordWrap(True)
+        self.gaussian_beam_note.setObjectName("simulatorNote")
+        form.addRow(self.gaussian_beam_note)
+        self._beam_form = form
+        self.sampling_method.currentIndexChanged.connect(self._update_sampling_controls)
+        self.beam_model_combo.currentIndexChanged.connect(self._update_beam_model_controls)
+        self._update_sampling_controls()
+        self._update_beam_model_controls()
         body_layout.addWidget(box)
 
         # Goniometer
@@ -736,6 +791,22 @@ class RockingSimulatorWindow(QMainWindow):
         self.qmc_power.setEnabled(use_qmc)
         self.qmc_seed.setEnabled(use_qmc)
 
+    def _update_beam_model_controls(self, *_args) -> None:
+        """Show only the controls belonging to the selected beam distribution."""
+        is_gaussian = str(self.beam_model_combo.currentData()) == "gaussian"
+        for widget in self._gaussian_beam_fields:
+            widget.setVisible(is_gaussian)
+            label = self._beam_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(is_gaussian)
+        for widget in self._wide_beam_fields:
+            widget.setVisible(not is_gaussian)
+            label = self._beam_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(not is_gaussian)
+        self.wide_beam_note.setVisible(not is_gaussian)
+        self.gaussian_beam_note.setVisible(is_gaussian)
+
     def _populate_crystal_models(self) -> None:
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
@@ -811,6 +882,12 @@ class RockingSimulatorWindow(QMainWindow):
             source_distance_mm=self.source_distance.value(),
             rho_y_alpha_h=self.rho_y_alpha_h.value(),
             rho_z_alpha_v=self.rho_z_alpha_v.value(),
+            beam_model=str(self.beam_model_combo.currentData()),
+            wide_width_mm=self.wide_width.value(),
+            wide_height_mm=self.wide_height.value(),
+            wide_half_divergence_h_mrad=self.wide_div_h_half.value(),
+            wide_half_divergence_v_mrad=self.wide_div_v_half.value(),
+            wide_profile_azimuth_deg=self.wide_profile_azimuth.value(),
         )
         detector = DetectorParameters(
             distance_mm=self.det_distance.value(),
