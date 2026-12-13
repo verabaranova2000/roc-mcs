@@ -20,6 +20,7 @@ from .sample_volume import (
     gauss_legendre_path_quadrature,
     intersect_rays_with_sample_slab,
 )
+from .beam_profiles import profile_quantile, profile_quadrature, validate_profile
 
 _PROFILE = Literal["gaussian", "uniform"]
 _SAMPLING_METHOD = Literal["tensor_gauss", "sobol_qmc"]
@@ -78,7 +79,10 @@ class BeamParameters:
     """Incident beam distribution at a reference plane upstream of the sample.
 
     Divergences and transverse sizes are FWHM for Gaussian profiles; for a
-    uniform profile they are full widths of the top-hat distribution.
+    uniform profile they are full widths of the top-hat distribution. The
+    legacy ``gaussian`` model retains its original joint phase-space settings.
+    The ``wide_rectangular`` model now accepts independent H/V spatial
+    profiles; its angular half-ranges remain uniform for compatibility.
     """
 
     divergence_h_fwhm_arcsec: float = 30.0
@@ -105,6 +109,12 @@ class BeamParameters:
     wide_half_divergence_h_mrad: float = 0.0
     wide_half_divergence_v_mrad: float = 0.0
     wide_profile_azimuth_deg: float = 0.0
+    # Independent spatial intensity profiles along the two local transverse
+    # axes. Uniform defaults preserve the original wide_rectangular API.
+    wide_spatial_profile_h: Literal["gaussian", "super_gaussian", "uniform"] = "uniform"
+    wide_spatial_profile_v: Literal["gaussian", "super_gaussian", "uniform"] = "uniform"
+    wide_super_gaussian_order_h: float = 4.0
+    wide_super_gaussian_order_v: float = 4.0
 
     def validate(self) -> None:
         values = (
@@ -131,6 +141,14 @@ class BeamParameters:
             raise ValueError("Ширина и высота широкого пучка должны быть положительными")
         if self.wide_half_divergence_h_mrad < 0.0 or self.wide_half_divergence_v_mrad < 0.0:
             raise ValueError("Полурасходимости широкого пучка должны быть неотрицательными")
+        validate_profile(
+            self.wide_spatial_profile_h, self.wide_super_gaussian_order_h,
+            name="Горизонтальный пространственный профиль",
+        )
+        validate_profile(
+            self.wide_spatial_profile_v, self.wide_super_gaussian_order_v,
+            name="Вертикальный пространственный профиль",
+        )
         for name, rho in (
             ("rho_y_alpha_h", self.rho_y_alpha_h),
             ("rho_z_alpha_v", self.rho_z_alpha_v),
@@ -420,36 +438,105 @@ def _make_initial_orientation(
 
 
 def _effective_beam_sampling(beam: BeamParameters):
-    """Resolve the selected UI beam model to one phase-space distribution.
-
-    The wide model is a uniform rectangular top-hat at x=-L with independent
-    uniform angular half-ranges. The azimuth rotates both transverse position
-    and transverse slope coordinates about the incident +X axis. Gaussian mode
-    returns the legacy values unchanged (including its original correlations).
-    """
-    if beam.beam_model == "gaussian":
-        return (
-            float(beam.divergence_h_fwhm_arcsec),
-            float(beam.divergence_v_fwhm_arcsec),
-            float(beam.width_fwhm_mm),
-            float(beam.height_fwhm_mm),
-            beam.angular_profile,
-            beam.spatial_profile,
-            float(beam.rho_y_alpha_h),
-            float(beam.rho_z_alpha_v),
-            0.0,
-        )
+    """Resolve the legacy Gaussian model to its original phase-space inputs."""
+    if beam.beam_model != "gaussian":
+        raise ValueError("_effective_beam_sampling применяется только к legacy Gaussian-модели")
     return (
-        2.0 * float(beam.wide_half_divergence_h_mrad) * _ARCSEC_PER_MRAD,
-        2.0 * float(beam.wide_half_divergence_v_mrad) * _ARCSEC_PER_MRAD,
-        float(beam.wide_width_mm),
-        float(beam.wide_height_mm),
-        "uniform",
-        "uniform",
+        float(beam.divergence_h_fwhm_arcsec),
+        float(beam.divergence_v_fwhm_arcsec),
+        float(beam.width_fwhm_mm),
+        float(beam.height_fwhm_mm),
+        beam.angular_profile,
+        beam.spatial_profile,
+        float(beam.rho_y_alpha_h),
+        float(beam.rho_z_alpha_v),
         0.0,
-        0.0,
-        math.radians(float(beam.wide_profile_azimuth_deg)),
     )
+
+
+def _build_wide_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build the wide beam using independently selected H/V intensity profiles.
+
+    The spatial distribution is separable at the reference plane. Horizontal
+    and vertical ray positions are sampled from their own normalized
+    intensities; the angular distribution remains the explicitly specified
+    independent uniform half-range in each direction. This keeps the phase-
+    space assumptions visible and avoids interpreting a single detector image
+    as a unique measurement of source divergence.
+    """
+    width = float(beam.wide_width_mm)
+    height = float(beam.wide_height_mm)
+    profile_h = beam.wide_spatial_profile_h
+    profile_v = beam.wide_spatial_profile_v
+    order_h = float(beam.wide_super_gaussian_order_h)
+    order_v = float(beam.wide_super_gaussian_order_v)
+    div_h_arcsec = 2.0 * float(beam.wide_half_divergence_h_mrad) * _ARCSEC_PER_MRAD
+    div_v_arcsec = 2.0 * float(beam.wide_half_divergence_v_mrad) * _ARCSEC_PER_MRAD
+    phi = math.radians(float(beam.wide_profile_azimuth_deg))
+    cos_phi, sin_phi = math.cos(phi), math.sin(phi)
+
+    if beam.sampling_method == "sobol_qmc":
+        try:
+            from scipy.stats import qmc
+        except ImportError as exc:  # pragma: no cover - SciPy is a project dependency
+            raise RuntimeError(
+                "Для метода Sobol QMC необходим SciPy (scipy.stats.qmc). "
+                "Установите scipy или выберите тензорную квадратуру."
+            ) from exc
+        engine = qmc.Sobol(d=4, scramble=True, seed=int(beam.qmc_seed))
+        uv = engine.random_base2(int(beam.qmc_power))
+        y = profile_quantile(uv[:, 0], width, profile_h, order_h)
+        z = profile_quantile(uv[:, 1], height, profile_v, order_v)
+        alpha_h = (uv[:, 2] - 0.5) * div_h_arcsec
+        alpha_v = (uv[:, 3] - 0.5) * div_v_arcsec
+        weights = np.full(len(uv), 1.0 / len(uv), dtype=np.float64)
+    else:
+        py, wy = profile_quadrature(
+            beam.spatial_order, width, profile_h, order_h,
+        )
+        pz, wz = profile_quadrature(
+            beam.spatial_order, height, profile_v, order_v,
+        )
+        # Divergence remains a uniform angular half-range, as in the original
+        # wide-rectangular model. Its Gauss-Legendre nodes are not FWHM values.
+        ah, wh = _quadrature_1d(beam.angular_order, div_h_arcsec, "uniform")
+        av, wv = _quadrature_1d(beam.angular_order, div_v_arcsec, "uniform")
+        y_grid, z_grid, ah_grid, av_grid = np.broadcast_arrays(
+            py[:, None, None, None],
+            pz[None, :, None, None],
+            ah[None, None, :, None],
+            av[None, None, None, :],
+        )
+        y = y_grid.ravel()
+        z = z_grid.ravel()
+        alpha_h = ah_grid.ravel()
+        alpha_v = av_grid.ravel()
+        weights = (
+            wy[:, None, None, None]
+            * wz[None, :, None, None]
+            * wh[None, None, :, None]
+            * wv[None, None, None, :]
+        ).ravel()
+
+    # One and the same transverse rotation is applied to positions and slopes.
+    y_rot = cos_phi * y - sin_phi * z
+    z_rot = sin_phi * y + cos_phi * z
+    tan_h_local = np.tan(np.deg2rad(alpha_h / 3600.0))
+    tan_v_local = np.tan(np.deg2rad(alpha_v / 3600.0))
+    tan_h = cos_phi * tan_h_local - sin_phi * tan_v_local
+    tan_v = sin_phi * tan_h_local + cos_phi * tan_v_local
+    directions = np.column_stack((np.ones_like(tan_h), tan_h, tan_v))
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    origins = np.column_stack((
+        np.full(len(y), -beam.source_distance_mm, dtype=np.float64),
+        y_rot,
+        z_rot,
+    ))
+    total = float(np.sum(weights))
+    if not math.isfinite(total) or total <= 0.0:
+        raise RuntimeError("Квадратура широкого пучка имеет нулевой вес")
+    weights = np.asarray(weights, dtype=np.float64) / total
+    return directions, origins, weights
 
 
 def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -460,6 +547,9 @@ def _build_beam_bundle(beam: BeamParameters) -> tuple[np.ndarray, np.ndarray, np
     input phase space. Both are deterministic and preserve the requested beam
     probability distribution; they have different convergence/error behaviour.
     """
+    if beam.beam_model == "wide_rectangular":
+        return _build_wide_beam_bundle(beam)
+
     (div_h, div_v, width, height, angular_profile, spatial_profile,
      rho_y_alpha_h, rho_z_alpha_v, profile_azimuth) = _effective_beam_sampling(beam)
     cos_phi, sin_phi = math.cos(profile_azimuth), math.sin(profile_azimuth)

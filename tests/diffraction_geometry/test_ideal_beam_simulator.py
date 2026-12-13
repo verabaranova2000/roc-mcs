@@ -534,6 +534,8 @@ def test_wide_rectangular_beam_uses_full_dimensions_and_uniform_half_ranges():
         wide_height_mm=6.0,
         wide_half_divergence_h_mrad=1.0,
         wide_half_divergence_v_mrad=0.5,
+        wide_spatial_profile_h="uniform",
+        wide_spatial_profile_v="uniform",
         angular_order=3,
         spatial_order=3,
         source_distance_mm=200.0,
@@ -581,6 +583,7 @@ def test_wide_rectangular_beam_sobol_is_bounded_deterministic_and_normalized():
     beam = BeamParameters(
         beam_model="wide_rectangular", wide_width_mm=9.0, wide_height_mm=5.0,
         wide_half_divergence_h_mrad=0.8, wide_half_divergence_v_mrad=0.4,
+        wide_spatial_profile_h="uniform", wide_spatial_profile_v="uniform",
         wide_profile_azimuth_deg=27.0, sampling_method="sobol_qmc",
         qmc_power=12, qmc_seed=19,
     )
@@ -597,6 +600,36 @@ def test_wide_rectangular_beam_sobol_is_bounded_deterministic_and_normalized():
     angular_h = np.rad2deg(np.arctan2(directions[:, 1], directions[:, 0])) * 3600.0
     angular_v = np.rad2deg(np.arctan2(directions[:, 2], directions[:, 0])) * 3600.0
     assert np.isfinite(angular_h).all() and np.isfinite(angular_v).all()
+
+
+def test_wide_beam_sobol_samples_mixed_gaussian_and_super_gaussian_intensity_profiles():
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    beam = BeamParameters(
+        beam_model="wide_rectangular",
+        wide_width_mm=4.0,
+        wide_height_mm=8.0,
+        wide_spatial_profile_h="gaussian",
+        wide_spatial_profile_v="super_gaussian",
+        wide_super_gaussian_order_v=6.0,
+        wide_half_divergence_h_mrad=0.2,
+        wide_half_divergence_v_mrad=0.1,
+        sampling_method="sobol_qmc",
+        qmc_power=14,
+        qmc_seed=42,
+    )
+    first = _build_beam_bundle(beam)
+    second = _build_beam_bundle(beam)
+    for a, b in zip(first, second):
+        np.testing.assert_array_equal(a, b)
+    directions, origins, weights = first
+    assert directions.shape == origins.shape == (2**14, 3)
+    assert weights.sum() == pytest.approx(1.0, abs=2e-14)
+    # Equal-weight QMC samples approximate the intended zero-centred spatial
+    # marginals; no hard rectangular clipping is applied to smooth profiles.
+    np.testing.assert_allclose(np.average(origins[:, 1:3], axis=0, weights=weights), 0.0, atol=0.025)
+    assert np.quantile(np.abs(origins[:, 1]), 0.99) > beam.wide_width_mm / 2.0
+    assert np.quantile(np.abs(origins[:, 2]), 0.99) > beam.wide_height_mm / 2.0
 
 
 def test_wide_beam_validation_rejects_invalid_width_divergence_and_model():
@@ -626,3 +659,55 @@ def test_wide_beam_is_used_by_the_full_simulation_pipeline(quartz_cell):
     assert np.all(result.intensity >= 0.0)
     assert result.integrated_intensity.max() > 0.0
     assert result.metadata["parameters"]["beam"]["beam_model"] == "wide_rectangular"
+
+
+@pytest.mark.parametrize("profile, exponent", [
+    ("gaussian", 4.0),
+    ("super_gaussian", 4.0),
+    ("uniform", 4.0),
+])
+def test_wide_beam_accepts_independent_spatial_profiles_per_axis(profile, exponent):
+    from roc_mcs.diffraction_geometry.ideal_beam_simulator import _build_beam_bundle
+
+    beam = BeamParameters(
+        beam_model="wide_rectangular",
+        wide_width_mm=4.0,
+        wide_height_mm=12.0,
+        wide_spatial_profile_h=profile,
+        wide_spatial_profile_v="uniform",
+        wide_super_gaussian_order_h=exponent,
+        spatial_order=21,
+        angular_order=3,
+    )
+    directions, origins, weights = _build_beam_bundle(beam)
+    assert directions.shape == origins.shape == (21 * 21, 3)  # zero angular spread collapses both angular axes
+    assert np.sum(weights) == pytest.approx(1.0, abs=2e-14)
+    assert np.isfinite(origins).all() and np.isfinite(directions).all()
+    assert np.allclose(np.linalg.norm(directions, axis=1), 1.0, atol=2e-14)
+    assert np.max(np.abs(origins[:, 2])) < beam.wide_height_mm / 2.0
+    if profile == "uniform":
+        assert np.max(np.abs(origins[:, 1])) < beam.wide_width_mm / 2.0
+        assert np.max(np.abs(origins[:, 1])) > 0.95 * beam.wide_width_mm / 2.0
+    else:
+        # Smooth profiles have tails and are not clipped at the FWHM.
+        assert np.max(np.abs(origins[:, 1])) > beam.wide_width_mm / 2.0
+
+
+def test_wide_beam_profile_order_and_shape_are_serialized_in_result_metadata(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    params = replace(base, beam=replace(
+        base.beam,
+        beam_model="wide_rectangular",
+        wide_spatial_profile_h="super_gaussian",
+        wide_spatial_profile_v="gaussian",
+        wide_super_gaussian_order_h=6.0,
+        wide_width_mm=3.0,
+        wide_height_mm=2.0,
+    ))
+    result = simulate_ideal_crystal_detector(quartz_cell, params)
+    beam_meta = result.metadata["parameters"]["beam"]
+    assert beam_meta["wide_spatial_profile_h"] == "super_gaussian"
+    assert beam_meta["wide_spatial_profile_v"] == "gaussian"
+    assert beam_meta["wide_super_gaussian_order_h"] == 6.0

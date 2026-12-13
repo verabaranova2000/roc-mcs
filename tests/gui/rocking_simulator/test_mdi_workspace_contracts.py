@@ -159,15 +159,20 @@ def test_rocking_simulator_exposes_independent_gaussian_and_wide_rectangular_bea
     window = SRC / "rocking_simulator" / "window.py"
     source = window.read_text(encoding="utf-8")
     assert 'addItem("Гауссов пучок (прежняя модель)", "gaussian")' in source
-    assert 'addItem("Широкий прямоугольный пучок", "wide_rectangular")' in source
+    assert 'addItem("Широкий пучок · задаваемые профили H/V", "wide_rectangular")' in source
     for field in (
         "wide_width_mm", "wide_height_mm", "wide_half_divergence_h_mrad",
         "wide_half_divergence_v_mrad", "wide_profile_azimuth_deg",
+        "wide_spatial_profile_h", "wide_spatial_profile_v",
+        "wide_super_gaussian_order_h", "wide_super_gaussian_order_v",
     ):
         assert field in source
     assert "def _update_beam_model_controls" in source
     assert "widget.setVisible(is_gaussian)" in source
     assert "widget.setVisible(not is_gaussian)" in source
+    assert 'self.wide_profile_h.setCurrentIndex(self.wide_profile_h.findData("gaussian"))' in source
+    assert 'self.wide_profile_v.setCurrentIndex(self.wide_profile_v.findData("uniform"))' in source
+    assert 'str(profile_combo.currentData()) == "super_gaussian"' in source
     assert 'beam_model=str(self.beam_model_combo.currentData())' in source
     domain = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "ideal_beam_simulator.py").read_text(encoding="utf-8")
     assert "def _effective_beam_sampling" in domain

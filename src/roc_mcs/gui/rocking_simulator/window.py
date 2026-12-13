@@ -319,11 +319,12 @@ class RockingSimulatorWindow(QMainWindow):
         box, form = self._group("ПАДАЮЩИЙ ПУЧОК · ФАЗОВОЕ ПРОСТРАНСТВО", body)
         self.beam_model_combo = QComboBox()
         self.beam_model_combo.addItem("Гауссов пучок (прежняя модель)", "gaussian")
-        self.beam_model_combo.addItem("Широкий прямоугольный пучок", "wide_rectangular")
+        self.beam_model_combo.addItem("Широкий пучок · задаваемые профили H/V", "wide_rectangular")
         self.beam_model_combo.setToolTip(
             "Гауссов режим сохраняет прежнюю модель и её FWHM/корреляции. "
-            "Широкий режим задаёт равномерное прямоугольное сечение и независимые "
-            "равномерные угловые диапазоны в общей входной плоскости x=−L."
+            "Широкий режим задаёт независимые пространственные профили по осям H и V "
+            "в общей входной плоскости x=−L; угловые распределения остаются независимыми "
+            "равномерными диапазонами ±Δα."
         )
         form.addRow("Модель пучка:", self.beam_model_combo)
 
@@ -365,36 +366,79 @@ class RockingSimulatorWindow(QMainWindow):
             self.rho_y_alpha_h, self.rho_z_alpha_v,
         )
 
-        # Independent wide rectangular / top-hat controls. Width and height
-        # are full extents; divergence values are one-sided half-ranges.
+        # Wide-beam spatial controls. H and V profiles are independently
+        # selectable because horizontal detector cuts do not determine the
+        # vertical intensity envelope.
         self.wide_width = self._dspin(0.01, 200.0, 8.25, 3, 0.25, " mm", 94)
         self.wide_height = self._dspin(0.01, 200.0, 14.08, 3, 0.25, " mm", 94)
+        self.wide_profile_h = QComboBox()
+        self.wide_profile_v = QComboBox()
+        profile_options = (
+            ("Gaussian", "gaussian"),
+            ("Super-Gaussian", "super_gaussian"),
+            ("Равномерный (top-hat)", "uniform"),
+        )
+        for combo in (self.wide_profile_h, self.wide_profile_v):
+            for label, value in profile_options:
+                combo.addItem(label, value)
+            combo.setMinimumWidth(150)
+        self.wide_profile_h.setCurrentIndex(self.wide_profile_h.findData("gaussian"))
+        self.wide_profile_v.setCurrentIndex(self.wide_profile_v.findData("uniform"))
+        self.wide_order_h = self._dspin(2.0, 16.0, 4.0, 1, 0.5, "", 70)
+        self.wide_order_v = self._dspin(2.0, 16.0, 4.0, 1, 0.5, "", 70)
         self.wide_div_h_half = self._dspin(0.0, 1000.0, 0.0, 4, 0.05, " mrad", 94)
         self.wide_div_v_half = self._dspin(0.0, 1000.0, 0.0, 4, 0.05, " mrad", 94)
         self.wide_profile_azimuth = self._dspin(-180.0, 180.0, 0.0, 3, 0.5, "°", 94)
-        self.wide_width.setToolTip("Полная ширина прямоугольного top-hat сечения в локальной поперечной оси H, мм.")
-        self.wide_height.setToolTip("Полная высота прямоугольного top-hat сечения в локальной поперечной оси V, мм.")
+        self.wide_width.setToolTip(
+            "Ширина пространственного профиля в локальной поперечной оси H. "
+            "Задаётся в опорной плоскости x=−L. Для Gaussian и Super-Gaussian это FWHM интенсивности; "
+            "для top-hat — полная ширина носителя."
+        )
+        self.wide_height.setToolTip(
+            "Высота пространственного профиля в локальной поперечной оси V. "
+            "Задаётся в опорной плоскости x=−L. Для Gaussian и Super-Gaussian это FWHM интенсивности; "
+            "для top-hat — полная высота носителя."
+        )
+        self.wide_profile_h.setToolTip("Профиль интенсивности вдоль горизонтальной локальной оси H.")
+        self.wide_profile_v.setToolTip("Профиль интенсивности вдоль вертикальной локальной оси V.")
+        self.wide_order_h.setToolTip(
+            "Показатель p в I(H)=I₀·exp[−ln(2)·(2|H|/FWHM)^p]. "
+            "p=2 — Gaussian; p>2 — более плоская вершина и более крутые края."
+        )
+        self.wide_order_v.setToolTip(
+            "Показатель p в I(V)=I₀·exp[−ln(2)·(2|V|/FWHM)^p]. "
+            "p=2 — Gaussian; p>2 — более плоская вершина и более крутые края."
+        )
         self.wide_div_h_half.setToolTip("Односторонняя граница горизонтального угла: −ΔαH…+ΔαH, mrad.")
         self.wide_div_v_half.setToolTip("Односторонняя граница вертикального угла: −ΔαV…+ΔαV, mrad.")
         self.wide_profile_azimuth.setToolTip(
             "Правый поворот поперечного прямоугольного фазового базиса вокруг падающего направления +X. "
             "Одинаково поворачивает пространственные и угловые оси; не изменяет геометрию кристалла."
         )
-        form.addRow("Полная ширина прямоугольника:", self.wide_width)
-        form.addRow("Полная высота прямоугольника:", self.wide_height)
+        form.addRow("Ширина профиля H:", self.wide_width)
+        form.addRow("Пространственный профиль H:", self.wide_profile_h)
+        form.addRow("Порядок Super-Gaussian H:", self.wide_order_h)
+        form.addRow("Высота профиля V:", self.wide_height)
+        form.addRow("Пространственный профиль V:", self.wide_profile_v)
+        form.addRow("Порядок Super-Gaussian V:", self.wide_order_v)
         form.addRow("Полурасходимость H:", self.wide_div_h_half)
         form.addRow("Полурасходимость V:", self.wide_div_v_half)
         form.addRow("Азимут профиля:", self.wide_profile_azimuth)
         self._wide_beam_fields = (
-            self.wide_width, self.wide_height, self.wide_div_h_half,
-            self.wide_div_v_half, self.wide_profile_azimuth,
+            self.wide_width, self.wide_height, self.wide_profile_h,
+            self.wide_profile_v, self.wide_div_h_half, self.wide_div_v_half,
+            self.wide_profile_azimuth,
         )
         self.wide_beam_note = QLabel(
-            "Равномерный прямоугольный пучок: размеры — полные ширина/высота в мм; "
-            "полурасходимости задают границы ±Δα в mrad. Пространственное и угловое "
-            "распределения независимы и равномерны. Азимут поворачивает обе поперечные "
-            "системы вокруг +X. Параметры описывают пучок в опорной плоскости x=−L; "
-            "эффекты асимметричного отражения на монохроматоре сюда не добавляются повторно."
+            "Пространственная интенсивность разделяется: I(H,V)=I₀·fH(H)·fV(V). "
+            "Gaussian/Super-Gaussian: ширина — FWHM; top-hat: полный размер носителя. "
+            "Для Super-Gaussian p=2 совпадает с Gaussian, p>2 уплощает вершину. "
+            "Начальная комбинация H=Gaussian, V=top-hat отражает наблюдаемую Gaussian-форму "
+            "горизонтальных сечений; равномерность по V — пока проверяемое предположение, "
+            "а не вывод из этих сечений. Начальные размеры унаследованы от прежней грубой оценки "
+            "и не являются экспериментально подогнанными FWHM. Полурасходимости остаются "
+            "независимыми равномерными угловыми диапазонами ±Δα. Азимут поворачивает координаты "
+            "и углы вместе."
         )
         self.wide_beam_note.setWordWrap(True)
         self.wide_beam_note.setObjectName("simulatorNote")
@@ -437,6 +481,8 @@ class RockingSimulatorWindow(QMainWindow):
         self._beam_form = form
         self.sampling_method.currentIndexChanged.connect(self._update_sampling_controls)
         self.beam_model_combo.currentIndexChanged.connect(self._update_beam_model_controls)
+        self.wide_profile_h.currentIndexChanged.connect(self._update_beam_model_controls)
+        self.wide_profile_v.currentIndexChanged.connect(self._update_beam_model_controls)
         self._update_sampling_controls()
         self._update_beam_model_controls()
         body_layout.addWidget(box)
@@ -806,6 +852,18 @@ class RockingSimulatorWindow(QMainWindow):
                 label.setVisible(not is_gaussian)
         self.wide_beam_note.setVisible(not is_gaussian)
         self.gaussian_beam_note.setVisible(is_gaussian)
+        for widget, profile_combo in (
+            (self.wide_order_h, self.wide_profile_h),
+            (self.wide_order_v, self.wide_profile_v),
+        ):
+            show_order = (
+                not is_gaussian
+                and str(profile_combo.currentData()) == "super_gaussian"
+            )
+            widget.setVisible(show_order)
+            label = self._beam_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(show_order)
 
     def _populate_crystal_models(self) -> None:
         self.model_combo.blockSignals(True)
@@ -888,6 +946,10 @@ class RockingSimulatorWindow(QMainWindow):
             wide_half_divergence_h_mrad=self.wide_div_h_half.value(),
             wide_half_divergence_v_mrad=self.wide_div_v_half.value(),
             wide_profile_azimuth_deg=self.wide_profile_azimuth.value(),
+            wide_spatial_profile_h=str(self.wide_profile_h.currentData()),
+            wide_spatial_profile_v=str(self.wide_profile_v.currentData()),
+            wide_super_gaussian_order_h=self.wide_order_h.value(),
+            wide_super_gaussian_order_v=self.wide_order_v.value(),
         )
         detector = DetectorParameters(
             distance_mm=self.det_distance.value(),

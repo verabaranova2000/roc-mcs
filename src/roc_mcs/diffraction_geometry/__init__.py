@@ -10,6 +10,10 @@ from .ideal_beam_simulator import (
     SimulationDiagnostics, SimulationParameters, SimulationResult,
     estimate_rotation_sensitivity, simulate_ideal_crystal_detector,
 )
+from .beam_profiles import (
+    profile_intensity, profile_quantile, profile_quadrature,
+    separable_profile_intensity,
+)
 
 __all__ = [
     "CellGeometry", "GeometryResult", "MotorAxis", "MotorSolution", "SampleOrientation",
@@ -19,4 +23,6 @@ __all__ = [
     "DetectorParameters", "GoniometerParameters", "SampleParameters",
     "SimulationDiagnostics", "SimulationParameters", "SimulationResult",
     "estimate_rotation_sensitivity", "simulate_ideal_crystal_detector",
+    "profile_intensity", "profile_quantile", "profile_quadrature",
+    "separable_profile_intensity",
 ]
