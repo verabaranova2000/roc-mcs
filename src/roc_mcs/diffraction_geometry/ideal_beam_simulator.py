@@ -12,7 +12,10 @@ from typing import Literal
 
 import numpy as np
 
-from .kinematics import CellGeometry, MotorAxis, apply_motor_angles, build_cell_geometry, rotation_matrix
+from .kinematics import (
+    CellGeometry, MotorAxis, apply_motor_angles, build_cell_geometry,
+    build_sample_surface_frame, rotation_matrix,
+)
 from .sample_volume import (
     gauss_legendre_path_quadrature,
     intersect_rays_with_sample_slab,
@@ -213,6 +216,15 @@ class GoniometerParameters:
 
 @dataclass(frozen=True, slots=True)
 class SampleParameters:
+    """Physical plate geometry and its cut orientation relative to the lattice.
+
+    ``in_plane_rotation_deg`` twists the plate edges about the nominal cut
+    normal. ``miscut_angle_deg`` and ``miscut_azimuth_deg`` tilt the actual
+    surface normal away from that nominal normal. They are independent of
+    ``mount_roll_about_G_deg``, which rotates the sample pose about diffraction
+    vector G in the laboratory geometry.
+    """
+
     surface_hkl: tuple[int, int, int] = (0, 0, 1)
     in_plane_uvw: tuple[int, int, int] = (1, 0, 0)
     width_mm: float = 20.0
@@ -220,6 +232,9 @@ class SampleParameters:
     thickness_mm: float = 0.5
     finite_thickness_enabled: bool = False
     mount_roll_about_G_deg: float = 0.0
+    in_plane_rotation_deg: float = 0.0
+    miscut_angle_deg: float = 0.0
+    miscut_azimuth_deg: float = 0.0
 
     def validate(self) -> None:
         _validate_hkl(self.surface_hkl)
@@ -235,6 +250,15 @@ class SampleParameters:
             raise ValueError("finite_thickness_enabled должен быть логическим значением")
         if not math.isfinite(float(self.mount_roll_about_G_deg)):
             raise ValueError("Монтажный ролл вокруг G должен быть конечным")
+        orientation_angles = (
+            self.in_plane_rotation_deg, self.miscut_angle_deg, self.miscut_azimuth_deg,
+        )
+        if any(isinstance(value, (bool, np.bool_)) for value in orientation_angles):
+            raise ValueError("Углы ориентации поверхности должны быть числовыми, не логическими")
+        if not all(math.isfinite(float(value)) for value in orientation_angles):
+            raise ValueError("Углы ориентации поверхности должны быть конечными")
+        if not 0.0 <= float(self.miscut_angle_deg) < 90.0:
+            raise ValueError("Угол miscut должен лежать в диапазоне [0°, 90°)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,10 +318,21 @@ class SimulationParameters:
                 "Стек детекторных кадров превышает безопасный лимит 512 MiB. "
                 "Уменьшите число кадров, размер матрицы детектора или используйте меньшую сетку."
             )
-        uvw = np.asarray(self.sample.in_plane_uvw, dtype=np.float64)
-        hkl_surface = np.asarray(self.sample.surface_hkl, dtype=np.float64)
-        if abs(float(np.dot(hkl_surface, uvw))) > 1e-10:
-            raise ValueError("[uvw] должен лежать в поверхности (hₛkₛlₛ): hₛu+kₛv+lₛw=0")
+        # Constructing the frame also validates the exact index relationship
+        # and all orientation angles before a worker is started.
+        try:
+            build_sample_surface_frame(
+                cell, self.sample.surface_hkl, self.sample.in_plane_uvw,
+                self.sample.in_plane_rotation_deg, self.sample.miscut_angle_deg,
+                self.sample.miscut_azimuth_deg,
+            )
+        except ValueError as exc:
+            message = str(exc)
+            if "лежать в плоскости" in message:
+                raise ValueError(
+                    "[uvw] должен лежать в поверхности (hₛkₛlₛ): hₛu+kₛv+lₛw=0"
+                ) from exc
+            raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,17 +374,23 @@ def _frame_from_correspondence(source_a: np.ndarray, source_b: np.ndarray, targe
     return rotation
 
 
-def _make_initial_orientation(cell: CellGeometry, hkl, surface_hkl, in_plane_uvw, qhat_lab) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Set G(hkl) parallel to the nominal Ewald vector and orient the sample face.
+def _make_initial_orientation(
+    cell: CellGeometry, hkl, sample: SampleParameters, qhat_lab,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map the reciprocal vector and actual sample frame into the lab frame.
 
-    The remaining roll is fixed by projecting lab +Z into the plane normal to Q.
-    The chosen (surface_hkl, in_plane_uvw) pair is then mapped with the same rigid
-    rotation; no lattice strain or spatially varying orientation is introduced.
+    The reflection vector is aligned with the nominal Ewald vector.  The roll
+    is fixed by the actual (possibly miscut) sample normal; if that normal is
+    parallel to G, the sample +u direction provides the second reference.
+    The cut rotations change the physical surface frame, not the reciprocal
+    lattice metric and not the reflection indices.
     """
     g_cr = _unit(cell.reciprocal_vector(hkl), "G кристалла")
-    ns_cr = cell.plane_normal(surface_hkl)
-    u_cr = cell.direct_direction(in_plane_uvw)
-    u_cr = _unit(u_cr - ns_cr * float(np.dot(u_cr, ns_cr)), "Ось образца в плоскости поверхности")
+    ns_cr, u_cr, v_cr = build_sample_surface_frame(
+        cell, sample.surface_hkl, sample.in_plane_uvw,
+        sample.in_plane_rotation_deg, sample.miscut_angle_deg,
+        sample.miscut_azimuth_deg,
+    )
     # Use the component of the face normal perpendicular to G to fix the roll.
     roll_ref_cr = ns_cr - g_cr * float(np.dot(ns_cr, g_cr))
     if np.linalg.norm(roll_ref_cr) <= 1e-9:
@@ -360,7 +401,6 @@ def _make_initial_orientation(cell: CellGeometry, hkl, surface_hkl, in_plane_uvw
         lab_up = np.array([0.0, 1.0, 0.0])
         roll_ref_lab = lab_up - qhat_lab * float(np.dot(lab_up, qhat_lab))
     R0 = _frame_from_correspondence(g_cr, roll_ref_cr, qhat_lab, roll_ref_lab)
-    v_cr = _unit(np.cross(ns_cr, u_cr), "Вторая ось поверхности")
     ns_lab = _unit(R0 @ ns_cr, "Нормаль поверхности в LAB")
     u_lab = _unit(R0 @ u_cr, "Первая ось поверхности в LAB")
     v_lab = _unit(R0 @ v_cr, "Вторая ось поверхности в LAB")
@@ -588,7 +628,7 @@ def simulate_ideal_crystal_detector(
     # The orientation is referenced to the exact Bragg scattering vector. If
     # detector 2theta is overridden, magnitude mismatch is retained in metadata.
     R0, ns_cr, su_cr, sv_cr = _make_initial_orientation(
-        cell, hkl, parameters.sample.surface_hkl, parameters.sample.in_plane_uvw, qhat0
+        cell, hkl, parameters.sample, qhat0
     )
     # A roll about G leaves the selected Bragg vector unchanged but changes
     # the physical cut/plate orientation and therefore its beam footprint.
@@ -849,6 +889,22 @@ def simulate_ideal_crystal_detector(
         },
         "initial_orientation_crystal_to_lab": R0.tolist(),
         "sample_basis_crystal": sample_basis_crystal.tolist(),
+        "sample_cut_orientation": {
+            "surface_hkl_nominal": list(parameters.sample.surface_hkl),
+            "in_plane_uvw_reference": list(parameters.sample.in_plane_uvw),
+            "in_plane_rotation_deg": float(parameters.sample.in_plane_rotation_deg),
+            "miscut_angle_deg": float(parameters.sample.miscut_angle_deg),
+            "miscut_azimuth_deg": float(parameters.sample.miscut_azimuth_deg),
+            "angle_convention": "active right-hand rotations; degrees",
+            "composition": "R_miscut(axis=n0×d(psi), alpha) @ R_twist(axis=n0, phi)",
+            "miscut_azimuth_reference": "from +u after in-plane rotation toward +v",
+            "actual_frame_columns": ["u_crystal", "v_crystal", "n_surface_crystal"],
+            "distinction": (
+                "in_plane_rotation rotates only the plate u/v frame about the nominal normal; "
+                "miscut tilts the actual surface normal; mount_roll_about_G is a separate "
+                "rigid mounting rotation about the diffraction vector"
+            ),
+        },
         "initial_surface_normal_lab": initial_surface_normal.tolist(),
         "initial_surface_u_lab": initial_surface_u.tolist(),
         "initial_surface_v_lab": initial_surface_v.tolist(),
@@ -948,7 +1004,9 @@ def estimate_rotation_sensitivity(
     eta = math.radians(detector.azimuth_deg)
     sf0 = np.array([math.cos(two_theta), math.sin(two_theta) * math.cos(eta), math.sin(two_theta) * math.sin(eta)])
     qhat = _unit(k * (sf0 - np.array([1.0, 0.0, 0.0])), "Qhat")
-    R0, ns_cr, su_cr, sv_cr = _make_initial_orientation(cell, parameters.hkl, parameters.sample.surface_hkl, parameters.sample.in_plane_uvw, qhat)
+    R0, ns_cr, su_cr, sv_cr = _make_initial_orientation(
+        cell, parameters.hkl, parameters.sample, qhat
+    )
     if abs(float(parameters.sample.mount_roll_about_G_deg)) > 0.0:
         R0 = rotation_matrix(qhat, parameters.sample.mount_roll_about_G_deg) @ R0
     sample_basis_crystal = np.column_stack((su_cr, sv_cr, ns_cr))

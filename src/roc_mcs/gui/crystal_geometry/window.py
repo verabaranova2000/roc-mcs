@@ -570,8 +570,8 @@ class CrystalGeometryPlannerWindow(QMainWindow):
         self.normal_spins = [self._dspin(-1,1,v,4,0.01,"",56) for v in (-1,0,0)]; form.addRow("n держателя · LAB:", self._triple_widget(self.normal_spins))
         self.surface_azimuth = self._dspin(-180,180,0,4,0.1,"°", 80); form.addRow("Азимут φ:", self.surface_azimuth)
         self.miscut_x = self._dspin(-45,45,0,4,0.01,"°",70); self.miscut_y = self._dspin(-45,45,0,4,0.01,"°",70)
-        self.miscut_x.setToolTip("Положительный поворот кристалла вокруг Xₛ по правилу правой руки. Применяется первым."); self.miscut_y.setToolTip("Положительный поворот кристалла вокруг Yₛ по правилу правой руки. Применяется после Xₛ.")
-        miscut_row = QWidget(); miscut_layout = QHBoxLayout(miscut_row); miscut_layout.setContentsMargins(0,0,0,0); miscut_layout.addWidget(QLabel("Xₛ:")); miscut_layout.addWidget(self.miscut_x); miscut_layout.addWidget(QLabel("Yₛ:")); miscut_layout.addWidget(self.miscut_y); miscut_layout.addStretch(1); form.addRow("Закос кристалла:", miscut_row)
+        self.miscut_x.setToolTip("Первый активный правый поворот кристалла относительно держателя вокруг локальной оси Xₛ. Это параметризация наклона в модели держателя."); self.miscut_y.setToolTip("Второй активный правый поворот кристалла относительно держателя вокруг локальной оси Yₛ; применяется после Xₛ. Не является углом азимутального поворота кромки.")
+        miscut_row = QWidget(); miscut_layout = QHBoxLayout(miscut_row); miscut_layout.setContentsMargins(0,0,0,0); miscut_layout.addWidget(QLabel("Xₛ:")); miscut_layout.addWidget(self.miscut_x); miscut_layout.addWidget(QLabel("Yₛ:")); miscut_layout.addWidget(self.miscut_y); miscut_layout.addStretch(1); form.addRow("Поворот кристалла относительно держателя:", miscut_row)
         note = QLabel("[uvw] — направление прямой решётки в (hkl): hu+kv+lw=0. Нормаль вычисляется по A⁻ᵀh. LAB-нормаль — физическая нормаль держателя к падающему пучку; n·kᵢ<0. Закос задаётся наклонами кристалла относительно держателя."); note.setWordWrap(True); note.setObjectName("geometryHelp"); form.addRow(note)
 
     @staticmethod

@@ -88,6 +88,92 @@ def rotation_matrix(axis: Iterable[float], angle_deg: float) -> np.ndarray:
     return _rodrigues(_vec3(axis, "ось вращения"), angle)
 
 
+def build_sample_surface_frame(
+    cell: CellGeometry,
+    surface_hkl: Iterable[int],
+    in_plane_uvw: Iterable[int],
+    in_plane_rotation_deg: float = 0.0,
+    miscut_angle_deg: float = 0.0,
+    miscut_azimuth_deg: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build the orthonormal sample frame in crystal Cartesian coordinates.
+
+    The nominal cut is specified by a reciprocal-lattice plane ``(hkl)`` and
+    a direct-lattice direction ``[uvw]`` contained in that plane.  The latter
+    defines the unrotated sample ``+u`` edge.  Three independent operations
+    are then applied, in this order:
+
+    1. ``in_plane_rotation_deg`` (twist/azimuth) actively rotates ``u`` and
+       ``v`` about the *nominal* ``+n`` surface normal; it leaves ``n`` fixed.
+    2. ``miscut_angle_deg`` tilts the actual surface normal away from the
+       nominal normal by the specified angle, toward an in-plane direction
+       whose azimuth is ``miscut_azimuth_deg`` measured from ``+u`` toward
+       ``+v`` after the twist.
+
+    Both rotations follow the right-hand rule.  The returned ``(n, u, v)``
+    satisfy ``v = n × u`` and form a right-handed orthonormal basis.  The
+    miscut magnitude is restricted to ``[0, 90)`` degrees because the model
+    represents a surface that remains on the nominal side of the crystal.
+    """
+    hkl = _validate_hkl(surface_hkl, "срез")
+    uvw_values = tuple(in_plane_uvw)
+    if len(uvw_values) != 3 or any(
+        isinstance(value, bool) or int(value) != value for value in uvw_values
+    ):
+        raise ValueError("[uvw]: нужны три целых индекса")
+    uvw = tuple(int(value) for value in uvw_values)
+    if uvw == (0, 0, 0):
+        raise ValueError("[uvw]: нулевое направление не определено")
+    if sum(h * u for h, u in zip(hkl, uvw)) != 0:
+        raise ValueError(
+            "Направление [uvw] должно лежать в плоскости (hkl): hu+kv+lw=0"
+        )
+
+    raw_angles = (in_plane_rotation_deg, miscut_angle_deg, miscut_azimuth_deg)
+    if any(isinstance(value, (bool, np.bool_)) for value in raw_angles):
+        raise ValueError("Углы ориентации поверхности должны быть числовыми, не логическими")
+    twist = float(in_plane_rotation_deg)
+    miscut = float(miscut_angle_deg)
+    miscut_azimuth = float(miscut_azimuth_deg)
+    if not all(math.isfinite(value) for value in (twist, miscut, miscut_azimuth)):
+        raise ValueError("Углы ориентации поверхности должны быть конечными")
+    if not 0.0 <= miscut < 90.0:
+        raise ValueError("Угол miscut должен лежать в диапазоне [0°, 90°)")
+
+    n0 = cell.plane_normal(hkl)
+    u0 = cell.direct_direction(uvw)
+    # Project to the mathematical plane to suppress round-off in non-cubic
+    # cells; the exact index condition above remains the authoritative check.
+    u0 = _unit(u0 - n0 * float(np.dot(u0, n0)), "Ось u в плоскости среза")
+    v0 = _unit(np.cross(n0, u0), "Ось v в плоскости среза")
+
+    twist_rotation = rotation_matrix(n0, twist)
+    u_twisted = _unit(twist_rotation @ u0, "Повернутая ось u")
+    v_twisted = _unit(twist_rotation @ v0, "Повернутая ось v")
+
+    if miscut == 0.0:
+        n_actual, u_actual, v_actual = n0, u_twisted, v_twisted
+    else:
+        psi = math.radians(miscut_azimuth)
+        tilt_direction = (
+            math.cos(psi) * u_twisted + math.sin(psi) * v_twisted
+        )
+        tilt_axis = _unit(np.cross(n0, tilt_direction), "Ось miscut")
+        miscut_rotation = rotation_matrix(tilt_axis, miscut)
+        n_actual = _unit(miscut_rotation @ n0, "Фактическая нормаль поверхности")
+        u_actual = _unit(miscut_rotation @ u_twisted, "Фактическая ось u")
+        v_actual = _unit(miscut_rotation @ v_twisted, "Фактическая ось v")
+
+    frame = np.column_stack((u_actual, v_actual, n_actual))
+    if (
+        not np.allclose(frame.T @ frame, np.eye(3), atol=1e-10)
+        or np.linalg.det(frame) < 0.999999999
+        or not np.allclose(np.cross(n_actual, u_actual), v_actual, atol=1e-10)
+    ):
+        raise RuntimeError("Не удалось построить правый ортонормированный базис образца")
+    return n_actual, u_actual, v_actual
+
+
 def build_surface_orientation(cell: CellGeometry, surface_hkl: Iterable[int], in_plane_uvw: Iterable[int], surface_normal_lab: Iterable[float] = (0.0, 0.0, 1.0), in_plane_azimuth_deg: float = 0.0, miscut_x_deg: float = 0.0, miscut_y_deg: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Вернуть R₀ и базис держателя в кристаллических координатах.
 

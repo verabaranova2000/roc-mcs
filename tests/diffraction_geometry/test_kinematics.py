@@ -6,7 +6,8 @@ import pytest
 from roc_mcs.theory.crystals import get_crystal_model
 from roc_mcs.diffraction_geometry import (
     MotorAxis, apply_motor_angles, assess_surface_path, build_cell_geometry,
-    build_surface_orientation, calculate_geometry, rotation_matrix, solve_motor_angles,
+    build_sample_surface_frame, build_surface_orientation, calculate_geometry,
+    rotation_matrix, solve_motor_angles,
 )
 
 
@@ -123,3 +124,57 @@ def test_stage_axis_follows_previous_goniometer_stage_rotation():
     expected = rotation_matrix((0, 0, 1), 90.0) @ rotation_matrix((1, 0, 0), 90.0)
     assert np.allclose(stage_result, expected, atol=1e-12)
     assert not np.allclose(stage_result, lab_result, atol=1e-6)
+
+
+def test_sample_surface_frame_models_x_cut_twist_with_right_hand_sign():
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    angle = math.radians(21.0)
+    normal, u_axis, v_axis = build_sample_surface_frame(
+        cell, (1, 0, 0), (0, 1, 0), in_plane_rotation_deg=21.0
+    )
+    assert np.allclose(normal, (1, 0, 0), atol=1e-12)
+    assert np.allclose(u_axis, (0, math.cos(angle), math.sin(angle)), atol=1e-12)
+    assert np.allclose(v_axis, (0, -math.sin(angle), math.cos(angle)), atol=1e-12)
+    frame = np.column_stack((u_axis, v_axis, normal))
+    assert frame.T @ frame == pytest.approx(np.eye(3), abs=1e-12)
+    assert np.linalg.det(frame) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_sample_surface_frame_miscut_tilts_normal_toward_defined_azimuth():
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    alpha = math.radians(3.0)
+    n0, u0, v0 = build_sample_surface_frame(cell, (1, 0, 0), (0, 1, 0))
+    normal, u_axis, v_axis = build_sample_surface_frame(
+        cell, (1, 0, 0), (0, 1, 0),
+        in_plane_rotation_deg=21.0, miscut_angle_deg=3.0, miscut_azimuth_deg=0.0,
+    )
+    u_twisted = np.array((0.0, math.cos(math.radians(21.0)), math.sin(math.radians(21.0))))
+    expected_normal = math.cos(alpha) * n0 + math.sin(alpha) * u_twisted
+    assert normal == pytest.approx(expected_normal, abs=1e-12)
+    assert math.degrees(math.acos(np.clip(np.dot(n0, normal), -1.0, 1.0))) == pytest.approx(3.0)
+    assert np.cross(normal, u_axis) == pytest.approx(v_axis, abs=1e-12)
+    assert np.linalg.det(np.column_stack((u_axis, v_axis, normal))) == pytest.approx(1.0)
+
+
+def test_sample_surface_frame_validates_miscut_angles_and_plane_indices():
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    with pytest.raises(ValueError, match="лежать в плоскости"):
+        build_sample_surface_frame(cell, (1, 0, 0), (1, 0, 0))
+    with pytest.raises(ValueError, match="miscut"):
+        build_sample_surface_frame(cell, (1, 0, 0), (0, 1, 0), miscut_angle_deg=90.0)
+    with pytest.raises(ValueError, match="конечными"):
+        build_sample_surface_frame(cell, (1, 0, 0), (0, 1, 0), in_plane_rotation_deg=float("nan"))
+
+
+def test_miscut_azimuth_is_irrelevant_when_miscut_magnitude_is_zero():
+    cell = build_cell_geometry((4.9, 4.9, 5.4), (90, 90, 120))
+    frame_a = build_sample_surface_frame(cell, (0, 0, 1), (1, 0, 0), 17.0, 0.0, -135.0)
+    frame_b = build_sample_surface_frame(cell, (0, 0, 1), (1, 0, 0), 17.0, 0.0, 72.0)
+    for vector_a, vector_b in zip(frame_a, frame_b):
+        assert vector_a == pytest.approx(vector_b, abs=1e-12)
+
+
+def test_sample_surface_frame_rejects_boolean_angles():
+    cell = build_cell_geometry((5.0, 5.0, 5.0), (90, 90, 90))
+    with pytest.raises(ValueError, match="не логическими"):
+        build_sample_surface_frame(cell, (1, 0, 0), (0, 1, 0), in_plane_rotation_deg=True)

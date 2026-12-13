@@ -248,6 +248,27 @@ class RockingSimulatorWindow(QMainWindow):
             )
         form.addRow("Поверхность (hₛkₛlₛ):", self._triple_row(self.surface_spins))
         form.addRow("Направление [uvw]:", self._triple_row(self.uvw_spins))
+        self.in_plane_rotation = self._dspin(-360.0, 360.0, 0.0, 4, 0.1, "°", 94)
+        self.in_plane_rotation.setToolTip(
+            "Азимут (twist) физической оси u относительно исходного кристаллографического "
+            "направления [uvw]. Активный правый поворот вокруг номинальной +нормали "
+            "поверхности: положительный угол переводит +u в сторону +v. Нормаль "
+            "поверхности при этом не меняется. Например, для X-среза и [010] задайте 21°."
+        )
+        self.miscut_angle = self._dspin(0.0, 89.9, 0.0, 4, 0.01, "°", 94)
+        self.miscut_angle.setToolTip(
+            "Угол miscut α: наклон фактической поверхности относительно номинальной "
+            "кристаллографической плоскости (hₛkₛlₛ). Это изменяет нормаль поверхности, "
+            "в отличие от in-plane rotation. Диапазон 0° ≤ α < 90°."
+        )
+        self.miscut_azimuth = self._dspin(-180.0, 180.0, 0.0, 4, 0.1, "°", 94)
+        self.miscut_azimuth.setToolTip(
+            "Азимут направления наклона miscut ψ: отсчитывается от +u к +v после "
+            "заданного поворота оси u в плоскости. При α=0° не влияет на геометрию."
+        )
+        form.addRow("Поворот оси u в плоскости φₛ:", self.in_plane_rotation)
+        form.addRow("Угол miscut α:", self.miscut_angle)
+        form.addRow("Азимут miscut ψ:", self.miscut_azimuth)
         self.sample_width = self._dspin(0.05, 200.0, 20.0, 3, 0.5, " mm", 94)
         self.sample_height = self._dspin(0.05, 200.0, 20.0, 3, 0.5, " mm", 94)
         self.sample_thickness = self._dspin(0.001, 50.0, 0.5, 4, 0.05, " mm", 94)
@@ -282,6 +303,8 @@ class RockingSimulatorWindow(QMainWindow):
         form.addRow(self.finite_thickness_enabled)
         form.addRow("Ролл монтажа вокруг G:", self.mount_roll)
         sample_note = QLabel(
+            "φₛ поворачивает прямоугольную ось u в плоскости без наклона нормали; "
+            "miscut α/ψ наклоняет саму нормаль. Это независимые от ролла вокруг G параметры. "
             "При выключенном учёте толщины сохраняется прежняя модель пересечения "
             "луча с прямоугольной поверхностью. При включении рассчитывается объёмный "
             "путь луча и распределённые геометрические вклады по глубине; поглощение, "
@@ -818,6 +841,9 @@ class RockingSimulatorWindow(QMainWindow):
             thickness_mm=self.sample_thickness.value(),
             finite_thickness_enabled=self.finite_thickness_enabled.isChecked(),
             mount_roll_about_G_deg=self.mount_roll.value(),
+            in_plane_rotation_deg=self.in_plane_rotation.value(),
+            miscut_angle_deg=self.miscut_angle.value(),
+            miscut_azimuth_deg=self.miscut_azimuth.value(),
         )
         parameters = SimulationParameters(
             wavelength_A=self.wavelength.value(),

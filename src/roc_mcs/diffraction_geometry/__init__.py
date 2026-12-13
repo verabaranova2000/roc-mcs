@@ -2,7 +2,7 @@
 from .kinematics import (
     CellGeometry, GeometryResult, MotorAxis, MotorSolution, SurfacePathResult,
     assess_surface_path, apply_motor_angles, build_cell_geometry,
-    build_surface_orientation, calculate_geometry, rotation_matrix,
+    build_sample_surface_frame, build_surface_orientation, calculate_geometry, rotation_matrix,
     solve_motor_angles,
 )
 from .ideal_beam_simulator import (
@@ -14,7 +14,7 @@ from .ideal_beam_simulator import (
 __all__ = [
     "CellGeometry", "GeometryResult", "MotorAxis", "MotorSolution",
     "SurfacePathResult", "assess_surface_path", "apply_motor_angles",
-    "build_cell_geometry", "build_surface_orientation", "calculate_geometry",
+    "build_cell_geometry", "build_sample_surface_frame", "build_surface_orientation", "calculate_geometry",
     "rotation_matrix", "solve_motor_angles", "BeamParameters",
     "DetectorParameters", "GoniometerParameters", "SampleParameters",
     "SimulationDiagnostics", "SimulationParameters", "SimulationResult",

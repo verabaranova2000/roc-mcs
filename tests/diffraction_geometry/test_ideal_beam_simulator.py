@@ -439,3 +439,57 @@ def test_finite_volume_integrated_weight_scales_with_thickness_in_unclipped_limi
     )
     assert ratio == pytest.approx(2.0, rel=1e-12)
     assert not np.allclose(result_thin.intensity, result_thick.intensity)
+
+
+def test_in_plane_twist_changes_plate_frame_without_changing_lattice_orientation(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    twisted = replace(
+        base, sample=replace(base.sample, in_plane_rotation_deg=21.0),
+    )
+    result_base = simulate_ideal_crystal_detector(quartz_cell, base)
+    result_twisted = simulate_ideal_crystal_detector(quartz_cell, twisted)
+    assert result_twisted.orientations_crystal_to_lab == pytest.approx(
+        result_base.orientations_crystal_to_lab, abs=1e-11
+    )
+    assert result_twisted.metadata["initial_surface_normal_lab"] == pytest.approx(
+        result_base.metadata["initial_surface_normal_lab"], abs=1e-11
+    )
+    assert not np.allclose(
+        result_twisted.metadata["initial_surface_u_lab"],
+        result_base.metadata["initial_surface_u_lab"], atol=1e-6,
+    )
+    assert result_twisted.metadata["sample_cut_orientation"]["in_plane_rotation_deg"] == 21.0
+
+
+def test_miscut_is_recorded_separately_from_twist_and_mount_roll(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    miscut = replace(
+        base, sample=replace(
+            base.sample, in_plane_rotation_deg=21.0,
+            miscut_angle_deg=1.5, miscut_azimuth_deg=35.0,
+        ),
+    )
+    result = simulate_ideal_crystal_detector(quartz_cell, miscut)
+    convention = result.metadata["sample_cut_orientation"]
+    assert convention["in_plane_rotation_deg"] == 21.0
+    assert convention["miscut_angle_deg"] == 1.5
+    assert convention["miscut_azimuth_deg"] == 35.0
+    assert "R_miscut" in convention["composition"]
+    assert result.metadata["parameters"]["sample"]["mount_roll_about_G_deg"] == 0.0
+    assert np.linalg.det(np.asarray(result.metadata["sample_basis_crystal"])) == pytest.approx(1.0)
+
+
+def test_sample_orientation_rejects_nonfinite_and_out_of_range_miscut(quartz_cell):
+    from dataclasses import replace
+
+    base = compact_parameters()
+    with pytest.raises(ValueError, match="miscut"):
+        invalid = replace(base, sample=replace(base.sample, miscut_angle_deg=90.0))
+        invalid.validate(quartz_cell)
+    with pytest.raises(ValueError, match="конечными"):
+        invalid = replace(base, sample=replace(base.sample, miscut_azimuth_deg=float("nan")))
+        invalid.validate(quartz_cell)
