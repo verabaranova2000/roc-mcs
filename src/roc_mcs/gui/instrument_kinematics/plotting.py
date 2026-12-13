@@ -163,6 +163,7 @@ def _draw_ring_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
         _line2d(ax, transform_points(path, g), view, color=style["text"], lw=1.0, zorder=4)
 
 def _draw_table_sample_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
+    """Draw the tabletop and the specimen resting on it without fictitious links."""
     style = style or _PLOT_THEMES["light"]
     table = transform_points(table_vertices(g), g)
     specimen = transform_points(sample_vertices(g), g)
@@ -170,6 +171,26 @@ def _draw_table_sample_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -
     _draw_box_edges_2d(ax, table, view, color=style["text"], lw=0.8, zorder=5)
     _draw_box_fill_2d(ax, specimen, view, style["sample"], style["text"], 0.42)
     _draw_box_edges_2d(ax, specimen, view, color=style["text"], lw=1.0, zorder=7)
+
+    # The polar placement is a coordinate vector, not a physical rod or support.
+    # Show it only in plan view, as a thin dashed arrow lying in the tabletop.
+    if view == "plan" and g.specimen_position_radius_mm > 1.0e-9:
+        st = state(g)
+        start, end = _project(np.vstack((st.sample_seat, st.sample_base_center)), "plan")
+        ax.annotate(
+            "", xy=end, xytext=start,
+            arrowprops=dict(arrowstyle="-|>", color=style["psi"], lw=0.75,
+                            linestyle=(0, (2.0, 2.0)), mutation_scale=7.0,
+                            shrinkA=1.0, shrinkB=1.0),
+            zorder=8,
+        )
+        midpoint = 0.5 * (start + end)
+        ax.text(float(midpoint[0]), float(midpoint[1]),
+                rf"$\rho={g.specimen_position_radius_mm:.1f}$ mm, "
+                rf"$\varphi={g.specimen_position_azimuth_deg:+.1f}^\circ$",
+                fontsize=5.8, color=style["psi"], ha="center", va="bottom",
+                bbox=dict(boxstyle="square,pad=0.10", fc=style["canvas"], ec="none", alpha=0.90),
+                zorder=9)
 
 def _draw_housing_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
     style = style or _PLOT_THEMES["light"]
@@ -756,14 +777,14 @@ def _draw_detector_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 
 
 def _psi_sample_locus(g: InstrumentGeometry, samples: int = 181) -> np.ndarray:
-    """LAB locus of the specimen seat while only the psi motor is swept.
+    """LAB locus of the actual specimen centre while only psi is swept.
 
-    beta_psi and omega are held fixed.  The horizontal psi-axis line is
-    invariant during this sweep; the seat moves on a circle of radius D3.
+    The in-plane placement is fixed in the carrier frame, so its centre moves
+    with the table. beta_psi and omega are held fixed.
     """
     angles = np.linspace(-180.0, 180.0, max(37, int(samples)))
     return np.asarray([
-        state(replace(g, psi_deg=float(angle))).sample_seat
+        state(replace(g, psi_deg=float(angle))).sample_center
         for angle in angles
     ], dtype=float)
 
@@ -806,14 +827,14 @@ def _draw_axis_bearing_angle_2d(ax, g: InstrumentGeometry, *, style=None) -> Non
 
 
 def _draw_psi_locus_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
-    """Show where the sample seat moves when only the psi motor is varied."""
+    """Show where the specimen centre moves when only the psi motor is varied."""
     style = style or _PLOT_THEMES["light"]
     locus = _psi_sample_locus(g)
     _line2d(ax, locus, view, color=style["psi"], lw=1.05,
             ls=(0, (2.0, 2.0)), alpha=0.78, zorder=6,
-            label="траектория посадки при изменении ψ")
-    reference = state(replace(g, psi_deg=0.0)).sample_seat
-    current = state(g).sample_seat
+            label="траектория центра образца при изменении ψ")
+    reference = state(replace(g, psi_deg=0.0)).sample_center
+    current = state(g).sample_center
     u0, v0 = _project(reference, view)
     uc, vc = _project(current, view)
     ax.plot(u0, v0, marker="o", ms=4.2, mfc=style["canvas"], mec=style["psi"], mew=1.0,
@@ -850,13 +871,13 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 
     ax.set_facecolor(style["canvas"])
     _draw_housing_3d(ax, g, style=style)
-    # The dashed orbit is the trace of the sample seat while psi changes and
-    # beta_psi / omega are held fixed. It is distinct from the axis-azimuth arc.
+    # The dashed orbit is the trace of the actual specimen centre while psi
+    # changes and beta_psi / omega are held fixed. It is not a physical linkage.
     psi_locus = _psi_sample_locus(g)
     ax.plot(psi_locus[:, 0], psi_locus[:, 1], psi_locus[:, 2],
             color=style["psi"], lw=0.9, alpha=0.72, linestyle=(0, (2, 2)),
-            label=r"траектория посадки при вращении $\psi$", zorder=2)
-    psi_reference = state(replace(g, psi_deg=0.0)).sample_seat
+            label=r"траектория центра образца при вращении $\psi$", zorder=2)
+    psi_reference = state(replace(g, psi_deg=0.0)).sample_center
     ax.scatter([psi_reference[0]], [psi_reference[1]], [psi_reference[2]],
                s=18, facecolors=style["canvas"], edgecolors=style["psi"], linewidths=0.9,
                depthshade=False, zorder=11)
@@ -871,8 +892,12 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             linestyle=(0,(4,2)), label="ось столика")
     ax.scatter(endpoints[:,0], endpoints[:,1], endpoints[:,2], color=style["arm"],
                edgecolors=style["canvas"], s=24, depthshade=False, zorder=10)
-    ax.scatter([st.sample_seat[0]], [st.sample_seat[1]], [st.sample_seat[2]],
-               color=style["omega"], s=22, depthshade=False)
+    # Mark the nominal tabletop reference only when it is not hidden by the
+    # specimen footprint. This marker is a datum, never a physical support.
+    if g.specimen_position_radius_mm > 1.0e-9:
+        ax.scatter([st.sample_seat[0]], [st.sample_seat[1]], [st.sample_seat[2]],
+                   marker="+", color=style["muted"], s=18, depthshade=False,
+                   label="номинальная точка отсчёта ρ")
 
     # Short, local segments of the mechanical axes.  Drawing full infinite-axis
     # surrogates distorted the 3D limits and made the instrument look tiny.
@@ -901,14 +926,9 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     else:
         _draw_silicon_monochromator_3d(ax, monochromator_trace, style=style)
 
-    # Body-frame triad at the specimen seat: arm, table width, table normal.
-    sample = st.sample_seat
-    triad_len = max(0.18*g.ring_radius_mm, 12.0)
-    for vec, color, label in ((st.table_arm_direction, style["arm"], "u: ось столика"),
-                              (np.cross(st.table_normal, st.table_arm_direction), style["psi"], "v: ширина"),
-                              (st.table_normal, style["omega"], "n: нормаль площадки")):
-        ax.quiver(sample[0], sample[1], sample[2], *(triad_len*vec),
-                  color=color, linewidth=1.0, arrow_length_ratio=0.16)
+    # No 3-D bar, hook or pivot is drawn between the nominal table reference
+    # and the translated specimen. The specimen is supported by the table face;
+    # its polar placement is a coordinate parameter, not a mechanical part.
 
     optical_points = (
         _monochromator_extent_points(monochromator_trace)
@@ -978,7 +998,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             f"утопление={g.detector_matrix_recess_mm:.1f} мм\n"
         )
     ax.text2D(0.02, 0.965,
-              f"Пунктир: траектория посадки при изменении ψ; сама ось ψ не поворачивается\n"
+              f"Пунктир: траектория центра образца при изменении ψ; сама ось ψ не поворачивается\n"
               f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
               f"Пучок: ΔZ={g.incident_beam_height_offset_mm:+.1f} мм; Z_LAB={beam_point[2]:+.1f} мм\n"
               f"{mono_caption}",
@@ -1049,7 +1069,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     e2u, e2v = _project(endpoints, "side")
     ax_a.text(e2u[1]-3.0, e2v[1]+5.0, "A", fontsize=6.4, fontweight="bold",
               color=style["arm"], ha="right", va="bottom")
-    ax_a.annotate("опорная точка образца", xy=(e2u[0],e2v[0]),
+    ax_a.annotate("номинальная точка отсчёта столика", xy=(e2u[0],e2v[0]),
                   xytext=(e2u[0]+17,e2v[0]+0.25*g.ring_radius_mm), fontsize=6.5,
                   color=style["omega"], arrowprops=dict(arrowstyle="-",lw=0.5,color=style["omega"]))
     # Dimensioning only in the nominal pose; never dimension a tilted projection as a true length.
@@ -1454,7 +1474,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                        offset=(0.16*g.ring_radius_mm, 0), text_shift=(4,0), style=style)
         _panel_limits_from_points(ax, np.vstack((all_points, incident_beam_point(g))),
                                   "end", pad_fraction=0.12, min_pad=10.0)
-        ax.text(0.02, 0.025, "Синяя пунктирная линия: траектория посадки при изменении ψ;\nβψ задаёт направление этой траектории.",
+        ax.text(0.02, 0.025, "Синяя пунктирная линия: траектория центра образца при изменении ψ;\nβψ задаёт направление этой траектории.",
             transform=ax.transAxes, fontsize=5.8, color=style["psi"], va="bottom",
             bbox=dict(boxstyle="square,pad=0.12", fc=style["canvas"], ec="none", alpha=0.90))
         ax.set_title("Кольцо и площадка в поперечной проекции", fontsize=7.0,

@@ -288,3 +288,18 @@ def test_detector_sidebar_exposes_only_mechanical_adjustments_and_one_shot_autoa
     assert "detector_auto_button.setAutoDefault(False)" in source
     assert "detector_auto_button.setDefault(False)" in source
     assert "detector_auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)" in source
+
+
+def test_sample_placement_ui_exposes_only_planar_translation_and_vertical_axis_yaw():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert '"specimen_placement"' in source
+    for field in (
+        "specimen_position_radius_mm",
+        "specimen_position_azimuth_deg",
+        "specimen_yaw_deg",
+    ):
+        assert source.count(field) >= 2
+    assert "specimen_pitch_deg" not in source
+    assert "specimen_roll_deg" not in source
+    assert "нижняя грань остаётся в полном плоском контакте" in source.lower()
+    assert "номинальной опорной точки столика" in source.lower()

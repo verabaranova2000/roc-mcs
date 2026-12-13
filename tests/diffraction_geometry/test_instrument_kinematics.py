@@ -9,7 +9,11 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (
     arm_endpoints,
     incident_beam_point,
     nominal_points,
+    ring_paths,
     sample_vertices,
+    sample_pose_matrix,
+    sample_transform_reference,
+    sample_transform_lab,
     omega_stage_bounds,
     state,
     table_vertices,
@@ -94,6 +98,169 @@ def test_specimen_base_must_fit_table_arm_length():
         g.validate()
 
 
+
+def test_specimen_moves_on_table_as_polar_radius_vector_without_moving_carrier():
+    g = InstrumentGeometry(
+        specimen_position_radius_mm=8.0,
+        specimen_position_azimuth_deg=20.0,
+        specimen_yaw_deg=0.0,
+        psi_deg=0.0,
+        omega_deg=0.0,
+    )
+    q = nominal_points(g)
+    st = state(g)
+    expected_offset = np.array((8.0*np.cos(np.deg2rad(20.0)),
+                                8.0*np.sin(np.deg2rad(20.0)), 0.0))
+    assert np.allclose(st.sample_base_center - st.sample_seat, expected_offset, atol=1e-10)
+    # The carrier/reference points are independent of the specimen placement.
+    baseline = nominal_points(InstrumentGeometry())
+    for key in ("sample_seat", "ring_attachment", "ring_center", "omega_axis_point"):
+        assert np.allclose(q[key], baseline[key], atol=1e-12)
+
+
+def test_specimen_yaw_is_about_its_own_centre_and_table_normal_only():
+    g0 = InstrumentGeometry(specimen_position_radius_mm=6.0,
+                            specimen_position_azimuth_deg=0.0,
+                            specimen_yaw_deg=0.0)
+    g1 = InstrumentGeometry(specimen_position_radius_mm=6.0,
+                            specimen_position_azimuth_deg=0.0,
+                            specimen_yaw_deg=37.0)
+    p0, p1 = sample_vertices(g0), sample_vertices(g1)
+    c0, c1 = state(g0).sample_center, state(g1).sample_center
+    assert np.allclose(c0, c1, atol=1e-12)
+    assert np.allclose(p0.mean(axis=0), c0, atol=1e-12)
+    assert np.allclose(p1.mean(axis=0), c1, atol=1e-12)
+    assert np.allclose(state(g1).sample_normal, (0.0, 0.0, 1.0), atol=1e-12)
+    assert np.linalg.norm(p1[1] - p1[0]) == pytest.approx(8.0)
+    assert np.linalg.norm(p1[2] - p1[1]) == pytest.approx(8.0)
+    assert not np.allclose(p0[0], p1[0])
+
+
+def test_sample_transform_lab_maps_local_body_coordinates_to_rendered_corners():
+    g = InstrumentGeometry(
+        psi_bearing_deg=-17.0, psi_deg=28.0, omega_deg=64.0,
+        specimen_position_radius_mm=7.0,
+        specimen_position_azimuth_deg=24.0,
+        specimen_yaw_deg=-31.0,
+    )
+    transform = sample_transform_lab(g)
+    hx, hy, hz = g.specimen_x_mm / 2, g.specimen_y_mm / 2, g.specimen_z_mm / 2
+    local = np.asarray((
+        (-hx, -hy, -hz, 1.0), (hx, -hy, -hz, 1.0),
+        (hx, hy, -hz, 1.0), (-hx, hy, -hz, 1.0),
+        (-hx, -hy, hz, 1.0), (hx, -hy, hz, 1.0),
+        (hx, hy, hz, 1.0), (-hx, hy, hz, 1.0),
+    ))
+    by_matrix = (transform @ local.T).T[:, :3]
+    by_geometry = transform_points(sample_vertices(g), g)
+    assert np.allclose(by_matrix, by_geometry, atol=2e-9)
+
+
+def test_specimen_pose_does_not_move_table_ring_axes_beam_or_detector():
+    from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
+
+    base = InstrumentGeometry(detector_enabled=True, detector_angle_deg=37.0)
+    moved = InstrumentGeometry(
+        **{
+            **base.__dict__,
+            "specimen_position_radius_mm": 8.0,
+            "specimen_position_azimuth_deg": 0.0,
+            "specimen_yaw_deg": 28.0,
+        }
+    )
+    base.validate()
+    moved.validate()
+
+    for key in ("sample_seat", "ring_center", "ring_attachment",
+                "omega_axis_point", "psi_axis_point", "psi_axis_direction"):
+        assert np.allclose(nominal_points(base)[key], nominal_points(moved)[key], atol=1e-12)
+    assert np.allclose(transform_points(table_vertices(base), base),
+                       transform_points(table_vertices(moved), moved), atol=1e-12)
+    base_ring = [transform_points(path, base) for path in ring_paths(base)]
+    moved_ring = [transform_points(path, moved) for path in ring_paths(moved)]
+    assert all(np.allclose(a, b, atol=1e-12) for a, b in zip(base_ring, moved_ring))
+    assert np.allclose(incident_beam_point(base), incident_beam_point(moved), atol=1e-12)
+    det0 = detector_assembly_geometry(base)
+    det1 = detector_assembly_geometry(moved)
+    assert np.allclose(det0.active_center, det1.active_center, atol=1e-12)
+
+
+def test_sample_bottom_face_has_full_planar_contact_after_translation_yaw_and_motors():
+    g = InstrumentGeometry(
+        specimen_position_radius_mm=8.0,
+        specimen_position_azimuth_deg=20.0,
+        specimen_yaw_deg=37.0,
+        psi_bearing_deg=23.0,
+        psi_deg=31.0,
+        omega_deg=-47.0,
+    )
+    st = state(g)
+    specimen_lab = transform_points(sample_vertices(g), g)
+    table_lab = transform_points(table_vertices(g), g)
+    # All four lower-face corners lie in the current table plane.
+    signed = (specimen_lab[:4] - st.sample_base_center) @ st.table_normal
+    assert np.allclose(signed, 0.0, atol=2e-9)
+    # The bottom and table top normals are parallel and the whole base is
+    # contained in the finite support rectangle (validated in table coordinates).
+    assert np.allclose(st.sample_normal, st.table_normal, atol=2e-9)
+    assert np.allclose(table_lab[[4, 5, 6, 7]] @ st.table_normal,
+                       np.full(4, table_lab[4] @ st.table_normal), atol=2e-9)
+
+
+def test_sample_pose_matrix_is_a_constrained_homogeneous_transform():
+    g = InstrumentGeometry(specimen_position_radius_mm=7.0,
+                           specimen_position_azimuth_deg=-30.0,
+                           specimen_yaw_deg=28.0)
+    transform = sample_pose_matrix(g)
+    assert transform.shape == (4, 4)
+    assert np.allclose(transform[3], (0.0, 0.0, 0.0, 1.0))
+    rotation = transform[:3, :3]
+    assert np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-12)
+    assert np.linalg.det(rotation) == pytest.approx(1.0, abs=1e-12)
+    # This model intentionally exposes no independent pitch/roll coordinates.
+    assert not hasattr(g, "specimen_pitch_deg")
+    assert not hasattr(g, "specimen_roll_deg")
+    lab_reference = sample_transform_reference(g)
+    assert lab_reference.shape == (4, 4)
+    assert np.allclose(lab_reference[:3, :3].T @ lab_reference[:3, :3], np.eye(3), atol=1e-12)
+
+
+
+def test_lab_sample_transform_matches_state_centre_and_frame_axes():
+    g = InstrumentGeometry(
+        psi_bearing_deg=23.0, psi_deg=31.0, omega_deg=-47.0,
+        specimen_position_radius_mm=8.0,
+        specimen_position_azimuth_deg=20.0,
+        specimen_yaw_deg=37.0,
+    )
+    transform = sample_transform_lab(g)
+    st = state(g)
+    assert np.allclose(transform[:3, 3], st.sample_center, atol=1e-12)
+    assert np.allclose(transform[:3, :3], st.sample_rotation, atol=1e-12)
+    assert np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-12)
+    assert np.linalg.det(transform[:3, :3]) == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(transform[:3, 2], st.table_normal, atol=1e-12)
+
+def test_sample_cannot_be_placed_with_partial_table_support():
+    g = InstrumentGeometry(specimen_position_radius_mm=10.0,
+                           specimen_position_azimuth_deg=90.0)
+    with pytest.raises(ValueError, match="Полное основание образца превышает ширину столика"):
+        g.validate()
+
+
+def test_sample_yaw_remains_fully_supported_for_square_base():
+    # The nominal point is flush with the table's rear edge; shift the centre
+    # slightly toward +u before yaw so every corner remains supported.
+    g = InstrumentGeometry(specimen_position_radius_mm=2.0,
+                           specimen_position_azimuth_deg=0.0,
+                           specimen_yaw_deg=45.0)
+    g.validate()
+    xy = sample_vertices(g)[:4, :2]
+    rear_edge = -0.5 * g.specimen_x_mm
+    assert np.all(xy[:, 0] >= rear_edge - 1e-12)
+    assert np.all(xy[:, 0] <= g.ring_to_sample_mm + 1e-12)
+    assert np.all(np.abs(xy[:, 1]) <= 0.5*g.table_width_mm + 1e-12)
+
 def test_omega_housing_top_is_referenced_to_table_underside():
     g = InstrumentGeometry(
         psi_axis_height_mm=91.0,
@@ -149,6 +316,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "detector_mount_plate_thickness_mm",
         "detector_scale_mount_depth_mm", "detector_scale_mount_width_mm",
         "detector_scale_mount_height_mm", "detector_scale_mount_embed_mm",
+        "specimen_position_radius_mm", "specimen_position_azimuth_deg", "specimen_yaw_deg",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

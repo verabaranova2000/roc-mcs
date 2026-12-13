@@ -19,7 +19,7 @@ def test_3d_panel_exposes_psi_sample_locus_and_separates_motor_angle():
     fig = make_panel_figure(InstrumentGeometry(psi_deg=31.0), "d")
     ax = fig.axes[0]
     labels = [line.get_label() for line in ax.lines]
-    assert any("траектория посадки" in label for label in labels)
+    assert any("траектория центра образца" in label for label in labels)
     text = " ".join(item.get_text() for item in ax.texts)
     assert "установка" in text and "мотор" in text
     fig.clear()
@@ -29,7 +29,7 @@ def test_end_view_shows_psi_motor_locus_and_reference_markers():
     fig = make_panel_figure(InstrumentGeometry(psi_bearing_deg=0.0, psi_deg=28.0), "b")
     ax = fig.axes[0]
     labels = [line.get_label() for line in ax.lines]
-    assert any("траектория посадки" in label for label in labels)
+    assert any("траектория центра образца" in label for label in labels)
     # The reference and current sample-seat markers are explicitly drawn.
     assert sum(1 for line in ax.lines if line.get_marker() == "o") >= 2
     fig.clear()

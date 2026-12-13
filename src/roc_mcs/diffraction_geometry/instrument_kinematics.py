@@ -53,8 +53,8 @@ class InstrumentGeometry:
     table_width_mm: float = 18.0
     table_thickness_mm: float = 3.0
 
-    # Specimen footprint and height in the carrier/table frame:
-    # x = along table arm, y = across table, z = up from the table top.
+    # Intrinsic specimen dimensions. In its local frame x/y span the base and
+    # z is the height; the local frame is yawed in the tabletop plane by chi.
     # The defaults deliberately make a visible upright block, not a thin tile.
     specimen_x_mm: float = 8.0
     specimen_y_mm: float = 8.0
@@ -133,6 +133,14 @@ class InstrumentGeometry:
     detector_scale_mount_height_mm: float = 14.0
     detector_scale_mount_embed_mm: float = 1.0
 
+    # Specimen placement on the tabletop.  These are the only additional
+    # specimen pose coordinates: a polar in-plane translation of its centre
+    # and a yaw about the tabletop normal.  Pitch/roll are deliberately not
+    # represented because the specimen base remains in full planar contact.
+    specimen_position_radius_mm: float = 0.0
+    specimen_position_azimuth_deg: float = 0.0
+    specimen_yaw_deg: float = 0.0
+
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
 
@@ -204,15 +212,31 @@ class InstrumentGeometry:
             raise ValueError("Зазор между корпусом ω и нижней плоскостью столика должен быть неотрицательным")
         if self.ring_radial_width_mm >= self.ring_radius_mm:
             raise ValueError("Радиальная ширина кольца должна быть меньше его радиуса")
-        if self.specimen_y_mm > self.table_width_mm + 1e-9:
+        if self.specimen_position_radius_mm < 0.0:
+            raise ValueError("Радиус-вектор положения образца должен быть неотрицательным")
+        footprint_xy = _sample_footprint_table_xy(self)
+        # Preserve the existing tabletop outline: its rear edge is one half
+        # of the nominal specimen length behind s0.  A yaw/translation is
+        # accepted only when the complete rectangular footprint stays inside
+        # this finite support area; no unmeasured apron is invented.
+        table_x_min = -0.5 * float(self.specimen_x_mm)
+        table_x_max = float(self.ring_to_sample_mm)
+        table_y_min = -0.5 * float(self.table_width_mm)
+        table_y_max = +0.5 * float(self.table_width_mm)
+        tol = 1.0e-9
+        if (np.any(footprint_xy[:, 0] < table_x_min - tol)
+                or np.any(footprint_xy[:, 0] > table_x_max + tol)):
             raise ValueError(
-                "Ширина основания образца превышает ширину столика; "
-                "уменьшите specimen_y_mm или увеличьте table_width_mm"
+                "Полное основание образца не помещается на длине столика. "
+                "Уменьшите ρ, измените φ/χ или увеличьте D1. "
+                f"Допустимый интервал X столика: [{table_x_min:.3f}, {table_x_max:.3f}] мм."
             )
-        if 0.5 * self.specimen_x_mm > self.ring_to_sample_mm + 1e-9:
+        if (np.any(footprint_xy[:, 1] < table_y_min - tol)
+                or np.any(footprint_xy[:, 1] > table_y_max + tol)):
             raise ValueError(
-                "Основание образца не помещается на длине столика; "
-                "ring_to_sample_mm должно быть не меньше specimen_x_mm / 2"
+                "Полное основание образца превышает ширину столика. "
+                "Уменьшите ρ, измените φ/χ или увеличьте ширину столика. "
+                f"Допустимый интервал Y столика: [{table_y_min:.3f}, {table_y_max:.3f}] мм."
             )
         if self.detector_enabled:
             from .detector_assembly import validate_detector_geometry
@@ -240,6 +264,11 @@ class InstrumentGeometry:
 class InstrumentState:
     sample_seat: np.ndarray
     sample_center: np.ndarray
+    sample_base_center: np.ndarray
+    sample_u_direction: np.ndarray
+    sample_v_direction: np.ndarray
+    sample_normal: np.ndarray
+    sample_rotation: np.ndarray
     omega_axis_point: np.ndarray
     omega_axis_direction: np.ndarray
     psi_axis_point: np.ndarray
@@ -258,6 +287,90 @@ def _unit(vector: Iterable[float]) -> np.ndarray:
     if n <= _EPS:
         raise ValueError("Нулевой вектор не задаёт направление оси")
     return v / n
+
+
+def _sample_footprint_table_xy(g: InstrumentGeometry) -> np.ndarray:
+    """Return the four base corners in table-plane coordinates (u, v).
+
+    The origin is the nominal sample-seat reference point.  The rectangle is
+    translated by its polar centre offset and rotated only about +n_table.
+    Its lower face therefore remains z=0 for every admissible pose.
+    """
+    hx = 0.5 * float(g.specimen_x_mm)
+    hy = 0.5 * float(g.specimen_y_mm)
+    phi = math.radians(float(g.specimen_position_azimuth_deg))
+    yaw = math.radians(float(g.specimen_yaw_deg))
+    rho = float(g.specimen_position_radius_mm)
+    c, s = math.cos(yaw), math.sin(yaw)
+    centre = np.array((rho * math.cos(phi), rho * math.sin(phi)), dtype=float)
+    corners = np.array(((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)), dtype=float)
+    rotation_2d = np.array(((c, -s), (s, c)), dtype=float)
+    return corners @ rotation_2d.T + centre
+
+
+def _sample_pose_matrix_unchecked(g: InstrumentGeometry) -> np.ndarray:
+    """Internal transform builder; caller has already validated ``g``."""
+    phi = math.radians(float(g.specimen_position_azimuth_deg))
+    yaw = math.radians(float(g.specimen_yaw_deg))
+    rho = float(g.specimen_position_radius_mm)
+    c, s = math.cos(yaw), math.sin(yaw)
+    matrix = np.eye(4, dtype=float)
+    matrix[:3, :3] = np.array(
+        ((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0)), dtype=float
+    )
+    matrix[:3, 3] = (
+        rho * math.cos(phi),
+        rho * math.sin(phi),
+        0.5 * float(g.specimen_z_mm),
+    )
+    return matrix
+
+
+def sample_pose_matrix(g: InstrumentGeometry) -> np.ndarray:
+    """Return the constrained homogeneous transform ``table <- specimen``.
+
+    The specimen-local origin is its geometric centre. The table frame has
+    axes (u along the radial arm, v across the arm, n normal to the tabletop)
+    and origin at the nominal sample-seat reference point. Only translation
+    in the tabletop plane and yaw about n are represented; the translation
+    places the lower face at n=0 exactly. This is a constrained subset of
+    SE(3), not a free six-degree-of-freedom pose.
+    """
+    g.validate()
+    return _sample_pose_matrix_unchecked(g)
+
+
+def sample_transform_reference(g: InstrumentGeometry) -> np.ndarray:
+    """Return ``LAB_reference <- specimen`` at ``psi=omega=0``.
+
+    The local table frame is rooted at the nominal seat reference point.  Its
+    basis columns are (table arm, table width, table normal).  Motor rotations
+    are applied later by :func:`transform_points` / :func:`state`.
+    """
+    q = nominal_points(g)
+    table_basis = np.column_stack((
+        q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
+    ))
+    pose = _sample_pose_matrix_unchecked(g)
+    result = np.eye(4, dtype=float)
+    result[:3, :3] = table_basis @ pose[:3, :3]
+    result[:3, 3] = q["sample_seat"] + table_basis @ pose[:3, 3]
+    return result
+
+
+def sample_transform_lab(g: InstrumentGeometry) -> np.ndarray:
+    """Return the current homogeneous transform ``LAB <- specimen frame``.
+
+    The specimen frame origin is its geometric centre; its local z axis is
+    the normal to the tabletop. The returned matrix includes carrier motor
+    rotations (psi then omega), polar tabletop translation and specimen yaw.
+    It is a mechanical sample-body transform, not a crystal UB matrix.
+    """
+    st = state(g)
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = st.sample_rotation
+    transform[:3, 3] = st.sample_center
+    return transform
 
 
 def _rotate_about_line(points: np.ndarray, axis_point: np.ndarray,
@@ -321,7 +434,12 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
 
 
 def transform_points(points: np.ndarray, g: InstrumentGeometry) -> np.ndarray:
-    """Apply psi about the carrier's horizontal axis, then outer LAB omega."""
+    """Apply the carrier's psi rotation, then its outer LAB omega rotation.
+
+    The input points may be table or specimen points already expressed in the
+    nominal carrier reference geometry. The sample-relative pose is composed
+    before this function; this function does not create any sample pivot.
+    """
     q = nominal_points(g)
     after_psi = _rotate_about_line(
         points, q["psi_axis_point"], q["psi_axis_direction"], g.psi_deg
@@ -343,12 +461,27 @@ def state(g: InstrumentGeometry) -> InstrumentState:
     seat = transform_points(q["sample_seat"], g)
     arm_dir = _unit(rotation @ q["table_arm_direction"])
     normal = _unit(rotation @ q["table_normal"])
-    sample_center = seat + 0.5 * g.specimen_z_mm * normal
+    table_basis = np.column_stack((
+        q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
+    ))
+    pose = _sample_pose_matrix_unchecked(g)
+    sample_center_reference = q["sample_seat"] + table_basis @ pose[:3, 3]
+    sample_center = transform_points(sample_center_reference, g)
+    sample_base_center = sample_center - 0.5 * g.specimen_z_mm * normal
+    sample_rotation = rotation @ table_basis @ pose[:3, :3]
+    sample_u = _unit(sample_rotation[:, 0])
+    sample_v = _unit(sample_rotation[:, 1])
+    sample_normal = _unit(sample_rotation[:, 2])
     ring_attach = transform_points(q["ring_attachment"], g)
     arm_dz = float(ring_attach[2] - seat[2])
     return InstrumentState(
         sample_seat=seat,
         sample_center=sample_center,
+        sample_base_center=sample_base_center,
+        sample_u_direction=sample_u,
+        sample_v_direction=sample_v,
+        sample_normal=sample_normal,
+        sample_rotation=sample_rotation,
         omega_axis_point=q["omega_axis_point"],
         omega_axis_direction=q["omega_axis_direction"],
         psi_axis_point=psi_point,
@@ -388,12 +521,16 @@ def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
 def table_vertices(g: InstrumentGeometry) -> np.ndarray:
     """Eight table corners; upper face coincides with the sample-seat plane.
 
-    The plate extends half the specimen footprint beyond the seat centre so
-    that the complete specimen base is supported by the table.
+    The rear edge preserves the original nominal support boundary: half the
+    specimen length behind the reference seat. A translated/yawed specimen
+    is validated against this finite surface; no unmeasured extension is added.
     """
     q = nominal_points(g)
     u, v, n = q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
     seat = q["sample_seat"]
+    # Preserve the original tabletop outline instead of inventing a wider
+    # rear apron. If a yawed base would overhang this edge, the pose validator
+    # rejects it until the sample centre is translated into the support area.
     x0 = -0.5 * g.specimen_x_mm
     x1 = g.ring_to_sample_mm
     half_w = 0.5 * g.table_width_mm
@@ -408,16 +545,31 @@ def table_vertices(g: InstrumentGeometry) -> np.ndarray:
 
 
 def sample_vertices(g: InstrumentGeometry) -> np.ndarray:
-    """Upright rectangular block; its lower face lies exactly on table top."""
+    """Return the upright specimen prism with a fully supported base.
+
+    Vertices are expressed in the nominal reference geometry.  The base is
+    generated by the constrained homogeneous table-to-specimen transform:
+    polar in-plane translation + yaw about the tabletop normal.  No pitch or
+    roll is permitted, so all four lower corners remain coplanar with the
+    tabletop and validation guarantees that the complete footprint is inside
+    the support surface.
+    """
     q = nominal_points(g)
-    u, v, n = q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
-    seat = q["sample_seat"]
-    hx, hy = 0.5 * g.specimen_x_mm, 0.5 * g.specimen_y_mm
-    vertices = []
-    for h in (0.0, g.specimen_z_mm):
-        for x, y in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)):
-            vertices.append(seat + x * u + y * v + h * n)
-    return np.asarray(vertices, dtype=float)
+    table_basis = np.column_stack((
+        q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
+    ))
+    pose = _sample_pose_matrix_unchecked(g)
+    hx, hy, hz = (0.5 * g.specimen_x_mm,
+                  0.5 * g.specimen_y_mm,
+                  0.5 * g.specimen_z_mm)
+    local_vertices = np.asarray((
+        (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+        (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz),
+    ), dtype=float)
+    # Column-vector homogeneous convention, then convert table-frame
+    # coordinates to the nominal LAB reference geometry.
+    specimen_table = local_vertices @ pose[:3, :3].T + pose[:3, 3]
+    return q["sample_seat"] + specimen_table @ table_basis.T
 
 
 def omega_stage_bounds(g: InstrumentGeometry) -> tuple[np.ndarray, np.ndarray]:
@@ -476,6 +628,35 @@ def self_test() -> None:
                 d0 = np.linalg.norm(refs[:, None, :] - refs[None, :, :], axis=2)
                 d1 = np.linalg.norm(moved[:, None, :] - moved[None, :, :], axis=2)
                 assert np.allclose(d0, d1, atol=2e-8)
+
+    # Specimen placement is a constrained tabletop pose: no tilt, full base
+    # contact and full support for translation/yaw combinations.
+    for rho, phi, yaw in ((2.0, 0.0, 45.0), (18.0, 0.0, 30.0),
+                          (12.0, 12.0, -25.0), (5.0, -35.0, 90.0)):
+        g = InstrumentGeometry(
+            specimen_position_radius_mm=rho,
+            specimen_position_azimuth_deg=phi,
+            specimen_yaw_deg=yaw,
+            psi_deg=31.0,
+            omega_deg=-47.0,
+        )
+        g.validate()
+        st = state(g)
+        verts = transform_points(sample_vertices(g), g)
+        table = transform_points(table_vertices(g), g)
+        # Lower face is coplanar with the current tabletop plane.
+        signed_base = (verts[:4] - st.sample_base_center) @ st.table_normal
+        assert np.allclose(signed_base, 0.0, atol=tol)
+        # Every base corner lies on the finite tabletop rectangle in local
+        # table coordinates (full support, not a point or edge contact).
+        q = nominal_points(g)
+        ref_xy = (sample_vertices(g)[:4] - q["sample_seat"]) @ np.column_stack((
+            q["table_arm_direction"], q["table_width_axis"]
+        ))
+        assert np.all(ref_xy[:, 0] >= -0.5*g.specimen_x_mm-tol)
+        assert np.all(ref_xy[:, 0] <= g.ring_to_sample_mm+tol)
+        assert np.all(np.abs(ref_xy[:, 1]) <= 0.5*g.table_width_mm+tol)
+        assert np.allclose(st.sample_rotation[:, 2], st.table_normal, atol=tol)
 
     # The orientation composition is identical to the ROC-MCS shared motor core.
     from .kinematics import MotorAxis, apply_motor_angles

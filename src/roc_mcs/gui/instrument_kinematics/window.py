@@ -38,7 +38,7 @@ from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, 
 
 
 PARAMETER_GROUP_KEYS = (
-    "kinematics", "incident_beam", "angular_pose", "receiving_ring", "table", "specimen", "omega_stage"
+    "kinematics", "incident_beam", "angular_pose", "receiving_ring", "table", "specimen", "specimen_placement", "omega_stage"
 )
 
 PARAMETER_GROUPS = (
@@ -96,12 +96,23 @@ PARAMETER_GROUPS = (
     (
         "ОБРАЗЕЦ", True,
         (
-            ("specimen_x_mm", "X · основание вдоль столика", 1, 100, 0.5, 1, " мм",
-             "Размер прямоугольного основания вдоль продольной оси столика."),
-            ("specimen_y_mm", "Y · основание поперёк", 1, 100, 0.5, 1, " мм",
-             "Размер прямоугольного основания поперёк столика."),
+            ("specimen_x_mm", "Xₛ · размер основания", 1, 100, 0.5, 1, " мм",
+             "Размер основания вдоль собственной оси Xₛ образца. При χ≠0 эта сторона поворачивается в плоскости столика вместе с образцом."),
+            ("specimen_y_mm", "Yₛ · размер основания", 1, 100, 0.5, 1, " мм",
+             "Размер основания вдоль собственной оси Yₛ образца. При χ≠0 эта сторона поворачивается в плоскости столика вместе с образцом."),
             ("specimen_z_mm", "Z · высота", 1, 200, 0.5, 1, " мм",
-             "Высота образца от нижней грани, лежащей на верхней поверхности столика."),
+             "Высота образца от нижней грани. Нижняя грань остаётся в полном плоском контакте с верхней поверхностью столика."),
+        ),
+    ),
+    (
+        "ПОЛОЖЕНИЕ ОБРАЗЦА НА СТОЛИКЕ", True,
+        (
+            ("specimen_position_radius_mm", "ρ · радиус-вектор центра", 0, 500, 0.1, 2, " мм",
+             "Длина плоского радиус-вектора от номинальной опорной точки столика до проекции геометрического центра образца. Перемещает весь образец по верхней плоскости; кольцо и столик остаются неподвижными относительно carrier."),
+            ("specimen_position_azimuth_deg", "φ · направление радиус-вектора", -180, 180, 0.5, 2, "°",
+             "Азимут радиус-вектора в плоскости столика: 0° — вдоль продольного звена к кольцу, +90° — поперёк в направлении +v. При ρ=0 угол не меняет положение центра."),
+            ("specimen_yaw_deg", "χ · поворот на столике", -180, 180, 0.5, 2, "°",
+             "Поворот образца вокруг собственной оси через геометрический центр, параллельной нормали столика. Нижняя грань остаётся параллельной столу и полностью поддержанной; наклоны не допускаются."),
         ),
     ),
     (
@@ -722,6 +733,16 @@ class InstrumentKinematicsWindow(QMainWindow):
         ))
         table_tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(current_state.table_normal[2])))))
         delta_psi_norm = float((delta_psi @ delta_psi) ** 0.5)
+        sample_center = current_state.sample_center
+        sample_base_center = current_state.sample_base_center
+        sample_pose_note = (
+            f"Положение образца на столике: ρ={self.geometry_model.specimen_position_radius_mm:.2f} мм, "
+            f"φ={self.geometry_model.specimen_position_azimuth_deg:+.2f}°, "
+            f"χ={self.geometry_model.specimen_yaw_deg:+.2f}°; "
+            f"центр LAB=({sample_center[0]:+.2f}, {sample_center[1]:+.2f}, {sample_center[2]:+.2f}) мм; "
+            f"контактное основание=({sample_base_center[0]:+.2f}, {sample_base_center[1]:+.2f}, "
+            f"{sample_base_center[2]:+.2f}) мм.\n"
+        )
         beam_point = incident_beam_point(self.geometry_model)
         eccentricity = math.hypot(
             self.geometry_model.omega_eccentricity_x_mm,
@@ -740,7 +761,7 @@ class InstrumentKinematicsWindow(QMainWindow):
                 f"AdvaPIX TPX3: γD={self.geometry_model.detector_angle_deg:+.2f}°; "
                 f"вылет от aω={self.geometry_model.detector_distance_mm:.1f} мм; "
                 f"фактическое расстояние образец—центр матрицы="
-                f"{detector.sample_to_active_distance_mm:.2f} мм; "
+                f"{math.dist(detector.active_center, sample_center):.2f} мм; "
                 f"ΔZ матрицы={self.geometry_model.detector_vertical_offset_mm:+.2f} мм.\n"
             )
         monochromator_note = "Монохроматор Si: отображение выключено; действует прежний луч +X.\n"
@@ -777,10 +798,12 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"Наклон нормали столика к вертикали = {table_tilt:.2f}°\n"
             f"Линия пучка: Z_LAB={beam_point[2]:+.2f} мм; "
             f"ΔZ относительно номинального столика={self.geometry_model.incident_beam_height_offset_mm:+.2f} мм\n"
-            f"Смещение посадки от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
+            f"Смещение номинальной точки столика от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
             f"{delta_psi[1]:+.2f}, {delta_psi[2]:+.2f}) мм; |ΔS|={delta_psi_norm:.2f} мм\n"
             f"ΔZ продольного звена: {dz:+.3e} мм\n"
             "Различие: βψ меняет НАПРАВЛЕНИЕ оси; ψ двигает узел ВОКРУГ оси.\n"
+            + sample_pose_note
+            + "Поза образца ограничена плоским переносом и yaw; наклонов нет, вся нижняя грань поддержана.\n"
             + monochromator_note
             + detector_note
             + beta_omega_note

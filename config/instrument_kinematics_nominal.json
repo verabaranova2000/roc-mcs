@@ -28,5 +28,8 @@
   "monochromator_crystal_width_mm": 20.0,
   "monochromator_roll_deg": 0.0,
   "monochromator_line_source": "project_calibrated",
-  "monochromator_cell_source": "nist_codata_2018"
+  "monochromator_cell_source": "nist_codata_2018",
+  "specimen_position_radius_mm": 0.0,
+  "specimen_position_azimuth_deg": 0.0,
+  "specimen_yaw_deg": 0.0
 }
