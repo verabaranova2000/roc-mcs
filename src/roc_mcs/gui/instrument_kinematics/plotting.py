@@ -188,7 +188,9 @@ def _setup_2d(ax, title: str, xlabel: str, ylabel: str, *, style=None) -> None:
         spine.set_color(style["border"])
         spine.set_linewidth(0.7)
     ax.set_facecolor(style["canvas"])
-    ax.set_aspect("equal", adjustable="box")
+    # Equal data units are applied after the view limits are established in
+    # make_figure()/make_panel_figure(); doing it here causes Matplotlib to
+    # log "Ignoring fixed ... limits" while the model draws its initial extent.
     ax.grid(False)
 
 def _draw_axis_2d(ax, point: np.ndarray, direction: np.ndarray, view: str,
@@ -1620,6 +1622,12 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
              f"основание образца лежит на верхней плоскости столика   |   "
              f"βψ(установка)={g.psi_bearing_deg:+.2f}°   ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°",
              fontsize=7.0,color=style["arm"],ha="left",va="center")
+    for axes in (ax_a, ax_b, ax_c):
+        axes.set_aspect("equal", adjustable="datalim")
+        # Keep autoscale enabled so aspect-driven limit expansion is intentional
+        # and Matplotlib does not warn that the user's explicit extent is ignored.
+        axes.set_autoscalex_on(True)
+        axes.set_autoscaley_on(True)
     return fig
 
 def _panel_limits_from_points(ax, points, view: str, *, pad_fraction: float = 0.08,
@@ -1766,6 +1774,8 @@ def apply_panel_view_limits(ax, panel_key: str, limits) -> None:
     else:
         ax.set_xlim(limits[0])
         ax.set_ylim(limits[1])
+        ax.set_autoscalex_on(True)
+        ax.set_autoscaley_on(True)
 
 def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light"):
     """Create one independent scientific view: A, B, C or D (interactive 3D).
@@ -1942,6 +1952,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
              f"ΔZ продольной оси = {dz:+.2e} mm   ·   βψ(установка)={g.psi_bearing_deg:+.2f}°   "
              f"ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°",
              fontsize=7.0, color=style["arm"], ha="left", va="bottom")
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_autoscalex_on(True)
+    ax.set_autoscaley_on(True)
     remember_default_panel_view(ax, key)
-    fig.subplots_adjust(left=0.09, right=0.99, bottom=0.09, top=0.94)
+    fig.subplots_adjust(left=0.065, right=0.995, bottom=0.075, top=0.975)
     return fig

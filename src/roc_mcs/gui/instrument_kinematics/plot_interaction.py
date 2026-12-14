@@ -181,6 +181,10 @@ class InstrumentCanvasInteraction:
             y_anchor + (y0 - y_anchor) * factor,
             y_anchor + (y1 - y_anchor) * factor,
         )
+        # Re-enable aspect-driven data-limit expansion after explicit pan/zoom.
+        # This keeps equal millimetres on screen without logging fixed-limit warnings.
+        axes.set_autoscalex_on(True)
+        axes.set_autoscaley_on(True)
 
     @staticmethod
     def _zoom_3d(axes, factor: float) -> None:
@@ -252,6 +256,8 @@ class InstrumentCanvasInteraction:
         dy = -dy_pixels * (y1 - y0) / state["height"]
         axes.set_xlim(x0 + dx, x1 + dx)
         axes.set_ylim(y0 + dy, y1 + dy)
+        axes.set_autoscalex_on(True)
+        axes.set_autoscaley_on(True)
 
     @staticmethod
     def _zoom_3d_drag(axes, state: dict, dy_pixels: float) -> None:

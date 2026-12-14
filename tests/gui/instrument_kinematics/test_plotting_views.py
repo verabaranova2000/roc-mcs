@@ -459,3 +459,101 @@ def test_detector_scale_and_table_are_built_in_the_same_physical_depth_mesh(monk
     )
     # One collection contains both the detector scale side facets and table faces.
     assert len(captured["polygons"]) > 150
+
+
+def test_orthographic_panels_fill_the_available_figure_area_without_distorting_scale():
+    for key in "abc":
+        figure = make_panel_figure(InstrumentGeometry(), key)
+        axes = figure.axes[0]
+        assert axes.get_aspect() == 1.0
+        assert axes.get_adjustable() == "datalim"
+        assert axes.get_autoscalex_on() and axes.get_autoscaley_on()
+        assert figure.subplotpars.left == pytest.approx(0.065)
+        assert figure.subplotpars.right == pytest.approx(0.995)
+        assert figure.subplotpars.bottom == pytest.approx(0.075)
+        assert figure.subplotpars.top == pytest.approx(0.975)
+        FigureCanvasAgg(figure)
+        figure.canvas.draw()
+        # Equal physical units are retained; the available axes box is not
+        # reduced to a small centred rectangle by adjustable='box'.
+        assert axes.get_position().width > 0.85
+        assert axes.get_position().height > 0.82
+        figure.clear()
+
+
+def test_vtk_scene_primitives_reuse_the_validated_domain_geometry():
+    import numpy as np
+    from roc_mcs.diffraction_geometry.instrument_kinematics import (
+        arm_endpoints, nominal_points, ring_paths, sample_vertices,
+        state, table_vertices, transform_points,
+    )
+    from roc_mcs.gui.instrument_kinematics.vtk_scene import build_instrument_scene_data
+
+    geometry = InstrumentGeometry(
+        omega_deg=21.0, psi_deg=-13.0, psi_bearing_deg=17.0,
+        specimen_position_radius_mm=4.0, specimen_position_azimuth_deg=28.0,
+    )
+    scene = build_instrument_scene_data(geometry, "dark")
+    expected_table = transform_points(table_vertices(geometry), geometry)
+    expected_sample = transform_points(sample_vertices(geometry), geometry)
+    expected_ring = np.vstack([transform_points(path, geometry) for path in ring_paths(geometry)])
+    scene_table_points = np.vstack(scene.solids["table"])
+    scene_sample_points = np.vstack(scene.solids["sample"])
+    scene_ring_points = np.vstack(scene.solids["ring_face"])
+
+    assert np.all(np.isfinite(scene_table_points))
+    assert np.all(np.isfinite(scene_sample_points))
+    assert np.all(np.isfinite(scene_ring_points))
+    assert scene.solids["table"]
+    assert scene.solids["sample"]  # five faces: tabletop-contacting underside is omitted
+    assert len(scene.solids["ring_face"]) == 384
+    assert np.allclose(np.min(scene_table_points, axis=0), np.min(expected_table, axis=0))
+    assert np.allclose(np.max(scene_table_points, axis=0), np.max(expected_table, axis=0))
+    assert np.allclose(np.min(scene_sample_points, axis=0), np.min(expected_sample, axis=0))
+    assert np.allclose(np.max(scene_sample_points, axis=0), np.max(expected_sample, axis=0))
+    # The solid ring uses a denser, closed 96-facet mesh than the 181-point
+    # line paths used for annotations; the tessellation error is sub-0.1 mm.
+    assert np.max(np.abs(np.min(scene_ring_points, axis=0) - np.min(expected_ring, axis=0))) < 0.1
+    assert np.max(np.abs(np.max(scene_ring_points, axis=0) - np.max(expected_ring, axis=0))) < 0.1
+    assert np.allclose(arm_endpoints(geometry)[0], state(geometry).sample_seat)
+    assert np.all(np.isfinite(scene.bounds))
+    assert scene.initial_camera_direction == (1.7, -2.3, 1.6)
+
+
+def test_vtk_scene_detector_components_are_generated_only_when_detector_is_enabled():
+    from roc_mcs.gui.instrument_kinematics.vtk_scene import build_instrument_scene_data
+
+    disabled = build_instrument_scene_data(InstrumentGeometry(detector_enabled=False))
+    enabled = build_instrument_scene_data(InstrumentGeometry(detector_enabled=True))
+    assert not disabled.solids["detector_scale"]
+    assert len(enabled.solids["detector_scale"]) >= 96
+    assert enabled.solids["detector_metal"]
+    assert enabled.solids["detector_body"]
+    assert enabled.solids["detector_glass"]
+    assert len(enabled.translucent["sensor"]) == 6
+    assert any("AdvaPIX TPX3" in label for _, label, _ in enabled.labels)
+
+
+def test_vtk_scene_preserves_the_configured_silicon_optic_and_two_wavelength_beam(_xraylib_for_mono_plots):
+    import numpy as np
+    from roc_mcs.gui.instrument_kinematics.vtk_scene import build_instrument_scene_data
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="400",
+        monochromator_roll_deg=12.0,
+        beam_envelope_enabled=True,
+        beam_input_width_mm=8.25,
+        beam_input_height_mm=14.08,
+    )
+    scene = build_instrument_scene_data(geometry)
+    assert len(scene.solids["monochromator"]) == 6
+    assert scene.lines["beam"]
+    assert scene.lines["kalpha2"]
+    assert scene.translucent["beam"]
+    assert scene.translucent["kalpha2"]
+    assert any(label == "Kα₁" for _, label, _ in scene.labels)
+    assert any(label == "Kα₂" for _, label, _ in scene.labels)
+    for group in (*scene.solids.values(), *scene.translucent.values(), *scene.lines.values()):
+        for primitive in group:
+            assert np.all(np.isfinite(primitive))

@@ -1,23 +1,19 @@
 from __future__ import annotations
 
-"""Compact, theme-aware controls for the instrument-kinematics plot panels."""
+"""Dense, DPI-aware navigation controls for instrument plot panels."""
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QMenu, QToolButton, QWidget, QWidgetAction
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QButtonGroup, QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QWidget,
+)
 
 from roc_mcs.gui.components.icon_provider import svg_icon
-from roc_mcs.gui.roi_explorer.map_tools_widget import SmartDropdownButton
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
-from roc_mcs.gui.roi_explorer.theme import (
-    apply_popup_theme,
-    apply_widget_palette,
-    resolve_theme,
-    theme_colors,
-)
+from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 
 
 class _DirectionalAxisButton(QToolButton):
-    """ЛКМ задаёт вид вдоль +оси LAB, ПКМ — вдоль −оси LAB."""
+    """Left click: view from +axis; right click: view from −axis."""
 
     direction_requested = pyqtSignal(str, int)
 
@@ -25,9 +21,7 @@ class _DirectionalAxisButton(QToolButton):
         super().__init__(parent)
         self._axis = str(axis).lower()
         self._right_press_armed = False
-        self.clicked.connect(
-            lambda _checked=False: self.direction_requested.emit(self._axis, 1)
-        )
+        self.clicked.connect(lambda _checked=False: self.direction_requested.emit(self._axis, 1))
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
         if event.button() == Qt.MouseButton.RightButton:
@@ -55,62 +49,74 @@ class _DirectionalAxisButton(QToolButton):
 
 
 class InstrumentPlotToolsWidget(QWidget):
-    """One reset control per plot and the shared four-command 3D orientation menu."""
+    """Compact toolbar with direct camera commands and explicit mouse guidance."""
 
     reset_view_requested = pyqtSignal()
     camera_axis_direction_requested = pyqtSignal(str, int)
     perspective_view_requested = pyqtSignal()
+    projection_requested = pyqtSignal(bool)
+
+    _BUTTON_SIZE = 32
+    _TOOLBAR_HEIGHT = 40
 
     def __init__(self, *, include_orientation: bool = False, parent=None):
         super().__init__(parent)
         self.setObjectName("InstrumentPlotToolsWidget")
         self._theme = resolve_theme(parent if parent is not None else self)
         self._include_orientation = bool(include_orientation)
-        self._pending_camera_preset = None
-        self._camera_preset_timer = QTimer(self)
-        self._camera_preset_timer.setSingleShot(True)
-        self._camera_preset_timer.timeout.connect(self._flush_camera_preset_request)
+        self._scene_available = True
+        self._buttons: dict[str, QToolButton] = {}
+        self._axis_button_group = QButtonGroup(self)
+        self._axis_button_group.setExclusive(False)
+        self._projection_button_group = QButtonGroup(self)
+        self._projection_button_group.setExclusive(True)
 
-        self.setFixedHeight(32)
+        self.setFixedHeight(self._TOOLBAR_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setStyleSheet("""
-            QWidget#InstrumentPlotToolsWidget QToolButton[toolbarControl="true"],
-            QWidget#InstrumentOrientationCommandStrip QToolButton {
-                min-width:27px; max-width:27px; min-height:27px; max-height:27px;
+            QWidget#InstrumentPlotToolsWidget QToolButton {
+                min-width:32px; max-width:32px; min-height:32px; max-height:32px;
                 padding:1px; margin:0; border:1px solid transparent;
-                border-radius:3px; background:transparent; color:palette(button-text);
+                border-radius:4px; background:transparent; color:palette(button-text);
             }
-            QWidget#InstrumentPlotToolsWidget QToolButton[toolbarControl="true"]:hover,
-            QWidget#InstrumentOrientationCommandStrip QToolButton:hover {
+            QWidget#InstrumentPlotToolsWidget QToolButton:hover {
                 background:palette(midlight); border-color:palette(mid);
             }
-            QWidget#InstrumentPlotToolsWidget QToolButton[toolbarControl="true"]:checked,
-            QWidget#InstrumentOrientationCommandStrip QToolButton:checked {
-                background:palette(highlight); border-color:palette(highlight);
-                color:palette(highlighted-text);
+            QWidget#InstrumentPlotToolsWidget QToolButton:checked {
+                background:palette(button); border-color:palette(highlight);
             }
-            QWidget#InstrumentPlotToolsWidget QToolButton::menu-indicator { image:none; }
-            QMenu { padding:2px; }
+            QWidget#InstrumentPlotToolsWidget QLabel {
+                color:palette(mid); font-size:9px; padding-left:3px;
+            }
         """)
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(5, 2, 5, 2)
+        # This single horizontal layout is the canonical toolbar geometry.
+        # See docs/INSTRUMENT_KINEMATICS_VTK_AND_LAYOUT.md before changing it.
+        row.setContentsMargins(4, 2, 4, 2)
         row.setSpacing(3)
 
         self.reset_view_button = self._button(
-            "zoom_out_map.svg",
-            "Сбросить вид: восстановить исходный масштаб и положение",
+            "zoom_out_map.svg", "Сбросить масштаб и положение вида",
+            name="instrumentResetView",
         )
         self.reset_view_button.clicked.connect(self.reset_view_requested.emit)
         row.addWidget(self.reset_view_button)
 
+        self._add_separator(row)
         self.orientation_button = None
-        self.orientation_menu = None
+        self.orientation_menu = None  # Kept as a compatibility attribute for callers.
         self.orientation_panel = None
         self.perspective_button = None
         self.camera_axis_buttons: dict[str, _DirectionalAxisButton] = {}
+        self.projection_buttons: dict[str, QToolButton] = {}
         if self._include_orientation:
-            self._build_orientation_menu(row)
-
+            self._build_orientation_controls(row)
+        else:
+            hint = QLabel("Колесо: масштаб  ·  средняя кнопка: панорамирование", self)
+            hint.setObjectName("instrumentNavigationHint")
+            hint.setToolTip("Масштабирование привязано к положению курсора; панорамирование — перетаскиванием средней кнопкой мыши.")
+            row.addWidget(hint)
         row.addStretch(1)
         self.apply_theme(self._theme)
 
@@ -120,103 +126,99 @@ class InstrumentPlotToolsWidget(QWidget):
 
         app = QApplication.instance()
         try:
-            return max(12, min(20, int(app.property("rocMcsIconSize"))))
+            configured = int(app.property("rocMcsIconSize"))
         except (TypeError, ValueError, OverflowError):
-            return 16
+            configured = 18
+        return max(14, min(22, configured + 3))
 
-    def _button(self, icon_name: str, tooltip: str) -> QToolButton:
+    def _button(self, icon_name: str, tooltip: str, *, name: str | None = None) -> QToolButton:
         button = QToolButton(self)
-        button.setAutoRaise(True)
+        button.setAutoRaise(False)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         button.setToolTip(tooltip)
         button.setAccessibleName(tooltip)
         button.setIconSize(QSize(self._icon_size(), self._icon_size()))
         button.setIcon(svg_icon(ICON_DIR / icon_name, widget=button))
-        button.setProperty("toolbarControl", True)
-        button.setFixedSize(27, 27)
+        button.setFixedSize(self._BUTTON_SIZE, self._BUTTON_SIZE)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if name:
+            button.setObjectName(name)
+        self._buttons[name or tooltip] = button
         return button
 
-    def _build_orientation_menu(self, row: QHBoxLayout) -> None:
-        self.orientation_button = SmartDropdownButton(self)
-        self.orientation_button.setObjectName("instrumentStandardViewsButton")
-        self.orientation_button.setAutoRaise(True)
-        self.orientation_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.orientation_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.orientation_button.setToolTip("Стандартные ракурсы 3D-сцены · LAB X/Y/Z")
-        self.orientation_button.setAccessibleName("Стандартные ракурсы 3D-сцены")
-        self.orientation_button.setIconSize(QSize(self._icon_size(), self._icon_size()))
-        self.orientation_button.setProperty("toolbarControl", True)
-        self.orientation_button.setFixedSize(27, 27)
-        self.orientation_menu = QMenu(self.orientation_button)
-        self.orientation_menu.setObjectName("InstrumentStandardViewsMenu")
-        self.orientation_menu.setToolTipsVisible(True)
+    def _add_separator(self, row: QHBoxLayout) -> None:
+        separator = QFrame(self)
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setFrameShadow(QFrame.Shadow.Plain)
+        separator.setFixedSize(1, 18)
+        separator.setObjectName("instrumentToolsSeparator")
+        row.addWidget(separator)
 
-        self.orientation_panel = QWidget(self.orientation_menu)
-        self.orientation_panel.setObjectName("InstrumentOrientationCommandStrip")
-        panel_row = QHBoxLayout(self.orientation_panel)
-        panel_row.setContentsMargins(1, 1, 1, 1)
-        panel_row.setSpacing(1)
-
-        # Exactly four commands, matching ROI Explorer's orientation flyout:
-        # standard isometric + the three positive LAB axes. Right-click on an
-        # axis command selects its negative direction.
-        self.perspective_button = self._popup_button(
-            self.orientation_panel,
-            "vtk_camera_perspective.svg",
-            "Стандартный перспективный изометрический ракурс",
+    def _build_orientation_controls(self, row: QHBoxLayout) -> None:
+        self.perspective_button = self._button(
+            "vtk_axes_triad.svg", "Изометрический ракурс · восстановить исходное направление камеры",
+            name="instrumentCameraIsometric",
         )
-        self.perspective_button.clicked.connect(self._queue_perspective)
-        panel_row.addWidget(self.perspective_button)
+        self.perspective_button.clicked.connect(self.perspective_view_requested.emit)
+        row.addWidget(self.perspective_button)
 
         for axis in ("x", "y", "z"):
-            button = _DirectionalAxisButton(axis, self.orientation_panel)
-            self._style_popup_button(
-                button,
-                f"vtk_camera_axis_{axis}.svg",
-                f"Вид вдоль оси {axis.upper()} · ЛКМ: +{axis.upper()}, ПКМ: −{axis.upper()}",
+            button = _DirectionalAxisButton(axis, self)
+            self._style_axis_button(
+                button, axis,
+                f"Вид вдоль LAB {axis.upper()} · ЛКМ: +{axis.upper()}, ПКМ: −{axis.upper()}",
             )
-            button.direction_requested.connect(self._queue_axis)
+            button.direction_requested.connect(self.camera_axis_direction_requested.emit)
             self.camera_axis_buttons[axis] = button
-            panel_row.addWidget(button)
+            self._axis_button_group.addButton(button)
+            row.addWidget(button)
 
-        action = QWidgetAction(self.orientation_menu)
-        action.setDefaultWidget(self.orientation_panel)
-        self.orientation_menu.addAction(action)
-        self.orientation_button.setMenu(self.orientation_menu)
-        row.addWidget(self.orientation_button)
+        self._add_separator(row)
+        for key, icon, tooltip, perspective in (
+            ("perspective", "vtk_camera_perspective.svg", "Перспективная проекция", True),
+            ("orthographic", "vtk_camera_orthographic.svg", "Ортогональная проекция · без перспективного сокращения", False),
+        ):
+            button = self._button(icon, tooltip, name=f"instrumentProjection_{key}")
+            button.setCheckable(True)
+            button.clicked.connect(
+                lambda checked=False, value=perspective: self.projection_requested.emit(value)
+                if checked else None
+            )
+            self.projection_buttons[key] = button
+            self._projection_button_group.addButton(button)
+            row.addWidget(button)
+        self.projection_buttons["perspective"].setChecked(True)
 
-    def _popup_button(self, parent: QWidget, icon_name: str, tooltip: str) -> QToolButton:
-        button = QToolButton(parent)
-        self._style_popup_button(button, icon_name, tooltip)
-        return button
-
-    def _style_popup_button(self, button: QToolButton, icon_name: str, tooltip: str) -> None:
-        button.setAutoRaise(True)
+    def _style_axis_button(self, button: QToolButton, axis: str, tooltip: str) -> None:
+        button.setAutoRaise(False)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        button.setFixedSize(27, 27)
-        size = max(10, self._icon_size() - 2)
-        button.setIconSize(QSize(size, size))
+        button.setFixedSize(self._BUTTON_SIZE, self._BUTTON_SIZE)
+        button.setIconSize(QSize(self._icon_size(), self._icon_size()))
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setToolTip(tooltip)
         button.setAccessibleName(tooltip)
-        button.setIcon(svg_icon(ICON_DIR / icon_name, widget=button))
+        button.setIcon(svg_icon(ICON_DIR / f"vtk_camera_axis_{axis}.svg", widget=button))
+        button.setObjectName(f"instrumentCameraAxis_{axis}")
 
-    def _queue_axis(self, axis: str, polarity: int) -> None:
-        self._pending_camera_preset = ("axis", str(axis).lower(), int(polarity))
-        self._camera_preset_timer.start(0)
-
-    def _queue_perspective(self) -> None:
-        self._pending_camera_preset = ("perspective",)
-        self._camera_preset_timer.start(0)
-
-    def _flush_camera_preset_request(self) -> None:
-        request, self._pending_camera_preset = self._pending_camera_preset, None
-        if not request:
-            return
-        if request[0] == "axis":
-            self.camera_axis_direction_requested.emit(request[1], request[2])
+    def set_scene_available(self, available: bool) -> None:
+        self._scene_available = bool(available)
+        if self._include_orientation:
+            self.reset_view_button.setEnabled(self._scene_available)
+        controls = [*self.camera_axis_buttons.values(), *self.projection_buttons.values()]
+        if self.perspective_button is not None:
+            controls.append(self.perspective_button)
+        for button in controls:
+            button.setEnabled(self._scene_available)
+        if not self._scene_available:
+            self.setToolTip("VTK недоступен: установите vtk в используемое Python-окружение.")
         else:
-            self.perspective_view_requested.emit()
+            self.setToolTip("")
+
+    def set_projection_state(self, *, perspective: bool) -> None:
+        key = "perspective" if perspective else "orthographic"
+        button = self.projection_buttons.get(key)
+        if button is not None:
+            button.setChecked(True)
 
     def apply_theme(self, theme: str | None = None) -> None:
         self._theme = apply_widget_palette(self, theme or self._theme)
@@ -225,31 +227,15 @@ class InstrumentPlotToolsWidget(QWidget):
             svg_icon(ICON_DIR / "zoom_out_map.svg", color=foreground, widget=self.reset_view_button)
         )
         if self._include_orientation:
-            assert self.orientation_button is not None
-            assert self.orientation_menu is not None
-            assert self.orientation_panel is not None
             assert self.perspective_button is not None
-            self.orientation_button.setIcon(
-                svg_icon(
-                    ICON_DIR / "vtk_camera_perspective.svg",
-                    color=foreground,
-                    widget=self.orientation_button,
-                )
-            )
             self.perspective_button.setIcon(
-                svg_icon(
-                    ICON_DIR / "vtk_camera_perspective.svg",
-                    color=foreground,
-                    widget=self.perspective_button,
-                )
+                svg_icon(ICON_DIR / "vtk_axes_triad.svg", color=foreground, widget=self.perspective_button)
             )
             for axis, button in self.camera_axis_buttons.items():
-                button.setIcon(
-                    svg_icon(
-                        ICON_DIR / f"vtk_camera_axis_{axis}.svg",
-                        color=foreground,
-                        widget=button,
-                    )
-                )
-            apply_popup_theme(self.orientation_menu, self._theme)
-            apply_widget_palette(self.orientation_panel, self._theme)
+                button.setIcon(svg_icon(
+                    ICON_DIR / f"vtk_camera_axis_{axis}.svg", color=foreground, widget=button,
+                ))
+            for key, button in self.projection_buttons.items():
+                button.setIcon(svg_icon(
+                    ICON_DIR / f"vtk_camera_{key}.svg", color=foreground, widget=button,
+                ))

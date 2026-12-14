@@ -11,7 +11,7 @@ from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QHBoxLayout, QMenu, QMdiArea, QMdiSubWindow, QSizePolicy,
-    QToolButton, QVBoxLayout, QWidget,
+    QLabel, QToolButton, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
@@ -790,9 +790,124 @@ class InstrumentWorkspaceWidget(QWidget):
                 if interaction is not None and interaction.handle_qt_wheel_event(event):
                     event.accept()
                     return
-                # Preserve normal Matplotlib handling for events outside the
-                # actual plotting axes and for any future canvas-level tools.
                 super().wheelEvent(event)
+
+        def _create_vtk_canvas(parent):
+            """Create a tracked QVTK widget; leave A/B/C usable if VTK is absent."""
+            try:
+                import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+                import vtkmodules.vtkInteractionStyle  # noqa: F401
+                from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+                import vtkmodules.qt as vtk_qt
+                vtk_qt.PyQtImpl = "PyQt6"
+                from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+                from .vtk_scene import InstrumentKinematicsVTKScene
+
+                def _rebase_vtk_mouse_move(interactor, previous_position):
+                    if interactor is None or previous_position is None:
+                        return None
+                    try:
+                        style = interactor.GetInteractorStyle()
+                        if style is None or int(style.GetState()) == 0:
+                            return None
+                        current = tuple(map(int, interactor.GetEventPosition()))
+                        interactor.SetLastEventPosition(*map(int, previous_position))
+                        return current
+                    except Exception:
+                        return None
+
+                class _TrackedQVTK(QVTKRenderWindowInteractor):
+                    """VTK camera widget with robust drag deltas on high-DPI Qt."""
+
+                    def __init__(self, widget_parent=None):
+                        super().__init__(widget_parent)
+                        self._roc_mouse_move_dispatch = False
+                        self._roc_drag_previous_vtk_position = None
+                        self._roc_finalized = False
+
+                    def _setEventInformation(self, x, y, ctrl, shift, key, repeat=0, keysum=None):
+                        super()._setEventInformation(x, y, ctrl, shift, key, repeat, keysum)
+                        if self._roc_mouse_move_dispatch:
+                            self._roc_drag_previous_vtk_position = _rebase_vtk_mouse_move(
+                                self._Iren, self._roc_drag_previous_vtk_position,
+                            )
+
+                    def mousePressEvent(self, event):
+                        self._roc_drag_previous_vtk_position = None
+                        style = None
+                        try:
+                            style = self._Iren.GetInteractorStyle() if self._Iren is not None else None
+                            if style is not None and int(style.GetState()) != 0:
+                                style.StopState()
+                                style.ReleaseFocus()
+                        except Exception:
+                            # A stale VTK drag state must not block a fresh Qt press.
+                            style = None
+                        super().mousePressEvent(event)
+                        try:
+                            if style is not None and int(style.GetState()) != 0:
+                                self._roc_drag_previous_vtk_position = tuple(
+                                    map(int, self._Iren.GetEventPosition())
+                                )
+                        except Exception:
+                            self._roc_drag_previous_vtk_position = None
+
+                    def mouseMoveEvent(self, event):
+                        self._roc_mouse_move_dispatch = True
+                        try:
+                            super().mouseMoveEvent(event)
+                        finally:
+                            self._roc_mouse_move_dispatch = False
+
+                    def mouseReleaseEvent(self, event):
+                        try:
+                            super().mouseReleaseEvent(event)
+                        finally:
+                            self._roc_drag_previous_vtk_position = None
+
+                    def closeEvent(self, event):
+                        if not self._roc_finalized:
+                            self._roc_finalized = True
+                            try:
+                                timer = getattr(self, "_Timer", None)
+                                if timer is not None:
+                                    timer.stop()
+                            except RuntimeError:
+                                pass
+                            super().closeEvent(event)
+                        event.accept()
+
+                canvas = _TrackedQVTK(parent)
+                canvas.setObjectName("instrumentKinematicsVTKCanvas")
+                canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                canvas.setMouseTracking(True)
+                canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                canvas.setMinimumSize(0, 0)
+                render_window = canvas.GetRenderWindow()
+                # Configure the OpenGL framebuffer before Initialize() creates
+                # the context. This is required for reliable transparent beam
+                # volumes and depth peeling on supported drivers.
+                render_window.SetAlphaBitPlanes(1)
+                render_window.SetMultiSamples(0)
+                canvas.Initialize()
+                interactor = canvas._Iren
+                interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
+                scene = InstrumentKinematicsVTKScene(
+                    render_window, interactor, geometry, theme=self._theme,
+                )
+                return canvas, scene, None
+            except Exception as exc:
+                message = QLabel(
+                    "Интерактивная 3D-сцена недоступна.\n"
+                    "Требуется совместимая сборка VTK для Qt 6.\n\n"
+                    f"{type(exc).__name__}: {exc}", parent,
+                )
+                message.setObjectName("instrumentVTKUnavailable")
+                message.setWordWrap(True)
+                message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                message.setMinimumSize(0, 0)
+                message.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                return message, None, exc
 
         specs = (("a", "A · ВИД СБОКУ"), ("b", "B · ПО ОСИ ПУЧКА"),
                  ("c", "C · ВИД СВЕРХУ"), ("d", "D · ИНТЕРАКТИВНАЯ 3D-СЦЕНА"))
@@ -802,34 +917,48 @@ class InstrumentWorkspaceWidget(QWidget):
             panel.setAutoFillBackground(True)
             panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             layout = QVBoxLayout(panel)
-            # Keep controls close to the plotting surface and avoid nested card-like margins.
-            layout.setContentsMargins(2, 1, 2, 1)
+            # Panel margins are intentionally almost zero; all plot whitespace
+            # is controlled by the figure layout in plotting.py.
+            layout.setContentsMargins(1, 1, 1, 1)
             layout.setSpacing(0)
 
             tools = InstrumentPlotToolsWidget(include_orientation=(key == "d"), parent=panel)
-            figure = make_panel_figure(geometry, key, theme=self._theme)
-            canvas = _InstrumentFigureCanvas(figure)
-            canvas.setObjectName(f"instrumentCanvas_{key}")
-            canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            canvas.setAutoFillBackground(True)
             layout.addWidget(tools, 0)
-            layout.addWidget(canvas, 1)
-
-            interaction = InstrumentCanvasInteraction(canvas, key)
-            canvas.interaction = interaction
-            tools.reset_view_requested.connect(interaction.reset_view)
-            if key == "d":
-                tools.camera_axis_direction_requested.connect(
-                    interaction.apply_camera_axis_direction
-                )
-                tools.perspective_view_requested.connect(interaction.apply_perspective_view)
-
-            panel.figure = figure
-            panel.canvas = canvas
             panel.tools_widget = tools
-            panel.interaction = interaction
             panel.panel_title = title
+            panel.interaction = None
+            panel.scene = None
+
+            if key in {"a", "b", "c"}:
+                figure = make_panel_figure(geometry, key, theme=self._theme)
+                canvas = _InstrumentFigureCanvas(figure)
+                canvas.setObjectName(f"instrumentCanvas_{key}")
+                canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                canvas.setAutoFillBackground(True)
+                layout.addWidget(canvas, 1)
+                interaction = InstrumentCanvasInteraction(canvas, key)
+                canvas.interaction = interaction
+                tools.reset_view_requested.connect(interaction.reset_view)
+                panel.figure = figure
+                panel.interaction = interaction
+            else:
+                canvas, scene, vtk_error = _create_vtk_canvas(panel)
+                layout.addWidget(canvas, 1)
+                tools.set_scene_available(scene is not None)
+                if scene is not None:
+                    tools.reset_view_requested.connect(scene.fit_view)
+                    tools.camera_axis_direction_requested.connect(scene.set_camera_axis)
+                    tools.perspective_view_requested.connect(scene.set_isometric_view)
+                    tools.projection_requested.connect(scene.set_projection)
+                    panel.scene = scene
+                    panel.destroyed.connect(
+                        lambda _object=None, vtk_scene=scene: vtk_scene.finalize()
+                    )
+                else:
+                    panel.vtk_error = vtk_error
+                panel.figure = None  # The interactive D panel is no longer Matplotlib.
+            panel.canvas = canvas
             panel.setMinimumSize(200, 145)
             self._view_panels[key] = panel
             self.mdi_area.add_panel(key, panel, title=title, initial_visible=True)
@@ -867,9 +996,9 @@ class InstrumentWorkspaceWidget(QWidget):
 
         prepared = {}
         try:
-            for key, panel in self._view_panels.items():
+            for key in ("a", "b", "c"):
+                panel = self._view_panels[key]
                 old_figure = panel.figure
-                camera = None
                 saved_view_limits = None
                 if old_figure.axes:
                     old_ax = old_figure.axes[0]
@@ -877,22 +1006,10 @@ class InstrumentWorkspaceWidget(QWidget):
                     old_defaults = getattr(old_ax, "_instrument_default_view_limits", None)
                     if panel_view_was_adjusted(old_limits, old_defaults):
                         saved_view_limits = old_limits
-                    if key == "d":
-                        camera = (
-                            float(old_ax.elev), float(old_ax.azim),
-                            float(getattr(old_ax, "roll", 0.0)),
-                        )
 
                 new_figure = make_panel_figure(geometry, key, theme=theme)
-                if new_figure.axes:
-                    new_ax = new_figure.axes[0]
-                    if saved_view_limits is not None:
-                        apply_panel_view_limits(new_ax, key, saved_view_limits)
-                    if key == "d" and camera is not None:
-                        try:
-                            new_ax.view_init(elev=camera[0], azim=camera[1], roll=camera[2])
-                        except TypeError:
-                            new_ax.view_init(elev=camera[0], azim=camera[1])
+                if new_figure.axes and saved_view_limits is not None:
+                    apply_panel_view_limits(new_figure.axes[0], key, saved_view_limits)
                 prepared[key] = (panel, old_figure, new_figure)
         except Exception:
             # Release figures built before a later panel failed. Visible canvases
@@ -915,9 +1032,15 @@ class InstrumentWorkspaceWidget(QWidget):
             old_figure.clear()
 
     def update_geometry(self, geometry) -> None:
-        # If any panel renderer fails, retain the previous complete set and its
-        # associated geometry. The main window rolls its controls back as well.
+        # Prepare every numerical renderer before mutating any visible panel.
+        # The VTK scene commits first; A/B/C replacement is then a no-fail swap.
         prepared = self._prepare_panel_figures(geometry, self._theme)
+        vtk_prepared = None
+        scene = self._view_panels["d"].scene
+        if scene is not None:
+            vtk_prepared = scene.prepare(geometry, self._theme)
+        if scene is not None and vtk_prepared is not None:
+            scene.commit(vtk_prepared, preserve_camera=True)
         self._install_panel_figures(prepared)
         self._geometry = geometry
 
@@ -977,6 +1100,10 @@ class InstrumentWorkspaceWidget(QWidget):
         # transactional: a rendering error cannot leave half the panels themed.
         if requested != self._theme:
             prepared = self._prepare_panel_figures(self._geometry, requested)
+            scene = self._view_panels["d"].scene
+            vtk_prepared = scene.prepare(self._geometry, requested) if scene is not None else None
+            if scene is not None and vtk_prepared is not None:
+                scene.commit(vtk_prepared, preserve_camera=True)
             self._install_panel_figures(prepared)
             self._theme = requested
 

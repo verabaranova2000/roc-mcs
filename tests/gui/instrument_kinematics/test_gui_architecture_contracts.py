@@ -101,15 +101,21 @@ def test_launcher_keeps_headless_self_test_and_export_modes():
     assert "from roc_mcs.gui.instrument_kinematics.window import run_window" in launcher
 
 
-def test_geometry_refresh_replaces_all_figures_transactionally_and_preserves_user_view():
+def test_geometry_refresh_is_transactional_for_three_matplotlib_views_and_vtk_scene():
     workspace = (GUI / "workspace.py").read_text(encoding="utf-8")
     prepare = ast.unparse(_method(GUI / "workspace.py", "InstrumentWorkspaceWidget", "_prepare_panel_figures"))
     update = ast.unparse(_method(GUI / "workspace.py", "InstrumentWorkspaceWidget", "update_geometry"))
+    assert "for key in ('a', 'b', 'c')" in prepare
     assert "make_panel_figure(geometry, key, theme=theme)" in prepare
     assert "apply_panel_view_limits" in prepare
-    assert "old_ax.elev" in prepare and "old_ax.azim" in prepare
     assert "_prepare_panel_figures" in update
+    assert "scene.prepare(geometry, self._theme)" in update
+    assert "scene.commit(vtk_prepared, preserve_camera=True)" in update
     assert "_install_panel_figures" in update
+    assert "SetAlphaBitPlanes(1)" in workspace
+    assert "SetMultiSamples(0)" in workspace
+    assert "vtkInteractorStyleTrackballCamera" in workspace
+    assert "vtk_scene.finalize()" in workspace
     assert "NavigationToolbar2QT" not in workspace
 
 
@@ -126,15 +132,19 @@ def test_theme_toggle_uses_shared_icons_and_persists_global_settings():
     assert '"omega": "#f08078"' in source
 
 
-def test_panel_toolbars_have_reset_on_each_plot_and_four_command_lab_camera_menu():
+def test_panel_toolbars_offer_direct_camera_commands_and_shared_navigation_contract():
     source = (GUI / "workspace.py").read_text(encoding="utf-8")
     tools = (GUI / "tools_widget.py").read_text(encoding="utf-8")
     interaction = (GUI / "plot_interaction.py").read_text(encoding="utf-8")
     assert 'InstrumentPlotToolsWidget(include_orientation=(key == "d")' in source
     assert '"zoom_out_map.svg"' in tools
     assert 'for axis in ("x", "y", "z")' in tools
-    assert '"vtk_camera_perspective.svg"' in tools
-    assert "orthographic" not in tools.lower()
+    assert '"vtk_axes_triad.svg"' in tools
+    assert '"vtk_camera_orthographic.svg"' in tools
+    assert "projection_requested" in tools
+    assert "_BUTTON_SIZE = 32" in tools
+    assert "_TOOLBAR_HEIGHT = 40" in tools
+    assert "row.setContentsMargins(4, 2, 4, 2)" in tools
     assert 'mpl_connect("scroll_event"' in interaction
     assert 'mpl_connect("button_press_event"' in interaction
     assert "_pan_2d" in interaction and "_pan_3d" in interaction
