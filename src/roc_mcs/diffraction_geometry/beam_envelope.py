@@ -263,6 +263,125 @@ class BeamEnvelope:
     vertical_edge_deviation_deg: float | None
 
 
+@dataclass(frozen=True)
+class BeamPhaseSpaceRays:
+    """Deterministic uniform phase-space sample for one wavelength branch."""
+
+    label: str
+    origins: np.ndarray
+    directions: np.ndarray
+    weights: np.ndarray
+    profile_origin: np.ndarray
+    profile_axis_u: np.ndarray
+    profile_axis_v: np.ndarray
+    half_width_mm: float
+    half_height_mm: float
+    angular_directions: np.ndarray
+    angular_weights: np.ndarray
+
+
+def sample_beam_phase_space_rays(
+    g: InstrumentGeometry,
+    trace,
+    *,
+    spatial_order: int = 25,
+    angular_order: int = 5,
+) -> tuple[BeamPhaseSpaceRays, BeamPhaseSpaceRays]:
+    """Stratified-sample the configured uniform rectangular Kα phase space.
+
+    Every ray represents an equal-volume cell in the output spatial rectangle
+    and the bounded meridional/sagittal angular intervals. Cell-centre sampling
+    avoids the endpoint bias of an inclusive grid and, unlike low-order
+    Gauss-Legendre quadrature, does not overweight central nodes when the
+    objective is a discontinuous ray/solid intersection indicator.
+
+    The model therefore estimates the intercepted *fraction* of the configured
+    uniform phase space. It does not invent a Gaussian profile, measured flux,
+    Kα spectral ratio or attenuation weighting. This sampler is separate from
+    the boundary lattice used to render specimen-face polygons.
+    """
+    for name, order in (("spatial_order", spatial_order), ("angular_order", angular_order)):
+        if isinstance(order, bool) or int(order) != order or int(order) < 2:
+            raise ValueError(f"{name} должен быть целым числом не меньше 2")
+    if not g.beam_envelope_enabled:
+        raise ValueError("Конечная огибающая пучка отключена")
+    width = float(g.beam_input_width_mm)
+    height = float(g.beam_input_height_mm)
+    if not all(math.isfinite(value) and value > 0.0 for value in (width, height)):
+        raise ValueError("Размеры входного сечения пучка должны быть положительными")
+
+    # Midpoints of equal-width strata on [-1, 1]. All spatial and angular
+    # cells have equal probability under the currently configured uniform model.
+    spatial_nodes = (np.arange(int(spatial_order), dtype=float) + 0.5) * (2.0 / int(spatial_order)) - 1.0
+    angular_nodes = (np.arange(int(angular_order), dtype=float) + 0.5) * (2.0 / int(angular_order)) - 1.0
+    profile_angle = math.radians(float(g.beam_profile_azimuth_deg))
+    cp, sp = math.cos(profile_angle), math.sin(profile_angle)
+    half_width, half_height = 0.5 * width, 0.5 * height
+    divergence_m = math.radians(float(g.beam_meridional_half_divergence_mrad) * 1.0e-3)
+    divergence_s = math.radians(float(g.beam_sagittal_half_divergence_mrad) * 1.0e-3)
+    # A zero configured divergence is a single exact angular state, not a
+    # duplicated set of identical rays. This keeps the common parallel-beam
+    # centering case inexpensive while retaining five strata for nonzero fans.
+    meridional_nodes = angular_nodes if divergence_m > 1.0e-15 else np.asarray((0.0,))
+    sagittal_nodes = angular_nodes if divergence_s > 1.0e-15 else np.asarray((0.0,))
+    cell_weight = 1.0 / (
+        int(spatial_order) ** 2 * len(meridional_nodes) * len(sagittal_nodes)
+    )
+
+    bundles: list[BeamPhaseSpaceRays] = []
+    for label, point, direction, b_value in (
+        ("Kα₁", trace.reflection_point_kalpha1, trace.exit_direction_kalpha1,
+         trace.asymmetry_factor_magnitude),
+        ("Kα₂", trace.reflection_point_kalpha2, trace.exit_direction_kalpha2,
+         trace.asymmetry_factor_kalpha2_magnitude),
+    ):
+        k = _unit(direction)
+        meridional = np.asarray(trace.dispersion_direction, dtype=float)
+        meridional = _unit(meridional - float(np.dot(meridional, k)) * k)
+        sagittal = _unit(np.cross(k, meridional))
+        b = abs(float(b_value))
+        if not math.isfinite(b) or b <= _EPS:
+            raise ValueError("Недопустимый фактор асимметрии при выборке фазового объёма")
+        magnification = 1.0 / b
+        profile_u = magnification * cp * meridional + sp * sagittal
+        profile_v = -magnification * sp * meridional + cp * sagittal
+
+        angular_directions = np.asarray([
+            _unit(
+                k
+                + angle_m * math.tan(b * divergence_m) * meridional
+                + angle_s * math.tan(divergence_s) * sagittal
+            )
+            for angle_m in meridional_nodes
+            for angle_s in sagittal_nodes
+        ], dtype=float)
+        angular_weights = np.full(
+            len(angular_directions), 1.0 / len(angular_directions), dtype=float
+        )
+        origins: list[np.ndarray] = []
+        directions: list[np.ndarray] = []
+        for coordinate_u in spatial_nodes:
+            for coordinate_v in spatial_nodes:
+                origin = (
+                    np.asarray(point, dtype=float)
+                    + coordinate_u * half_width * profile_u
+                    + coordinate_v * half_height * profile_v
+                )
+                for ray_direction in angular_directions:
+                    origins.append(origin.copy())
+                    directions.append(ray_direction.copy())
+        origin_array = np.asarray(origins, dtype=float).reshape((-1, 3))
+        direction_array = np.asarray(directions, dtype=float).reshape((-1, 3))
+        weight_array = np.full(len(origin_array), cell_weight, dtype=float)
+        weight_array /= float(np.sum(weight_array))
+        bundles.append(BeamPhaseSpaceRays(
+            label, origin_array, direction_array, weight_array,
+            np.asarray(point, dtype=float).copy(), profile_u.copy(), profile_v.copy(),
+            half_width, half_height, angular_directions, angular_weights,
+        ))
+    return bundles[0], bundles[1]
+
+
 def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
     """Propagate finite rectangular phase-space bounds through the Si optic.
 
@@ -372,6 +491,12 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
         footprint_directions: list[np.ndarray] = []
         spatial_nodes = np.linspace(-1.0, 1.0, 7)
         angular_nodes = np.linspace(-1.0, 1.0, 5)
+        # Keep the established rendering lattice unchanged. The separate
+        # phase-space sampler above uses midpoint strata and collapses zero
+        # divergence; this legacy boundary-rendering path intentionally keeps
+        # its original inclusive 5x5 angular lattice for stable silhouettes.
+        meridional_nodes = angular_nodes
+        sagittal_nodes = angular_nodes
         for coordinate_u in spatial_nodes:
             for coordinate_v in spatial_nodes:
                 origin = (
@@ -379,8 +504,8 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
                     + coordinate_u * half_width * profile_u
                     + coordinate_v * half_height * profile_v
                 )
-                for angle_m in angular_nodes:
-                    for angle_s in angular_nodes:
+                for angle_m in meridional_nodes:
+                    for angle_s in sagittal_nodes:
                         direction_sample = _unit(
                             k + angle_m * math.tan(b * divergence_m) * meridional
                             + angle_s * math.tan(divergence_s) * sagittal

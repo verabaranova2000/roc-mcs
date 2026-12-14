@@ -812,6 +812,22 @@ def self_test() -> None:
         assert np.all(np.abs(ref_xy[:, 1]) <= 0.5*g.table_width_mm+tol)
         assert np.allclose(st.sample_rotation[:, 2], st.table_normal, atol=tol)
 
+    # The auto-centering command changes only the prismatic carrier coordinate.
+    # Exercise one reachable pose and one vertical-miss pose in the CLI self-test;
+    # this remains independent of xraylib because the non-monochromator model is
+    # the legacy fixed +X central line.
+    from .sample_alignment import auto_center_transverse_offset
+    reachable = auto_center_transverse_offset(InstrumentGeometry(
+        psi_deg=30.0, incident_beam_height_offset_mm=10.0,
+    ))
+    assert reachable.success and reachable.offset_mm is not None
+    assert reachable.chord_fraction is not None and reachable.chord_fraction >= 0.999
+    unreachable = auto_center_transverse_offset(InstrumentGeometry(
+        psi_deg=30.0, incident_beam_height_offset_mm=0.0,
+        carrier_transverse_offset_mm=7.25,
+    ))
+    assert not unreachable.success and unreachable.offset_mm is None
+
     # The orientation composition is identical to the ROC-MCS shared motor core.
     from .kinematics import MotorAxis, apply_motor_angles
     g = InstrumentGeometry(psi_bearing_deg=23.0, psi_deg=18.0, omega_deg=-37.0)

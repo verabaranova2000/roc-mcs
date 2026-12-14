@@ -366,3 +366,57 @@ def test_transverse_stage_is_a_linear_parameter_under_motor_pose_and_in_diagnost
         _method(GUI / "window.py", "InstrumentKinematicsWindow", "_refresh_views")
     )
     assert "clearance_control.setMinimum" in refresh
+
+
+def test_sample_autocenter_is_a_compact_action_bound_to_the_transverse_slide_field():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert "auto_center_transverse_offset" in source
+    assert 'instrumentAutoCenterSampleButton' in source
+    assert 'QPushButton("Найти центр"' in source
+    assert 'form.addRow("", action_host)' in source
+    builder = ast.unparse(_method(GUI / "window.py", "InstrumentKinematicsWindow", "_build_parameter_sidebar"))
+    assert "carrier_transverse_offset_mm" in builder
+    assert "self._auto_center_sample_under_beam" in builder
+    assert "setFixedSize(92, 22)" in builder
+
+
+def test_autocenter_only_commits_a_successful_geometry_result_and_rolls_back_on_render_error():
+    source = _module(GUI / "window.py")
+    window = next(node for node in source.body if isinstance(node, ast.ClassDef)
+                  and node.name == "InstrumentKinematicsWindow")
+    methods = {node.name: ast.unparse(node) for node in window.body if isinstance(node, ast.FunctionDef)}
+    auto_method = methods["_auto_center_sample_under_beam"]
+    assert auto_method.index("if not result.success or result.offset_mm is None:") < auto_method.index(
+        'control.setValue(selected)'
+    )
+    assert "_setting_auto_center" in auto_method
+    assert "_pending_auto_center_feedback" in auto_method
+    refresh = methods["_refresh_views"]
+    assert "self._rendered_model" in refresh
+    assert "Не применено" in refresh
+    assert "прежнее значение поперечного хода восстановлено" in refresh
+    apply = methods["_apply_parameter_change"]
+    assert "candidate.validate()" in apply
+    assert "return False" in apply
+
+
+def test_loading_or_resetting_geometry_clears_stale_autocenter_feedback():
+    setter = ast.unparse(
+        _method(GUI / "window.py", "InstrumentKinematicsWindow", "_set_model")
+    )
+    assert "self._pending_auto_center_feedback = None" in setter
+    assert "self._auto_center_feedback_label.clear()" in setter
+    assert "self._auto_center_button.setEnabled(True)" in setter
+
+
+def test_autocenter_button_stays_disabled_until_transactional_render_finishes():
+    refresh = ast.unparse(
+        _method(GUI / "window.py", "InstrumentKinematicsWindow", "_refresh_views")
+    )
+    assert "self._auto_center_button.setEnabled(True)" in refresh
+    assert "self._auto_center_button.setEnabled(True)" in refresh
+    auto = ast.unparse(
+        _method(GUI / "window.py", "InstrumentKinematicsWindow", "_auto_center_sample_under_beam")
+    )
+    applied_branch = auto.split("if applied:", 1)[1].split("else:", 1)[0]
+    assert "button.setEnabled(True)" not in applied_branch

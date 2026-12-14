@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 import sys
 
-from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtCore import QEventLoop, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
@@ -29,6 +29,7 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
 from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+from roc_mcs.diffraction_geometry.sample_alignment import auto_center_transverse_offset
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.icon_provider import svg_icon
@@ -149,6 +150,10 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._sections: dict[str, CollapsibleSection] = {}
         self._updating_controls = False
         self._restoring_ui_preferences = False
+        self._setting_auto_center = False
+        self._pending_auto_center_feedback: tuple[str, str] | None = None
+        self._auto_center_feedback_label: QLabel | None = None
+        self._auto_center_button: QPushButton | None = None
         self._sidebar_width = 350
         self._ui_preferences: dict = {}
         self._rendered_model = InstrumentGeometry(**asdict(self.geometry_model))
@@ -311,6 +316,33 @@ class InstrumentKinematicsWindow(QMainWindow):
                 if motion_role:
                     label_widget.setProperty("motionRole", motion_role)
                 form.addRow(label_widget, spin)
+                if key == "carrier_transverse_offset_mm":
+                    action_host = QWidget(form_host)
+                    action_row = QHBoxLayout(action_host)
+                    action_row.setContentsMargins(0, 0, 0, 0)
+                    action_row.setSpacing(6)
+                    self._auto_center_button = QPushButton("Найти центр", action_host)
+                    self._auto_center_button.setObjectName("instrumentAutoCenterSampleButton")
+                    self._auto_center_button.setFixedSize(92, 22)
+                    self._auto_center_button.setAutoDefault(False)
+                    self._auto_center_button.setToolTip(
+                        "Автоматически подобрать только поперечный ход s⊥, чтобы неподвижный "
+                        "LAB-пучок проходил через образец. Углы, высота пучка и сам пучок не меняются. "
+                        "Если доступного хода недостаточно или пучок не пересекает объём образца, "
+                        "положение не будет изменено."
+                    )
+                    self._auto_center_button.clicked.connect(self._auto_center_sample_under_beam)
+                    self._auto_center_feedback_label = QLabel("", action_host)
+                    self._auto_center_feedback_label.setObjectName("instrumentAutoCenterFeedback")
+                    self._auto_center_feedback_label.setMinimumWidth(0)
+                    self._auto_center_feedback_label.setMaximumHeight(22)
+                    self._auto_center_feedback_label.setToolTip(
+                        "Результат последнего геометрического автоцентрирования."
+                    )
+                    action_row.addWidget(self._auto_center_button, 0, Qt.AlignmentFlag.AlignLeft)
+                    action_row.addWidget(self._auto_center_feedback_label, 1)
+                    action_row.addStretch(1)
+                    form.addRow("", action_host)
             section.content_layout.addWidget(form_host)
             layout.addWidget(section)
 
@@ -757,9 +789,16 @@ class InstrumentKinematicsWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Не удалось совместить детектор с пучком", str(exc))
 
-    def _apply_parameter_change(self, key: str, value) -> None:
+    def _apply_parameter_change(self, key: str, value) -> bool:
         if self._updating_controls:
-            return
+            return False
+        if not self._setting_auto_center:
+            self._pending_auto_center_feedback = None
+            if self._auto_center_feedback_label is not None:
+                self._auto_center_feedback_label.clear()
+                self._auto_center_feedback_label.setToolTip(
+                    "Результат последнего геометрического автоцентрирования."
+                )
         candidate = InstrumentGeometry(**asdict(self.geometry_model))
         setattr(candidate, key, value)
         try:
@@ -768,11 +807,75 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._sync_parameter_controls(self.geometry_model)
             self.status_label.setText("Параметр отклонён; прежняя геометрия сохранена")
             self.status_label.setToolTip(str(exc))
-            return
+            return False
 
         self.geometry_model = candidate
         self.status_label.setText("Обновление четырёх видов…")
         self._refresh_timer.start()
+        return True
+
+    def _auto_center_sample_under_beam(self) -> None:
+        """Find and transactionally apply the best transverse-only sample position."""
+        button = self._auto_center_button
+        feedback = self._auto_center_feedback_label
+        if button is None or feedback is None or button.isEnabled() is False:
+            return
+        button.setEnabled(False)
+        feedback.setText("Расчёт…")
+        feedback.setToolTip("Рассчитывается геометрическое пересечение фиксированного пучка с образцом.")
+        # Paint the small inline status without processing queued user input or
+        # allowing another geometry edit during the synchronous calculation.
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        try:
+            result = auto_center_transverse_offset(
+                InstrumentGeometry(**asdict(self.geometry_model))
+            )
+        except Exception as exc:
+            feedback.setText("Ошибка расчёта")
+            feedback.setToolTip(str(exc))
+            self.status_label.setText("Автоцентрирование не выполнено; параметры не изменены")
+            self.status_label.setToolTip(str(exc))
+            button.setEnabled(True)
+            return
+
+        if not result.success or result.offset_mm is None:
+            feedback.setText("Нет решения")
+            feedback.setToolTip(result.details)
+            self.status_label.setText("Не найдено допустимое положение образца под пучком")
+            self.status_label.setToolTip(result.details)
+            button.setEnabled(True)
+            return
+
+        selected = float(result.offset_mm)
+        current = float(self.geometry_model.carrier_transverse_offset_mm)
+        if abs(selected - current) < 0.005:
+            feedback.setText("Уже центрировано")
+            feedback.setToolTip(result.details)
+            self.status_label.setText(result.message)
+            self.status_label.setToolTip(result.details)
+            button.setEnabled(True)
+            return
+
+        control = self._controls["carrier_transverse_offset_mm"]
+        control.blockSignals(True)
+        control.setValue(selected)
+        control.blockSignals(False)
+        self._setting_auto_center = True
+        try:
+            applied = self._apply_parameter_change("carrier_transverse_offset_mm", selected)
+        finally:
+            self._setting_auto_center = False
+        if applied:
+            self._pending_auto_center_feedback = (result.message, result.details)
+            feedback.setText("Применение…")
+            feedback.setToolTip(result.details)
+            # Keep the command disabled until the four views commit the new
+            # geometry (or roll back); this prevents overlapping requests.
+        else:
+            self._sync_parameter_controls(self.geometry_model)
+            feedback.setText("Не применено")
+            feedback.setToolTip("Найденное значение не прошло проверку геометрии; сохранено прежнее положение.")
+            button.setEnabled(True)
 
     def _refresh_views(self) -> None:
         candidate = InstrumentGeometry(**asdict(self.geometry_model))
@@ -786,8 +889,18 @@ class InstrumentKinematicsWindow(QMainWindow):
             self.geometry_model = InstrumentGeometry(**asdict(self._rendered_model))
             self._sync_parameter_controls(self.geometry_model)
             self._update_diagnostics()
+            if self._pending_auto_center_feedback is not None:
+                self._pending_auto_center_feedback = None
+                if self._auto_center_feedback_label is not None:
+                    self._auto_center_feedback_label.setText("Не применено")
+                    self._auto_center_feedback_label.setToolTip(
+                        "Обновление сцены завершилось ошибкой; прежнее значение поперечного хода восстановлено. "
+                        + str(exc)
+                    )
             self.status_label.setText(f"Обновление отменено: {type(exc).__name__}")
             self.status_label.setToolTip(str(exc))
+            if self._auto_center_button is not None:
+                self._auto_center_button.setEnabled(True)
             return
         self._rendered_model = InstrumentGeometry(**asdict(candidate))
         self.geometry_model = candidate
@@ -803,6 +916,16 @@ class InstrumentKinematicsWindow(QMainWindow):
             )
             clearance_control.blockSignals(False)
         self._update_diagnostics()
+        if self._pending_auto_center_feedback is not None:
+            message, details = self._pending_auto_center_feedback
+            self._pending_auto_center_feedback = None
+            if self._auto_center_feedback_label is not None:
+                self._auto_center_feedback_label.setText("Готово")
+                self._auto_center_feedback_label.setToolTip(details)
+            self.status_label.setText(message)
+            self.status_label.setToolTip(details)
+        if self._auto_center_button is not None:
+            self._auto_center_button.setEnabled(True)
 
     def _sync_parameter_controls(self, geometry: InstrumentGeometry) -> None:
         self._updating_controls = True
@@ -1000,6 +1123,14 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.workspace.update_geometry(candidate)
         self.geometry_model = candidate
         self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self._pending_auto_center_feedback = None
+        if self._auto_center_button is not None:
+            self._auto_center_button.setEnabled(True)
+        if self._auto_center_feedback_label is not None:
+            self._auto_center_feedback_label.clear()
+            self._auto_center_feedback_label.setToolTip(
+                "Результат последнего геометрического автоцентрирования; сбрасывается при загрузке другой геометрии."
+            )
         self._sync_parameter_controls(candidate)
         self._update_diagnostics()
 
