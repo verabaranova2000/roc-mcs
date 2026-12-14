@@ -89,7 +89,11 @@ def _rectangle_swept_lower_z(
     c, s = math.cos(beta), math.sin(beta)
     # Resolve the physical omega-axis eccentricity in the psi-frame basis.
     e_u = float(g.omega_eccentricity_x_mm) * c + float(g.omega_eccentricity_y_mm) * s
-    e_v = -float(g.omega_eccentricity_x_mm) * s + float(g.omega_eccentricity_y_mm) * c
+    e_v = (
+        -float(g.omega_eccentricity_x_mm) * s
+        + float(g.omega_eccentricity_y_mm) * c
+        - float(g.carrier_transverse_offset_mm)
+    )
 
     # u is invariant under rotation about psi. Use the point of the plate
     # nearest the omega axis; it maximizes the allowed v interval.

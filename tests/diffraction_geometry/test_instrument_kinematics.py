@@ -328,6 +328,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "beam_envelope_enabled", "beam_input_width_mm", "beam_input_height_mm",
         "beam_profile_azimuth_deg", "beam_meridional_half_divergence_mrad",
         "beam_sagittal_half_divergence_mrad", "beam_observed_detector_dx_px",
+        "carrier_transverse_offset_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

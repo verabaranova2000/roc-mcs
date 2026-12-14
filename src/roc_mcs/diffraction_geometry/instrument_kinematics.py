@@ -155,6 +155,15 @@ class InstrumentGeometry:
     # constraint and never used to steer the calculated optical paths.
     beam_observed_detector_dx_px: float = 17.0
 
+    # Independent horizontal prismatic stage. Positive displacement follows
+    # +v = +Z × u_psi in the installation frame. It translates the complete
+    # ring/table/specimen carrier after the psi rotation and before the outer
+    # omega rotation. The omega axis, detector and LAB beam remain fixed.
+    # This is a linear displacement in millimetres; the handwheel angle is not
+    # modelled until the real screw lead/pitch and zero convention are known.
+    # Appended to preserve the positional constructor contract of older code.
+    carrier_transverse_offset_mm: float = 0.0
+
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
 
@@ -195,6 +204,14 @@ class InstrumentGeometry:
                 continue
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name}: значение должно быть конечным")
+        slide_value = self.carrier_transverse_offset_mm
+        if (isinstance(slide_value, (bool, np.bool_))
+                or not isinstance(slide_value, (int, float, np.integer, np.floating))):
+            raise ValueError(
+                "carrier_transverse_offset_mm должен быть числовым смещением в мм"
+            )
+        if not math.isfinite(float(slide_value)):
+            raise ValueError("carrier_transverse_offset_mm должен быть конечным смещением в мм")
         if not isinstance(self.monochromator_enabled, bool):
             raise ValueError("monochromator_enabled должен быть логическим значением")
         if not isinstance(self.beam_envelope_enabled, bool):
@@ -332,6 +349,7 @@ class InstrumentState:
     table_normal: np.ndarray
     rotation: np.ndarray
     arm_vertical_error_mm: float
+    transverse_stage_axis_direction: np.ndarray
 
 
 def _unit(vector: Iterable[float]) -> np.ndarray:
@@ -409,7 +427,10 @@ def sample_transform_reference(g: InstrumentGeometry) -> np.ndarray:
     pose = _sample_pose_matrix_unchecked(g)
     result = np.eye(4, dtype=float)
     result[:3, :3] = table_basis @ pose[:3, :3]
-    result[:3, 3] = q["sample_seat"] + table_basis @ pose[:3, 3]
+    result[:3, 3] = (
+        q["sample_seat"] + table_basis @ pose[:3, 3]
+        + float(g.carrier_transverse_offset_mm) * q["table_width_axis"]
+    )
     return result
 
 
@@ -418,7 +439,9 @@ def sample_transform_lab(g: InstrumentGeometry) -> np.ndarray:
 
     The specimen frame origin is its geometric centre; its local z axis is
     the normal to the tabletop. The returned matrix includes carrier motor
-    rotations (psi then omega), polar tabletop translation and specimen yaw.
+    rotations (psi then omega), the independent transverse carrier slide,
+    polar tabletop translation and specimen yaw. The slide changes the
+    matrix translation but not its rotational block.
     It is a mechanical sample-body transform, not a crystal UB matrix.
     """
     st = state(g)
@@ -489,18 +512,26 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
 
 
 def transform_points(points: np.ndarray, g: InstrumentGeometry) -> np.ndarray:
-    """Apply the carrier's psi rotation, then its outer LAB omega rotation.
+    """Apply psi, the horizontal transverse slide, then the outer LAB omega.
 
     The input points may be table or specimen points already expressed in the
     nominal carrier reference geometry. The sample-relative pose is composed
     before this function; this function does not create any sample pivot.
+
+    The slide follows +v = +Z × u_psi in the horizontal plane. It is applied
+    after psi so that its direction stays horizontal and perpendicular to the
+    current psi axis for every psi value; the outer omega rotation carries the
+    slide direction around LAB Z together with the azimuthal assembly.
     """
     q = nominal_points(g)
     after_psi = _rotate_about_line(
         points, q["psi_axis_point"], q["psi_axis_direction"], g.psi_deg
     )
+    after_slide = after_psi + (
+        float(g.carrier_transverse_offset_mm) * q["table_width_axis"]
+    )
     return _rotate_about_line(
-        after_psi, q["omega_axis_point"], q["omega_axis_direction"], g.omega_deg
+        after_slide, q["omega_axis_point"], q["omega_axis_direction"], g.omega_deg
     )
 
 
@@ -508,10 +539,15 @@ def state(g: InstrumentGeometry) -> InstrumentState:
     q = nominal_points(g)
     r_psi = rotation_matrix(q["psi_axis_direction"], g.psi_deg)
     r_omega = rotation_matrix(q["omega_axis_direction"], g.omega_deg)
+    shifted_psi_point = (
+        q["psi_axis_point"]
+        + float(g.carrier_transverse_offset_mm) * q["table_width_axis"]
+    )
     psi_point = _rotate_about_line(
-        q["psi_axis_point"], q["omega_axis_point"], q["omega_axis_direction"], g.omega_deg
+        shifted_psi_point, q["omega_axis_point"], q["omega_axis_direction"], g.omega_deg
     )
     psi_direction = _unit(r_omega @ q["psi_axis_direction"])
+    transverse_direction = _unit(r_omega @ q["table_width_axis"])
     rotation = r_omega @ r_psi
     seat = transform_points(q["sample_seat"], g)
     arm_dir = _unit(rotation @ q["table_arm_direction"])
@@ -545,7 +581,20 @@ def state(g: InstrumentGeometry) -> InstrumentState:
         table_normal=normal,
         rotation=rotation,
         arm_vertical_error_mm=arm_dz,
+        transverse_stage_axis_direction=transverse_direction,
     )
+
+
+def transverse_stage_axis(g: InstrumentGeometry) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(point, direction)`` of the current horizontal cross-slide axis.
+
+    The line passes through the current sample-seat datum and is perpendicular
+    to the current horizontal psi axis. It is a kinematic reference, not a
+    rendered physical rail. Its direction is independent of psi and follows
+    the outer omega azimuth.
+    """
+    current = state(g)
+    return current.sample_seat.copy(), current.transverse_stage_axis_direction.copy()
 
 
 def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
@@ -646,7 +695,7 @@ def arm_endpoints(g: InstrumentGeometry) -> np.ndarray:
 
 
 def self_test() -> None:
-    """Verify rigid-body, table-seat and horizontal-arm invariants numerically."""
+    """Verify rigid-body, motor-axis and transverse-slide invariants numerically."""
     tol = 2.0e-9
     for beta in (-73.0, -17.0, 0.0, 39.0, 112.0):
         for psi in (-88.0, -31.0, 0.0, 18.0, 67.0):
@@ -684,6 +733,55 @@ def self_test() -> None:
                 d0 = np.linalg.norm(refs[:, None, :] - refs[None, :, :], axis=2)
                 d1 = np.linalg.norm(moved[:, None, :] - moved[None, :, :], axis=2)
                 assert np.allclose(d0, d1, atol=2e-8)
+
+    # The independent prismatic coordinate translates the complete carrier
+    # without changing its attitude, and its LAB direction remains horizontal
+    # and perpendicular to the current (possibly omega-rotated) psi axis.
+    for beta in (-73.0, -11.0, 0.0, 47.0, 139.0):
+        for psi in (-81.0, -23.0, 0.0, 36.0, 79.0):
+            for omega in (-151.0, -32.0, 0.0, 58.0, 173.0):
+                base = InstrumentGeometry(
+                    psi_bearing_deg=beta, psi_deg=psi, omega_deg=omega,
+                    omega_eccentricity_x_mm=2.3, omega_eccentricity_y_mm=-1.4,
+                )
+                shifted = InstrumentGeometry(
+                    **{
+                        **asdict(base),
+                        "carrier_transverse_offset_mm": 7.25,
+                    }
+                )
+                base_state, shifted_state = state(base), state(shifted)
+                slide_direction = shifted_state.transverse_stage_axis_direction
+                assert abs(float(slide_direction[2])) < tol
+                assert abs(float(np.dot(slide_direction, shifted_state.psi_axis_direction))) < tol
+                assert math.isclose(
+                    float(np.linalg.norm(slide_direction)), 1.0, abs_tol=tol
+                )
+                expected_translation = 7.25 * slide_direction
+                assert np.allclose(
+                    shifted_state.sample_seat - base_state.sample_seat,
+                    expected_translation, atol=tol,
+                )
+                assert np.allclose(
+                    shifted_state.sample_center - base_state.sample_center,
+                    expected_translation, atol=tol,
+                )
+                assert np.allclose(
+                    shifted_state.sample_rotation, base_state.sample_rotation, atol=tol,
+                )
+                assert np.allclose(
+                    shifted_state.psi_axis_point - base_state.psi_axis_point,
+                    expected_translation, atol=tol,
+                )
+                assert np.allclose(
+                    shifted_state.psi_axis_direction, base_state.psi_axis_direction, atol=tol,
+                )
+                assert np.allclose(
+                    shifted_state.omega_axis_point, base_state.omega_axis_point, atol=tol,
+                )
+                assert np.allclose(
+                    incident_beam_point(shifted), incident_beam_point(base), atol=tol,
+                )
 
     # Specimen placement is a constrained tabletop pose: no tilt, full base
     # contact and full support for translation/yaw combinations.

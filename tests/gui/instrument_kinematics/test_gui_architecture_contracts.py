@@ -347,3 +347,22 @@ def test_finite_beam_envelope_has_a_separate_domain_model_and_explicit_ui_contro
         "beam_observed_detector_dx_px",
     ):
         assert field in window
+
+
+def test_transverse_stage_is_a_linear_parameter_under_motor_pose_and_in_diagnostics():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert '"МОТОРНЫЕ УГЛЫ"' in source
+    assert '"carrier_transverse_offset_mm"' in source
+    assert '"s⊥ · поперечный ход"' in source
+    assert '"transverseSlide"' in source
+    assert "поперечное направление" in source or "горизонтального направления" in source
+    assert 'minimum_omega_stage_top_clearance_mm(self.geometry_model)' in source
+    diagnostics = ast.unparse(
+        _method(GUI / "window.py", "InstrumentKinematicsWindow", "_update_diagnostics")
+    )
+    assert "transverse_stage_axis_direction" in diagnostics
+    assert "carrier_transverse_offset_mm" in diagnostics
+    refresh = ast.unparse(
+        _method(GUI / "window.py", "InstrumentKinematicsWindow", "_refresh_views")
+    )
+    assert "clearance_control.setMinimum" in refresh

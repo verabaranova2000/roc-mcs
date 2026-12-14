@@ -240,6 +240,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "detector_metal": [], "monochromator": [], "muted": [],
         "support_plate_edges": [], "support_bracket_edges": [],
         "sample_carrier_edge": [], "detector_riser_edges": [],
+        "transverse_slide_axis": [], "transverse_slide_offset": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
@@ -601,6 +602,43 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         (psi_axis[1], f"ψ · LAB {math.degrees(math.atan2(st.psi_axis_direction[1], st.psi_axis_direction[0])):+.1f}°", "psi"),
     ))
 
+    # Horizontal prismatic carrier motion.  This is a kinematic reference
+    # axis, not a guessed physical rail: the mechanical guide construction and
+    # its stroke are not specified in the supplied installation geometry.
+    # Its direction is defined in the domain model and is horizontal and
+    # perpendicular to the current psi axis for every psi/omega pose.
+    slide_direction = st.transverse_stage_axis_direction
+    slide_half_span = max(0.34 * float(geometry.ring_radius_mm), 20.0)
+    slide_axis = np.asarray((
+        st.sample_seat - slide_half_span * slide_direction,
+        st.sample_seat + slide_half_span * slide_direction,
+    ), dtype=float)
+    # Use separated short segments instead of a solid line so the annotation
+    # remains visibly distinct from a physical machine member.
+    dash_count = 9
+    dash_fraction = 0.58
+    for dash_index in range(dash_count):
+        start_fraction = (dash_index + 0.5 * (1.0 - dash_fraction)) / dash_count
+        end_fraction = start_fraction + dash_fraction / dash_count
+        dash_start = slide_axis[0] + start_fraction * (slide_axis[1] - slide_axis[0])
+        dash_end = slide_axis[0] + end_fraction * (slide_axis[1] - slide_axis[0])
+        add_line("transverse_slide_axis", (dash_start, dash_end))
+
+    slide_zero_seat = (
+        st.sample_seat
+        - float(geometry.carrier_transverse_offset_mm) * slide_direction
+    )
+    if abs(float(geometry.carrier_transverse_offset_mm)) > 1.0e-9:
+        add_line("transverse_slide_offset", (slide_zero_seat, st.sample_seat))
+        markers.append((slide_zero_seat, "slide", 1.5))
+        offset_midpoint = 0.5 * (slide_zero_seat + st.sample_seat)
+        labels.append((
+            offset_midpoint,
+            f"s⊥ = {geometry.carrier_transverse_offset_mm:+.2f} мм",
+            "slide",
+        ))
+    labels.append((slide_axis[1], "s⊥ · горизонтальный ход", "slide"))
+
     # Monochromator, finite Kα envelopes and wavelength-resolved rays are the
     # exact outputs of the existing Bragg/beam-envelope calculation modules.
     beam_point = incident_beam_point(geometry)
@@ -896,6 +934,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # existing Matplotlib scene, including the schematic omega-stage envelope.
     all_parts = [
         np.vstack(ring_paths_now), table, specimen, endpoints, psi_locus,
+        slide_axis, slide_zero_seat.reshape(1, 3),
         beam_points, beam_point.reshape(1, 3), optical_points, detector_points,
         *support_extent_points,
     ]
@@ -918,7 +957,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # the validated model and optical trace; this text is informative only.
     caption = (
         f"βψ={geometry.psi_bearing_deg:+.2f}°  ·  ω={geometry.omega_deg:+.2f}°  ·  "
-        f"ψ={geometry.psi_deg:+.2f}°\n"
+        f"ψ={geometry.psi_deg:+.2f}°  ·  s⊥={geometry.carrier_transverse_offset_mm:+.2f} мм\n"
         f"Пучок: ΔZ={geometry.incident_beam_height_offset_mm:+.2f} мм  ·  LAB +X"
     )
     if monochromator_trace is not None:
@@ -1109,6 +1148,7 @@ class InstrumentKinematicsVTKScene:
             "beam": 1.65, "kalpha2": 1.55, "detector_metal": 1.0,
             "support_plate_edges": 1.05, "support_bracket_edges": 1.0,
             "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
+            "transverse_slide_axis": 0.9, "transverse_slide_offset": 1.55,
             "monochromator": 1.45, "muted": 1.0,
         }
         for material, paths in data.lines.items():

@@ -56,3 +56,22 @@ def test_beta_only_and_psi_only_render_distinct_plan_and_3d_states():
     assert repr(beta_line_data) != repr(psi_line_data)
     beta.clear()
     psi.clear()
+
+
+def test_transverse_stage_axis_is_exposed_in_matplotlib_3d_and_plan_views():
+    geometry = InstrumentGeometry(
+        psi_bearing_deg=28.0, psi_deg=37.0, omega_deg=-24.0,
+        carrier_transverse_offset_mm=6.5,
+    )
+    for panel in ("c", "d"):
+        fig = make_panel_figure(geometry, panel)
+        if panel == "d":
+            ax = fig.axes[0]
+            labels = [line.get_label() for line in ax.lines]
+            assert any("поперечного хода" in label for label in labels)
+            assert any("s_perp" in label or "s_\\perp" in label for label in labels)
+        else:
+            footer = " ".join(text.get_text() for text in fig.texts)
+            assert "s⊥=+6.50 мм" in footer
+            assert any("s" in text.get_text() for text in fig.axes[0].texts)
+        fig.clear()

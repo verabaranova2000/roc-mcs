@@ -32,6 +32,7 @@ _PLOT_THEMES = {
         "border": "#cbd5e1", "grid": "#dfe6ee", "housing": "#e8edef",
         "table": "#aab8c2", "ring_face": "#d7e0e5", "ring_edge": "#60717a",
         "omega": "#b44b45", "psi": "#2674a6", "beta": "#8664a8",
+        "slide": "#16806b",
         "beam": "#a8750d", "arm": "#16806b", "sample": "#6e91b4",
         "mono": "#8a969f", "mono_plane": "#4b5964", "kalpha2": "#a34a87",
         "detector_body": "#252b31", "detector_face": "#343c43",
@@ -43,6 +44,7 @@ _PLOT_THEMES = {
         "border": "#384454", "grid": "#344255", "housing": "#202a35",
         "table": "#718392", "ring_face": "#435260", "ring_edge": "#9aabba",
         "omega": "#f08078", "psi": "#62b7ed", "beta": "#bb9de6",
+        "slide": "#59c7a6",
         "beam": "#e7b74a", "arm": "#59c7a6", "sample": "#86b4e8",
         "mono": "#778999", "mono_plane": "#c0cfdb", "kalpha2": "#e58ac7",
         "detector_body": "#141a21", "detector_face": "#26323d",
@@ -1223,6 +1225,56 @@ def _draw_axis_bearing_angle_2d(ax, g: InstrumentGeometry, *, style=None) -> Non
             zorder=12)
 
 
+def _transverse_stage_axis_points(g: InstrumentGeometry) -> np.ndarray:
+    """Short display segment of the horizontal cross-slide reference axis."""
+    st = state(g)
+    half_span = max(0.34 * float(g.ring_radius_mm), 20.0)
+    return np.asarray((
+        st.sample_seat - half_span * st.transverse_stage_axis_direction,
+        st.sample_seat + half_span * st.transverse_stage_axis_direction,
+    ), dtype=float)
+
+
+def _draw_transverse_stage_axis_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
+    """Show the horizontal slide axis and, when nonzero, its current offset."""
+    style = style or _PLOT_THEMES["light"]
+    st = state(g)
+    axis_points = _transverse_stage_axis_points(g)
+    p0, p1 = _project(axis_points, view)
+    projected_span = float(np.linalg.norm(p1 - p0))
+    if projected_span < 1.0e-6:
+        return  # The motion axis is normal to this orthographic view.
+    ax.annotate(
+        "", xy=p1, xytext=p0,
+        arrowprops=dict(
+            arrowstyle="<->", color=style["slide"], lw=0.85,
+            linestyle=(0, (2.0, 2.0)), mutation_scale=6.5, alpha=0.78,
+        ), zorder=8,
+    )
+    ax.text(float(p1[0]), float(p1[1]), r"$s_\perp$",
+            fontsize=6.0, color=style["slide"], ha="left", va="bottom", zorder=9)
+
+    offset = float(g.carrier_transverse_offset_mm)
+    if abs(offset) > 1.0e-9:
+        zero_seat = st.sample_seat - offset * st.transverse_stage_axis_direction
+        z0 = np.asarray(_project(zero_seat, view), dtype=float)
+        z1 = np.asarray(_project(st.sample_seat, view), dtype=float)
+        if np.linalg.norm(z1 - z0) > 1.0e-6:
+            ax.annotate(
+                "", xy=z1, xytext=z0,
+                arrowprops=dict(
+                    arrowstyle="-|>", color=style["slide"], lw=1.25,
+                    mutation_scale=7.0,
+                ), zorder=10,
+            )
+            ax.plot(z0[0], z0[1], marker="+", ms=4.0, mew=0.9,
+                    color=style["slide"], linestyle="none", zorder=10)
+            midpoint = 0.5 * (z0 + z1)
+            ax.text(float(midpoint[0]), float(midpoint[1]),
+                    f"{offset:+.1f} мм", fontsize=5.6, color=style["slide"],
+                    ha="center", va="bottom", zorder=11)
+
+
 def _draw_psi_locus_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
     """Show where the specimen centre moves when only the psi motor is varied."""
     style = style or _PLOT_THEMES["light"]
@@ -1310,6 +1362,31 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             linestyle=(0,(5,2,1,2)),
             label=rf"ось $\psi$; азимут LAB={_axis_bearing_lab_deg(g):+.1f}°")
 
+    # Independent prismatic coordinate: this reference stays horizontal and
+    # perpendicular to the current psi axis for every psi value.  It is an
+    # axis annotation, not an invented physical rail or support component.
+    transverse_axis = _transverse_stage_axis_points(g)
+    ax.plot(
+        transverse_axis[:, 0], transverse_axis[:, 1], transverse_axis[:, 2],
+        color=style["slide"], lw=0.9, linestyle=(0, (2, 2)), alpha=0.82,
+        label=r"горизонтальная ось поперечного хода $s_\perp$",
+    )
+    transverse_zero = st.sample_seat - (
+        float(g.carrier_transverse_offset_mm) * st.transverse_stage_axis_direction
+    )
+    if abs(float(g.carrier_transverse_offset_mm)) > 1.0e-9:
+        slide_vector = st.sample_seat - transverse_zero
+        ax.quiver(
+            *transverse_zero, *slide_vector,
+            color=style["slide"], linewidth=1.3,
+            arrow_length_ratio=min(0.22, 5.0 / max(float(np.linalg.norm(slide_vector)), 1.0)),
+            label=rf"поперечное смещение $s_\perp={g.carrier_transverse_offset_mm:+.2f}$ мм",
+        )
+        ax.scatter(
+            [transverse_zero[0]], [transverse_zero[1]], [transverse_zero[2]],
+            marker="+", color=style["slide"], s=22, depthshade=False,
+        )
+
     # Fixed incident beam in LAB: +X, y=0. Its height is a configurable offset
     # from the nominal table-top plane; it does NOT follow the moving specimen.
     beam_span = max(1.7*g.ring_to_sample_mm, 180.0)
@@ -1348,6 +1425,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     detector_points = (detector_data.extent_points if detector_data is not None
                        else np.empty((0, 3), dtype=float))
     all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus,
+                         transverse_axis, transverse_zero.reshape(1, 3),
                          beam_points, beam_point, optical_points, detector_points))
     lo = all_pts.min(axis=0)
     hi = all_pts.max(axis=0)
@@ -1407,6 +1485,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     ax.text2D(0.02, 0.965,
               f"Пунктир: траектория центра образца при изменении ψ; сама ось ψ не поворачивается\n"
               f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
+              f"Поперечный ход каретки: s⊥={g.carrier_transverse_offset_mm:+.2f} мм\n"
               f"Пучок: ΔZ={g.incident_beam_height_offset_mm:+.1f} мм; Z_LAB={beam_point[2]:+.1f} мм\n"
               f"{mono_caption}",
               transform=ax.transAxes, fontsize=(5.2 if g.detector_enabled else 5.8),
@@ -1815,6 +1894,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
     housing_corners = _box_corners(housing_lo, housing_hi)
     hardware = [transform_points(p, g) for p in
                 (ring_paths(g) + [table_vertices(g), sample_vertices(g)])]
+    transverse_axis_points = _transverse_stage_axis_points(g)
     if key == "a":
         panel_extra = np.vstack((optical_points, detector_points))
     elif key == "b" and monochromator_trace is not None:
@@ -1825,9 +1905,10 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         panel_extra = detector_points
     else:
         panel_extra = np.empty((0, 3), dtype=float)
-    all_points = np.vstack([*hardware, housing_corners, panel_extra])
+    all_points = np.vstack([*hardware, housing_corners, panel_extra, transverse_axis_points])
     nominal_pose = (abs(g.omega_deg) < 1e-9 and abs(g.psi_deg) < 1e-9
-                    and abs(g.psi_bearing_deg) < 1e-9)
+                    and abs(g.psi_bearing_deg) < 1e-9
+                    and abs(g.carrier_transverse_offset_mm) < 1e-9)
 
     if key == "a":
         ax = fig.add_subplot(111)
@@ -1841,6 +1922,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                       max(g.psi_axis_height_mm + g.ring_radius_mm, 90.0), style["omega"], 0.95)
         _draw_ring_2d(ax, g, "side", style=style)
         _draw_table_sample_2d(ax, g, "side", style=style)
+        _draw_transverse_stage_axis_2d(ax, g, "side", style=style)
         _draw_beam_envelope_2d(ax, beam_envelope, "side", style=style)
         _draw_table_normal_2d(ax, g, "side", style=style)
         _arm_line_2d(ax, g, "side", style=style)
@@ -1874,6 +1956,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_ring_2d(ax, g, "end", style=style)
         _draw_psi_locus_2d(ax, g, "end", style=style)
         _draw_table_sample_2d(ax, g, "end", style=style)
+        _draw_transverse_stage_axis_2d(ax, g, "end", style=style)
         _draw_beam_envelope_2d(ax, beam_envelope, "end", style=style)
         _draw_beam_profile_inset(ax, g, beam_envelope, style=style)
         _draw_table_normal_2d(ax, g, "end", style=style)
@@ -1913,6 +1996,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _draw_detector_2d(ax, g, "plan", style=style)
         _draw_ring_2d(ax, g, "plan", style=style)
         _draw_table_sample_2d(ax, g, "plan", style=style)
+        _draw_transverse_stage_axis_2d(ax, g, "plan", style=style)
         _draw_beam_envelope_2d(ax, beam_envelope, "plan", style=style)
         _draw_axis_2d(ax, st.psi_axis_point, st.psi_axis_direction, "plan",
                       max(g.ring_to_sample_mm * 0.8, 70.0), style["psi"], 1.0)
@@ -1948,7 +2032,8 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
     dz = float(endpoints[1, 2] - endpoints[0, 2])
     fig.text(0.02, 0.015,
              f"ΔZ продольной оси = {dz:+.2e} mm   ·   βψ(установка)={g.psi_bearing_deg:+.2f}°   "
-             f"ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°",
+             f"ω={g.omega_deg:+.2f}°   ψ(мотор)={g.psi_deg:+.2f}°   "
+             f"s⊥={g.carrier_transverse_offset_mm:+.2f} мм",
              fontsize=7.0, color=style["arm"], ha="left", va="bottom")
     ax.set_aspect("equal", adjustable="datalim")
     ax.set_autoscalex_on(True)

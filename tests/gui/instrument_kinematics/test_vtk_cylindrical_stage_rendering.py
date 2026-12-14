@@ -189,3 +189,46 @@ def test_detector_vertical_riser_is_tapered_only_in_the_renderer():
     # Building the render scene must not mutate the frozen domain assembly.
     domain_again = detector_assembly_geometry(geometry)
     np.testing.assert_allclose(domain.vertical_arm_vertices, domain_again.vertical_arm_vertices)
+
+
+def test_vtk_scene_exposes_subtle_transverse_axis_and_nonzero_slide_vector():
+    from roc_mcs.diffraction_geometry.instrument_kinematics import state
+
+    base_geometry = InstrumentGeometry(
+        psi_bearing_deg=27.0, psi_deg=43.0, omega_deg=-51.0,
+    )
+    shifted_geometry = InstrumentGeometry(
+        **{
+            **base_geometry.__dict__,
+            "carrier_transverse_offset_mm": 7.5,
+        }
+    )
+    base = build_instrument_scene_data(base_geometry, "light")
+    shifted = build_instrument_scene_data(shifted_geometry, "dark")
+
+    assert len(base.lines["transverse_slide_axis"]) == 9
+    assert base.lines["transverse_slide_offset"] == ()
+    assert len(shifted.lines["transverse_slide_axis"]) == 9
+    assert len(shifted.lines["transverse_slide_offset"]) == 1
+
+    current = state(shifted_geometry)
+    offset_line = shifted.lines["transverse_slide_offset"][0]
+    assert np.allclose(
+        offset_line[1] - offset_line[0],
+        7.5 * current.transverse_stage_axis_direction,
+        atol=1e-10,
+    )
+    axis_directions = [
+        path[1] - path[0] for path in shifted.lines["transverse_slide_axis"]
+    ]
+    for direction in axis_directions:
+        np.testing.assert_allclose(direction[2], 0.0, atol=1e-12)
+        assert abs(float(np.dot(direction, current.psi_axis_direction))) < 1e-10
+    assert any("s⊥" in label for _point, label, material in shifted.labels if material == "slide")
+    assert "s⊥=+7.50 мм" in shifted.caption
+
+    for path in shifted.lines["transverse_slide_axis"]:
+        assert path.shape == (2, 3)
+        assert np.isfinite(path).all()
+    for point, _material, _radius in shifted.markers:
+        assert np.isfinite(point).all()

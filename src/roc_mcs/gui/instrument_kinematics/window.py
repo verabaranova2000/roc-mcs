@@ -77,6 +77,8 @@ PARAMETER_GROUPS = (
              "Моторный поворот всей сборки вокруг вертикальной оси ω в LAB. При нулевом эксцентриситете статический азимут оси ψ зависит от суммы βψ+ω: βψ задаёт установочный ноль, ω — команду внешнего привода; это разные физические параметры."),
             ("psi_deg", "ψ · угол вращения вокруг оси", -180, 180, 0.1, 2, "°",
              "МОТОРНЫЙ УГОЛ. Поворачивает жёсткий узел кольцо–столик–образец ВОКРУГ уже заданной горизонтальной оси ψ. При фиксированных βψ и ω сама ось не меняет ни направления, ни положения: посадочная точка образца перемещается по дуге радиуса D3, а нормаль столика наклоняется. Это НЕ установочный азимут βψ."),
+            ("carrier_transverse_offset_mm", "s⊥ · поперечный ход", -500, 500, 0.1, 2, " мм",
+             "ЛИНЕЙНАЯ СТЕПЕНЬ СВОБОДЫ, не угол. Перемещает всю жёсткую сборку «приёмное кольцо + опорная платформа + столик + образец» вдоль горизонтального направления +v = +Z × uψ, перпендикулярного текущей оси ψ. Ход остаётся горизонтальным при любом ψ; при изменении ω его азимут поворачивается вместе с несущей системой. Корпус/ось ω, детектор и падающий пучок остаются неподвижными в LAB. Положительное направление при βψ=ω=0 — +Y. Диапазон поля ±500 мм является численным пределом редактора, не паспортным ходом механизма."),
         ),
     ),
     (
@@ -293,14 +295,21 @@ class InstrumentKinematicsWindow(QMainWindow):
                     "psi_deg": "psiMotor",
                     "omega_deg": "omegaMotor",
                 }.get(key)
+                motion_role = {
+                    "carrier_transverse_offset_mm": "transverseSlide",
+                }.get(key)
                 if angle_role:
                     spin.setProperty("angleRole", angle_role)
+                if motion_role:
+                    spin.setProperty("motionRole", motion_role)
                 spin.valueChanged.connect(lambda value, parameter=key: self._on_parameter_changed(parameter, value))
                 self._controls[key] = spin
                 label_widget = QLabel(label, form_host)
                 label_widget.setToolTip(tooltip)
                 if angle_role:
                     label_widget.setProperty("angleRole", angle_role)
+                if motion_role:
+                    label_widget.setProperty("motionRole", motion_role)
                 form.addRow(label_widget, spin)
             section.content_layout.addWidget(form_host)
             layout.addWidget(section)
@@ -782,6 +791,17 @@ class InstrumentKinematicsWindow(QMainWindow):
             return
         self._rendered_model = InstrumentGeometry(**asdict(candidate))
         self.geometry_model = candidate
+        # The permitted omega-housing clearance depends on the transverse
+        # carrier position as well as on the reconstructed support dimensions.
+        # Refresh the editor bound only after the new geometry has rendered
+        # successfully, keeping the model, controls and visible scene atomic.
+        clearance_control = self._controls.get("omega_stage_top_clearance_mm")
+        if clearance_control is not None:
+            clearance_control.blockSignals(True)
+            clearance_control.setMinimum(
+                minimum_omega_stage_top_clearance_mm(self.geometry_model)
+            )
+            clearance_control.blockSignals(False)
         self._update_diagnostics()
 
     def _sync_parameter_controls(self, geometry: InstrumentGeometry) -> None:
@@ -856,6 +876,14 @@ class InstrumentKinematicsWindow(QMainWindow):
             if eccentricity < 1e-9 else
             "Эксцентриситет ω задан ненулевым; положение линии ω участвует в переносах.\n"
         )
+        slide_direction = current_state.transverse_stage_axis_direction
+        slide_bearing = math.degrees(math.atan2(
+            float(slide_direction[1]), float(slide_direction[0])
+        ))
+        slide_reference = InstrumentGeometry(**asdict(self.geometry_model))
+        slide_reference.carrier_transverse_offset_mm = 0.0
+        slide_zero_seat = state(slide_reference).sample_seat
+        slide_vector = current_state.sample_seat - slide_zero_seat
         detector_note = "Детектор: отображение выключено.\n"
         if self.geometry_model.detector_enabled:
             detector = detector_assembly_geometry(self.geometry_model)
@@ -936,6 +964,10 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"ψ = {self.geometry_model.psi_deg:+.2f}°  — ПРИВОД: положение узла на дуге вокруг этой оси\n"
             f"Азимут оси ψ в LAB = βψ + ω = {axis_bearing_lab:+.2f}°  (не зависит от ψ)\n"
             f"Наклон нормали столика к вертикали = {table_tilt:.2f}°\n"
+            f"Поперечный ход каретки s⊥ = {self.geometry_model.carrier_transverse_offset_mm:+.2f} мм; "
+            f"ось LAB = ({slide_direction[0]:+.3f}, {slide_direction[1]:+.3f}, "
+            f"{slide_direction[2]:+.3f}), азимут {slide_bearing:+.2f}°; "
+            f"Δr=({slide_vector[0]:+.2f}, {slide_vector[1]:+.2f}, {slide_vector[2]:+.2f}) мм\n"
             f"Линия пучка: Z_LAB={beam_point[2]:+.2f} мм; "
             f"ΔZ относительно номинального столика={self.geometry_model.incident_beam_height_offset_mm:+.2f} мм\n"
             f"Смещение номинальной точки столика от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
@@ -1211,9 +1243,9 @@ class InstrumentKinematicsWindow(QMainWindow):
     def _apply_styles(self) -> None:
         colors = theme_colors(self._theme)
         role_accents = (
-            {"installation": "#8664a8", "psi": "#2674a6", "omega": "#b44b45"}
+            {"installation": "#8664a8", "psi": "#2674a6", "omega": "#b44b45", "slide": "#16806b"}
             if self._theme == "light" else
-            {"installation": "#bb9de6", "psi": "#62b7ed", "omega": "#f08078"}
+            {"installation": "#bb9de6", "psi": "#62b7ed", "omega": "#f08078", "slide": "#59c7a6"}
         )
         self.setStyleSheet(
             f"QWidget#instrumentKinematicsCentral{{background:{colors['window']};}}"
@@ -1249,6 +1281,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"QLabel[angleRole='psiMotor']{{color:{role_accents['psi']};font-weight:600;}}"
             f"QDoubleSpinBox[angleRole='omegaMotor']{{border-left:3px solid {role_accents['omega']};}}"
             f"QLabel[angleRole='omegaMotor']{{color:{role_accents['omega']};font-weight:600;}}"
+            f"QDoubleSpinBox[motionRole='transverseSlide']{{border-left:3px solid {role_accents['slide']};}}"
+            f"QLabel[motionRole='transverseSlide']{{color:{role_accents['slide']};font-weight:600;}}"
             f"QPushButton{{padding:4px 6px;min-height:22px;font-size:9px;}}"
             f"QToolButton#instrumentSidebarToggle{{color:{colors['text']};"
             f"background:{colors['base']};border:1px solid {colors['border']};"
