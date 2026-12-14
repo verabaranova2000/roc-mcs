@@ -132,19 +132,28 @@ def test_theme_toggle_uses_shared_icons_and_persists_global_settings():
     assert '"omega": "#f08078"' in source
 
 
-def test_panel_toolbars_offer_direct_camera_commands_and_shared_navigation_contract():
+def test_panel_toolbars_restore_roi_style_standard_orientation_flyout():
     source = (GUI / "workspace.py").read_text(encoding="utf-8")
     tools = (GUI / "tools_widget.py").read_text(encoding="utf-8")
     interaction = (GUI / "plot_interaction.py").read_text(encoding="utf-8")
+    roi_tools = ROOT / "src" / "roc_mcs" / "gui" / "roi_explorer" / "vtk_backend" / "vtk_tools_widget.py"
+    roi_source = roi_tools.read_text(encoding="utf-8")
     assert 'InstrumentPlotToolsWidget(include_orientation=(key == "d")' in source
     assert '"zoom_out_map.svg"' in tools
+    assert '"Стандартные ракурсы 3D-сцены"' in tools
+    assert "SmartDropdownButton" in tools and "QWidgetAction" in tools and "QMenu" in tools
     assert 'for axis in ("x", "y", "z")' in tools
-    assert '"vtk_axes_triad.svg"' in tools
-    assert '"vtk_camera_orthographic.svg"' in tools
-    assert "projection_requested" in tools
-    assert "_BUTTON_SIZE = 32" in tools
-    assert "_TOOLBAR_HEIGHT = 40" in tools
-    assert "row.setContentsMargins(4, 2, 4, 2)" in tools
+    assert '"instrumentStandardViewsButton"' in tools
+    assert '"InstrumentStandardViewsMenu"' in tools
+    assert '"instrumentCameraAxis_{axis}"' in tools
+    assert '"vtk_camera_perspective.svg"' in tools
+    assert "_queue_camera_axis_direction" in tools and "QTimer" in tools
+    assert "setContentsMargins(1, 1, 1, 1)" in tools
+    assert "_build_orientation_menu" in tools
+    assert "projection_buttons" not in tools or "projection_buttons: dict" in tools
+    assert "vtkOrientationMenuButton" in roi_source
+    assert "_build_orientation_menu" in roi_source
+    assert "projection_requested.connect" not in source
     assert 'mpl_connect("scroll_event"' in interaction
     assert 'mpl_connect("button_press_event"' in interaction
     assert "_pan_2d" in interaction and "_pan_3d" in interaction

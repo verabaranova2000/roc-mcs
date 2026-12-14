@@ -950,7 +950,6 @@ class InstrumentWorkspaceWidget(QWidget):
                     tools.reset_view_requested.connect(scene.fit_view)
                     tools.camera_axis_direction_requested.connect(scene.set_camera_axis)
                     tools.perspective_view_requested.connect(scene.set_isometric_view)
-                    tools.projection_requested.connect(scene.set_projection)
                     panel.scene = scene
                     panel.destroyed.connect(
                         lambda _object=None, vtk_scene=scene: vtk_scene.finalize()

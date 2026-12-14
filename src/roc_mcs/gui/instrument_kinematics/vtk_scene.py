@@ -15,6 +15,16 @@ from typing import Any
 import numpy as np
 
 
+# The supplied installation photo shows a substantially taller fixed housing
+# than the schematic 42 mm model envelope. This display-only aspect ratio is
+# deliberately isolated from InstrumentGeometry and all calculation modules.
+_OMEGA_STAGE_VISUAL_HEIGHT_TO_DIAMETER = 0.92
+# The photo shows the fixed detector zero tab on the front-facing side of the
+# lower ring. This renderer-only azimuth keeps the index and moving witness
+# readable in the default oblique camera; the graduation still reports γ.
+_DETECTOR_ZERO_INDEX_ANGLE_DEG = -55.0
+
+
 @dataclass(frozen=True)
 class InstrumentSceneData:
     """Geometry-only scene payload, independent of Qt and the VTK renderer."""
@@ -47,6 +57,137 @@ def _line(points) -> np.ndarray:
     return result.copy()
 
 
+def _cylinder_side_polygons(
+    center_xy, radius: float, z_bottom: float, z_top: float, *, segments: int = 180,
+) -> tuple[np.ndarray, ...]:
+    """Return a closed cylindrical side mesh; dimensions stay in model units."""
+    center = np.asarray(center_xy, dtype=float)
+    if center.shape != (2,) or not np.all(np.isfinite(center)):
+        raise ValueError("Cylinder centre must be a finite XY point")
+    radius = float(radius)
+    z_bottom, z_top = float(z_bottom), float(z_top)
+    if radius <= 0.0 or z_top <= z_bottom or int(segments) < 24:
+        raise ValueError("Cylinder dimensions or tessellation are invalid")
+    angles = np.linspace(0.0, 2.0 * math.pi, int(segments), endpoint=False)
+    points = np.column_stack((
+        center[0] + radius * np.cos(angles),
+        center[1] + radius * np.sin(angles),
+    ))
+    low = np.column_stack((points, np.full(len(points), z_bottom)))
+    high = np.column_stack((points, np.full(len(points), z_top)))
+    return tuple(np.asarray((low[i], low[(i + 1) % len(low)],
+                            high[(i + 1) % len(high)], high[i]), dtype=float)
+                 for i in range(len(low)))
+
+
+def _annular_face_polygons(
+    center_xy, inner_radius: float, outer_radius: float, z: float, *, segments: int = 180,
+) -> tuple[np.ndarray, ...]:
+    """Return a flat annular face as non-overlapping quads."""
+    center = np.asarray(center_xy, dtype=float)
+    inner_radius, outer_radius, z = float(inner_radius), float(outer_radius), float(z)
+    if (center.shape != (2,) or not np.all(np.isfinite(center))
+            or inner_radius < 0.0 or outer_radius <= inner_radius
+            or int(segments) < 24):
+        raise ValueError("Annular face dimensions or tessellation are invalid")
+    angles = np.linspace(0.0, 2.0 * math.pi, int(segments), endpoint=False)
+    inner = np.column_stack((center[0] + inner_radius * np.cos(angles),
+                             center[1] + inner_radius * np.sin(angles)))
+    outer = np.column_stack((center[0] + outer_radius * np.cos(angles),
+                             center[1] + outer_radius * np.sin(angles)))
+    result = []
+    for i in range(len(angles)):
+        nxt = (i + 1) % len(angles)
+        result.append(np.asarray((
+            (inner[i, 0], inner[i, 1], z),
+            (outer[i, 0], outer[i, 1], z),
+            (outer[nxt, 0], outer[nxt, 1], z),
+            (inner[nxt, 0], inner[nxt, 1], z),
+        ), dtype=float))
+    return tuple(result)
+
+
+def _disk_face_polygons(
+    center_xy, radius: float, z: float, *, segments: int = 180,
+) -> tuple[np.ndarray, ...]:
+    """Return a planar circular cap as non-degenerate centre-fan triangles."""
+    center = np.asarray(center_xy, dtype=float)
+    radius, z = float(radius), float(z)
+    if (center.shape != (2,) or not np.all(np.isfinite(center))
+            or radius <= 0.0 or not math.isfinite(z) or int(segments) < 24):
+        raise ValueError("Circular face dimensions or tessellation are invalid")
+    angles = np.linspace(0.0, 2.0 * math.pi, int(segments), endpoint=False)
+    rim = np.column_stack((center[0] + radius * np.cos(angles),
+                           center[1] + radius * np.sin(angles)))
+    origin = np.asarray((center[0], center[1], z), dtype=float)
+    result = []
+    for i in range(len(angles)):
+        nxt = (i + 1) % len(angles)
+        result.append(np.asarray((
+            origin,
+            (rim[i, 0], rim[i, 1], z),
+            (rim[nxt, 0], rim[nxt, 1], z),
+        ), dtype=float))
+    return tuple(result)
+
+
+def _cylindrical_scale_ticks(
+    center_xy, radius: float, z_center: float, rotation_deg: float, *,
+    step_deg: int = 5, radial_offset_mm: float = 0.18,
+    length_scale: float = 1.0,
+) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+    """Build minor/major side graduations for a cylindrical angular scale.
+
+    Tick positions rotate with the physical dial.  The printed degree numbers
+    are handled separately so the fixed index reads positive model angles.
+    """
+    center = np.asarray(center_xy, dtype=float)
+    radius = float(radius)
+    z_center = float(z_center)
+    offset = float(radial_offset_mm)
+    step = int(step_deg)
+    if center.shape != (2,) or not np.all(np.isfinite(center)):
+        raise ValueError("Scale centre must be a finite XY point")
+    length_scale = float(length_scale)
+    if (radius <= 0.0 or step <= 0 or 360 % step or offset < 0.0
+            or not math.isfinite(length_scale) or length_scale <= 0.0):
+        raise ValueError("Scale graduation parameters are invalid")
+    minor, major = [], []
+    rotation = math.radians(float(rotation_deg))
+    for degree in range(0, 360, step):
+        angle = math.radians(degree) + rotation
+        length = length_scale * (3.2 if degree % 30 == 0 else
+                                  2.6 if degree % 10 == 0 else
+                                  1.9 if degree % 5 == 0 else 1.2)
+        r = radius + offset
+        x = center[0] + r * math.cos(angle)
+        y = center[1] + r * math.sin(angle)
+        path = np.asarray(((x, y, z_center - 0.5 * length),
+                           (x, y, z_center + 0.5 * length)), dtype=float)
+        (major if degree % 10 == 0 else minor).append(path)
+    return tuple(minor), tuple(major)
+
+
+def _cylindrical_scale_labels(
+    center_xy, radius: float, z_center: float, rotation_deg: float, *,
+    step_deg: int = 30, radial_offset_mm: float = 2.0,
+) -> tuple[tuple[np.ndarray, str], ...]:
+    """Positions for numbered labels; positive readout follows model +angle."""
+    center = np.asarray(center_xy, dtype=float)
+    rotation = math.radians(float(rotation_deg))
+    labels = []
+    for local_degree in range(0, 360, int(step_deg)):
+        angle = math.radians(local_degree) + rotation
+        r = float(radius) + float(radial_offset_mm)
+        point = np.asarray((center[0] + r * math.cos(angle),
+                            center[1] + r * math.sin(angle), float(z_center)), dtype=float)
+        # As a rotating scale passes a fixed +X index, this direction makes
+        # the displayed reading increase with the positive CCW model angle.
+        value = (-local_degree) % 360
+        labels.append((point, str(value)))
+    return tuple(labels)
+
+
 def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSceneData:
     """Build exact render primitives from the shared, validated instrument model.
 
@@ -77,14 +218,21 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     ring_paths_now = tuple(transform_points(path, geometry) for path in ring_paths(geometry))
 
     solids: dict[str, list[np.ndarray]] = {
-        "ring_face": [], "table": [], "sample": [], "detector_scale": [],
-        "detector_metal": [], "detector_body": [], "detector_face": [],
-        "detector_glass": [], "monochromator": [],
+        "ring_face": [], "table": [], "sample": [],
+        "omega_housing": [], "omega_rotor": [], "omega_flange": [],
+        "omega_scale_band": [], "omega_reference": [],
+        "detector_scale": [], "detector_scale_band": [],
+        "detector_zero": [], "detector_zero_pointer": [], "detector_marker": [],
+        "detector_metal": [], "detector_body": [],
+        "detector_face": [], "detector_glass": [], "monochromator": [],
     }
     translucent: dict[str, list[np.ndarray]] = {"beam": [], "kalpha2": [], "sensor": []}
     lines: dict[str, list[np.ndarray]] = {
-        "housing": [], "psi": [], "arm": [], "omega": [], "beam": [],
-        "kalpha2": [], "detector_metal": [], "monochromator": [], "muted": [],
+        "housing": [], "housing_seam": [], "omega_scale_minor": [],
+        "omega_scale_major": [], "detector_scale_minor": [],
+        "detector_scale_major": [], "detector_zero": [], "detector_zero_pointer": [],
+        "psi": [], "arm": [], "omega": [], "beam": [], "kalpha2": [],
+        "detector_metal": [], "monochromator": [], "muted": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
@@ -149,24 +297,151 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     add_box("table", table)
     add_box("sample", specimen, skip_faces=(0,))
 
-    # Open cylindrical omega-stage envelope: no fictitious top cap or hidden
-    # pivot is introduced.  It remains a visual envelope, not a solid part.
+    # Renderer-only reconstruction of the coaxial mechanics shown in the
+    # annotated installation photo.  The dataclass explicitly calls these
+    # dimensions a schematic envelope: no new physical dimensions or motion
+    # coordinates are introduced here.  The upper graduated collar follows
+    # omega_deg; the lower detector drum is built separately from the exact
+    # detector_assembly_geometry() dimensions below.
     omega_center = q["omega_axis_point"]
     stage_radius = float(geometry.omega_stage_radius_mm)
-    seat_z = float(q["sample_seat"][2])
-    stage_top = seat_z - geometry.table_thickness_mm - geometry.omega_stage_top_clearance_mm
-    stage_bottom = stage_top - geometry.omega_stage_height_mm
-    cylinder_angles = np.linspace(0.0, 2.0 * math.pi, 128)
-    circle = np.column_stack((
-        omega_center[0] + stage_radius * np.cos(cylinder_angles),
-        omega_center[1] + stage_radius * np.sin(cylinder_angles),
-    ))
-    add_line("housing", np.column_stack((circle, np.full(len(circle), stage_bottom))))
-    add_line("housing", np.column_stack((circle, np.full(len(circle), stage_top))))
-    for angle in np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False):
-        x = omega_center[0] + stage_radius * math.cos(angle)
-        y = omega_center[1] + stage_radius * math.sin(angle)
-        add_line("housing", ((x, y, stage_bottom), (x, y, stage_top)))
+    stage_low, stage_high = omega_stage_bounds(geometry)
+    model_stage_bottom, stage_top = float(stage_low[2]), float(stage_high[2])
+    model_stage_height = stage_top - model_stage_bottom
+    # The model's omega_stage_height_mm is explicitly an unknown schematic
+    # envelope. Reconstruct the visible housing at the photo's approximate
+    # height/diameter ratio, keeping its top datum fixed at the sample seat.
+    # The lower detector drum and its support are shifted in the render layer
+    # only, so the two separate angular stages remain visually separated.
+    stage_height = max(
+        model_stage_height,
+        _OMEGA_STAGE_VISUAL_HEIGHT_TO_DIAMETER * (2.0 * stage_radius),
+    )
+    stage_bottom = stage_top - stage_height
+    detector_display_shift_z = stage_bottom - model_stage_bottom
+    rotor_height = 0.36 * stage_height
+    rotor_bottom = stage_top - rotor_height
+    body_radius = stage_radius - max(1.0, 0.012 * stage_radius)
+    rotor_radius = stage_radius - 0.45
+    angles_for_body = 180
+
+    for face in _cylinder_side_polygons(
+        omega_center[:2], body_radius, stage_bottom, rotor_bottom - 0.35,
+        segments=angles_for_body,
+    ):
+        add_solid("omega_housing", face)
+    for face in _cylinder_side_polygons(
+        omega_center[:2], rotor_radius, rotor_bottom, stage_top - 0.55,
+        segments=angles_for_body,
+    ):
+        add_solid("omega_rotor", face)
+
+    # Lower and upper housing lips are shallow shoulders, not separate
+    # bearings or additional kinematic bodies.
+    for face in _cylinder_side_polygons(
+        omega_center[:2], stage_radius - 0.25, stage_bottom + 0.8,
+        stage_bottom + 2.0, segments=angles_for_body,
+    ):
+        add_solid("omega_flange", face)
+    for face in _cylinder_side_polygons(
+        omega_center[:2], stage_radius - 0.15, rotor_bottom - 1.0,
+        rotor_bottom + 0.2, segments=angles_for_body,
+    ):
+        add_solid("omega_flange", face)
+    for face in _cylinder_side_polygons(
+        omega_center[:2], stage_radius - 0.10, stage_top - 2.0,
+        stage_top - 0.55, segments=angles_for_body,
+    ):
+        add_solid("omega_flange", face)
+
+    # The top annulus is just below the table attachment plane.  This prevents
+    # coincident faces while making the upper rotating stage read as a real
+    # machined disk rather than two faint wireframe circles.
+    for face in _annular_face_polygons(
+        omega_center[:2], 0.38 * stage_radius, stage_radius - 0.30,
+        stage_top - 0.58, segments=angles_for_body,
+    ):
+        add_solid("omega_flange", face)
+    for face in _disk_face_polygons(
+        omega_center[:2], 0.38 * stage_radius, stage_top - 0.58,
+        segments=angles_for_body,
+    ):
+        add_solid("omega_flange", face)
+
+    # Two circumferential omega graduation tracks are carried by the upper
+    # rotating collar.  Marks and numbers rotate about the established LAB Z
+    # axis by the existing omega_deg value; no transform is fed back to physics.
+    omega_rows = (
+        stage_top - 0.22 * rotor_height,
+        stage_top - 0.70 * rotor_height,
+    )
+    omega_rotation = float(geometry.omega_deg)
+    for row_z in omega_rows:
+        for face in _cylinder_side_polygons(
+            omega_center[:2], stage_radius - 0.08, row_z - 0.46,
+            row_z + 0.46, segments=angles_for_body,
+        ):
+            add_solid("omega_scale_band", face)
+        minor_ticks, major_ticks = _cylindrical_scale_ticks(
+            omega_center[:2], stage_radius - 0.03, row_z, omega_rotation,
+            step_deg=5, radial_offset_mm=0.12, length_scale=1.45,
+        )
+        lines["omega_scale_minor"].extend(minor_ticks)
+        lines["omega_scale_major"].extend(major_ticks)
+        for point, text in _cylindrical_scale_labels(
+            omega_center[:2], stage_radius - 0.03, row_z, omega_rotation,
+            step_deg=30, radial_offset_mm=2.2,
+        ):
+            labels.append((point, text, "scale_text"))
+
+    # A small fixed index tongue on the housing gives the moving omega scales
+    # a stationary reference.  It is deliberately subtle and remains fixed in
+    # LAB coordinates while the upper collar's markings move.
+    omega_index_angle = 0.0
+    omega_index_radial = np.asarray((math.cos(omega_index_angle), math.sin(omega_index_angle)))
+    omega_index_tangent = np.asarray((-omega_index_radial[1], omega_index_radial[0]))
+    omega_index_z = omega_rows[1]
+    omega_index_base = omega_center[:2] + (stage_radius - 2.2) * omega_index_radial
+    omega_index_tip = omega_center[:2] + (stage_radius - 0.02) * omega_index_radial
+    omega_pointer = np.asarray((
+        (omega_index_base + 2.3 * omega_index_tangent)[0],
+        (omega_index_base + 2.3 * omega_index_tangent)[1], omega_index_z - 1.7,
+    ), dtype=float)
+    omega_pointer_2 = np.asarray((
+        (omega_index_base - 2.3 * omega_index_tangent)[0],
+        (omega_index_base - 2.3 * omega_index_tangent)[1], omega_index_z - 1.7,
+    ), dtype=float)
+    omega_pointer_tip = np.asarray((omega_index_tip[0], omega_index_tip[1], omega_index_z), dtype=float)
+    add_solid("omega_reference", (omega_pointer, omega_pointer_2, omega_pointer_tip))
+
+    # A few restrained fasteners on the exposed upper annulus make the cap
+    # visually legible without inventing a motor, shaft or support linkage.
+    for screw_deg in (45.0, 135.0, 225.0, 315.0):
+        angle = math.radians(screw_deg + omega_rotation)
+        screw = np.asarray((
+            omega_center[0] + 0.80 * stage_radius * math.cos(angle),
+            omega_center[1] + 0.80 * stage_radius * math.sin(angle),
+            stage_top - 0.48,
+        ), dtype=float)
+        markers.append((screw, "machine_fastener", 1.05))
+
+    # Hairline seams on the stationary shell separate the machined shoulders
+    # from the cylindrical wall.  They do not represent extra moving parts.
+    seam_angles = np.linspace(0.0, 2.0 * math.pi, angles_for_body + 1)
+    body_bottom = rotor_bottom - 0.35
+    for seam_z in (
+        stage_bottom + 2.0,
+        stage_bottom + 0.36 * (body_bottom - stage_bottom),
+        stage_bottom + 0.72 * (body_bottom - stage_bottom),
+        rotor_bottom - 0.35,
+    ):
+        seam_radius = body_radius + 0.22  # offset from the wall avoids z-fighting
+        seam = np.column_stack((
+            omega_center[0] + seam_radius * np.cos(seam_angles),
+            omega_center[1] + seam_radius * np.sin(seam_angles),
+            np.full(len(seam_angles), seam_z),
+        ))
+        add_line("housing_seam", seam)
 
     # Actual sample-centre locus and axis references; the dashed locus is a
     # kinematic trace, not a physical bar or suspension.
@@ -182,7 +457,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         markers.append((st.sample_seat, "muted", 2.2))
 
     omega_extent = max(
-        0.72 * geometry.omega_stage_height_mm,
+        0.36 * stage_height,
         0.62 * geometry.ring_radius_mm,
         28.0,
     )
@@ -275,18 +550,161 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     detector = _detector_geometry(geometry)
     detector_points = np.empty((0, 3), dtype=float)
     if detector is not None:
-        theta_d = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
-        c = detector.axis_point
-        r = detector.scale_radius_mm
-        z0, z1 = detector.scale_bottom_z_mm, detector.scale_top_z_mm
-        low = np.column_stack((c[0] + r * np.cos(theta_d), c[1] + r * np.sin(theta_d), np.full_like(theta_d, z0)))
-        high = np.column_stack((c[0] + r * np.cos(theta_d), c[1] + r * np.sin(theta_d), np.full_like(theta_d, z1)))
-        for index in range(len(theta_d)):
-            nxt = (index + 1) % len(theta_d)
-            add_solid("detector_scale", (low[index], low[nxt], high[nxt], high[index]))
-        add_solid("detector_scale", high)
-        add_solid("detector_scale", low[::-1])
+        # Renderer-only copy: the lower graduated drum sits beneath the
+        # reconstructed tall housing. Translate the drum, shoe and horizontal
+        # arm down together; extend the vertical riser to the unchanged TPX3
+        # enclosure. The numerical DetectorAssembly returned by the domain
+        # module is never mutated.
+        shift = float(detector_display_shift_z)
+        if abs(shift) > 1.0e-12:
+            def shifted_z(points):
+                result = np.asarray(points, dtype=float).copy()
+                result[..., 2] += shift
+                return result
 
+            scale_points = np.asarray([
+                (detector.axis_point[0] + detector.scale_radius_mm * math.cos(a),
+                 detector.axis_point[1] + detector.scale_radius_mm * math.sin(a), z)
+                for z in (detector.scale_bottom_z_mm + shift,
+                          detector.scale_top_z_mm + shift)
+                for a in np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+            ], dtype=float)
+            visual_vertical_arm = np.asarray(detector.vertical_arm_vertices, dtype=float).copy()
+            # The assembly box topology places its lower four vertices first.
+            # Move only this lower face; the upper face remains attached to the
+            # manufacturer's TPX3 housing at its exact calculated position.
+            visual_vertical_arm[:4, 2] += shift
+            visual_extent = np.vstack((
+                detector.body_vertices, detector.front_panel_corners,
+                detector.service_panel_corners, detector.window_frame_corners,
+                detector.active_area_corners, detector.sensor_volume_vertices,
+                detector.mount_plate_vertices, *detector.connector_vertices,
+                shifted_z(detector.horizontal_arm_vertices), visual_vertical_arm,
+                shifted_z(detector.elbow_vertices), shifted_z(detector.scale_mount_vertices),
+                scale_points, shifted_z(detector.arm_start),
+                shifted_z(detector.arm_elbow), detector.riser_top, detector.active_center,
+            ))
+            detector = replace(
+                detector,
+                scale_bottom_z_mm=float(detector.scale_bottom_z_mm + shift),
+                scale_top_z_mm=float(detector.scale_top_z_mm + shift),
+                scale_center=shifted_z(detector.scale_center),
+                scale_mount_center=shifted_z(detector.scale_mount_center),
+                scale_mount_vertices=shifted_z(detector.scale_mount_vertices),
+                arm_start=shifted_z(detector.arm_start),
+                arm_elbow=shifted_z(detector.arm_elbow),
+                horizontal_arm_vertices=shifted_z(detector.horizontal_arm_vertices),
+                vertical_arm_vertices=visual_vertical_arm,
+                elbow_vertices=shifted_z(detector.elbow_vertices),
+                extent_points=visual_extent,
+            )
+        c = detector.axis_point
+        r = float(detector.scale_radius_mm)
+        z0, z1 = float(detector.scale_bottom_z_mm), float(detector.scale_top_z_mm)
+        scale_mid_z = 0.5 * (z0 + z1)
+        scale_height = z1 - z0
+        detector_rotation = float(geometry.detector_angle_deg)
+        detector_segments = 180
+
+        # The lower independent detector drum is a light, machined metal part.
+        # Its diameter and vertical limits are taken only from the domain model.
+        for face in _cylinder_side_polygons(c[:2], r, z0, z1, segments=detector_segments):
+            add_solid("detector_scale", face)
+        for face in _annular_face_polygons(c[:2], 0.36 * r, r - 0.25, z1 - 0.20,
+                                          segments=detector_segments):
+            add_solid("detector_scale", face)
+        for face in _cylinder_side_polygons(c[:2], r - 0.10, z0 + 0.75,
+                                            z0 + 1.55, segments=detector_segments):
+            add_solid("detector_scale_band", face)
+        for face in _cylinder_side_polygons(c[:2], r - 0.10, z1 - 1.55,
+                                            z1 - 0.75, segments=detector_segments):
+            add_solid("detector_scale_band", face)
+        detector_scale_z = z0 + 0.52 * scale_height
+        for face in _cylinder_side_polygons(
+            c[:2], r - 0.06, detector_scale_z - 0.48,
+            detector_scale_z + 0.48, segments=detector_segments,
+        ):
+            add_solid("detector_scale_band", face)
+
+        detector_dial_rotation = detector_rotation + _DETECTOR_ZERO_INDEX_ANGLE_DEG
+        minor_ticks, major_ticks = _cylindrical_scale_ticks(
+            c[:2], r - 0.02, detector_scale_z, detector_dial_rotation,
+            step_deg=5, radial_offset_mm=0.14, length_scale=1.45,
+        )
+        lines["detector_scale_minor"].extend(minor_ticks)
+        lines["detector_scale_major"].extend(major_ticks)
+        for point, text in _cylindrical_scale_labels(
+            c[:2], r - 0.02, detector_scale_z, detector_dial_rotation,
+            step_deg=30, radial_offset_mm=2.2,
+        ):
+            labels.append((point, text, "scale_text"))
+
+        # Fixed zero-index plate: a short stationary tab descends from the
+        # omega housing to the lower detector dial. It is fixed in LAB +X,
+        # while the orange witness patch belongs to the rotating lower drum.
+        zero_angle = math.radians(_DETECTOR_ZERO_INDEX_ANGLE_DEG)
+        zero_radial = np.asarray((math.cos(zero_angle), math.sin(zero_angle)), dtype=float)
+        zero_tangent = np.asarray((-zero_radial[1], zero_radial[0]), dtype=float)
+        # Keep the stationary index visibly proud of the rotating drum.  The
+        # offset is a display-only clearance, not a new mechanical dimension.
+        zero_radius = r + 1.75
+        pointer_z = detector_scale_z
+        plate_top_z = stage_bottom - 0.15
+        plate_bottom_z = pointer_z + 2.6
+        plate_half_width = 3.2
+        plate_center = c[:2] + zero_radius * zero_radial
+        side_a = plate_center - plate_half_width * zero_tangent
+        side_b = plate_center + plate_half_width * zero_tangent
+        zero_plate = np.asarray((
+            (side_a[0], side_a[1], plate_top_z),
+            (side_b[0], side_b[1], plate_top_z),
+            (side_b[0], side_b[1], plate_bottom_z),
+            (side_a[0], side_a[1], plate_bottom_z),
+        ), dtype=float)
+        add_solid("detector_zero", zero_plate)
+        for edge in range(4):
+            lines["detector_zero_pointer"].append(np.asarray((
+                zero_plate[edge], zero_plate[(edge + 1) % 4],
+            ), dtype=float))
+        pointer_tip_xy = c[:2] + (r + 0.42) * zero_radial
+        pointer_base_a = c[:2] + zero_radius * zero_radial - plate_half_width * zero_tangent
+        pointer_base_b = c[:2] + zero_radius * zero_radial + plate_half_width * zero_tangent
+        add_solid("detector_zero_pointer", np.asarray((
+            (pointer_base_a[0], pointer_base_a[1], pointer_z + 2.6),
+            (pointer_base_b[0], pointer_base_b[1], pointer_z + 2.6),
+            (pointer_tip_xy[0], pointer_tip_xy[1], pointer_z),
+        ), dtype=float))
+        lines["detector_zero_pointer"].append(np.asarray((
+            (pointer_tip_xy[0], pointer_tip_xy[1], pointer_z),
+            (c[0] + (r + 0.12) * zero_radial[0],
+             c[1] + (r + 0.12) * zero_radial[1], pointer_z),
+        ), dtype=float))
+
+        # Orange putty/tape witness: a short rectangular mark on the rotating
+        # drum wall, rather than a dark protruding mechanical knob. It rotates
+        # with detector_angle_deg and is visually distinct from the fixed zero.
+        marker_angle = math.radians(detector_rotation + _DETECTOR_ZERO_INDEX_ANGLE_DEG)
+        marker_radial = np.asarray((math.cos(marker_angle), math.sin(marker_angle)))
+        marker_tangent = np.asarray((-marker_radial[1], marker_radial[0]))
+        marker_radius = r + 0.36
+        marker_center_xy = c[:2] + marker_radius * marker_radial
+        marker_half_width = 3.4
+        marker_half_height = 2.4
+        marker_z = scale_mid_z
+        marker_quad = np.asarray((
+            (marker_center_xy[0] - marker_half_width * marker_tangent[0],
+             marker_center_xy[1] - marker_half_width * marker_tangent[1], marker_z - marker_half_height),
+            (marker_center_xy[0] + marker_half_width * marker_tangent[0],
+             marker_center_xy[1] + marker_half_width * marker_tangent[1], marker_z - marker_half_height),
+            (marker_center_xy[0] + marker_half_width * marker_tangent[0],
+             marker_center_xy[1] + marker_half_width * marker_tangent[1], marker_z + marker_half_height),
+            (marker_center_xy[0] - marker_half_width * marker_tangent[0],
+             marker_center_xy[1] - marker_half_width * marker_tangent[1], marker_z + marker_half_height),
+        ), dtype=float)
+        add_solid("detector_marker", marker_quad)
+        add_line("detector_metal", np.vstack((marker_quad, marker_quad[0])))
+
+        # Domain-defined detector mount and sensor geometry remains untouched.
         add_box("detector_metal", detector.scale_mount_vertices)
         add_box("detector_metal", detector.horizontal_arm_vertices)
         add_box("detector_metal", detector.vertical_arm_vertices)
@@ -314,14 +732,6 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             for sy in (-1, 1) for sz in (-1, 1)
         ]
         markers.extend((point, "detector_metal", 1.5) for point in screw_points)
-        # Engraved graduations on the top rim, consistent with the 2D scale.
-        z_tick = detector.scale_top_z_mm + 0.02
-        for degree in range(0, 360, 5):
-            angle = math.radians(degree)
-            length = (0.11 if degree % 15 == 0 else 0.055) * r
-            p0 = c + np.asarray(((r - length) * math.cos(angle), (r - length) * math.sin(angle), z_tick - c[2]))
-            p1 = c + np.asarray((r * math.cos(angle), r * math.sin(angle), z_tick - c[2]))
-            add_line("detector_metal", (p0, p1))
         detector_points = np.asarray(detector.extent_points, dtype=float)
         labels.append((detector.active_center, "AdvaPIX TPX3 · CdTe", "detector_metal"))
 
@@ -367,7 +777,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             f"CdTe={geometry.detector_sensor_thickness_mm:.1f} мм"
         )
 
-    initial_direction = (-2.1, -1.6, 1.5) if geometry.detector_enabled else (1.7, -2.3, 1.6)
+    initial_direction = (2.1, -1.6, 1.5) if geometry.detector_enabled else (1.7, -2.3, 1.6)
     return InstrumentSceneData(
         solids={key: tuple(value) for key, value in solids.items()},
         translucent={key: tuple(value) for key, value in translucent.items()},
@@ -404,6 +814,37 @@ def _rgb(hex_color: str) -> tuple[float, float, float]:
     if len(value) != 6:
         return (0.5, 0.5, 0.5)
     return tuple(int(value[index:index + 2], 16) / 255.0 for index in (0, 2, 4))
+
+
+def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
+    """VTK-only neutral metal finishes; the Matplotlib palette is unchanged."""
+    palettes = {
+        "light": {
+            "omega_housing": "#B9C3C7", "omega_rotor": "#D6DEE1",
+            "omega_flange": "#E0E5E7", "omega_scale_band": "#738188",
+            "omega_scale_minor": "#4B5960", "omega_scale_major": "#26343B",
+            "omega_reference": "#E2E7E8", "scale_text": "#34434A",
+            "detector_scale": "#C9D1D4", "detector_scale_band": "#A6B2B7",
+            "detector_scale_minor": "#46545B", "detector_scale_major": "#26343B",
+            "detector_zero": "#87969D", "detector_zero_pointer": "#35434A",
+            "detector_marker": "#ED7A34",
+            "detector_body": "#9BA9B0", "detector_face": "#C7D0D4",
+            "machine_fastener": "#59676D",
+        },
+        "dark": {
+            "omega_housing": "#86949B", "omega_rotor": "#B8C4C9",
+            "omega_flange": "#CAD3D7", "omega_scale_band": "#596A73",
+            "omega_scale_minor": "#D1DCE1", "omega_scale_major": "#F1F5F7",
+            "omega_reference": "#DCE5E9", "scale_text": "#EAF0F3",
+            "detector_scale": "#B7C3C9", "detector_scale_band": "#7E8D95",
+            "detector_scale_minor": "#D8E2E7", "detector_scale_major": "#F4F7F9",
+            "detector_zero": "#AAB7BE", "detector_zero_pointer": "#263640",
+            "detector_marker": "#F18A45",
+            "detector_body": "#75858E", "detector_face": "#AAB7BE",
+            "machine_fastener": "#46545D",
+        },
+    }
+    return palettes["dark" if str(theme).lower() == "dark" else "light"].copy()
 
 
 class InstrumentKinematicsVTKScene:
@@ -460,14 +901,28 @@ class InstrumentKinematicsVTKScene:
         data = build_instrument_scene_data(geometry, theme_key)
         from roc_mcs.gui.instrument_kinematics.plotting import _plot_theme
         colors = _plot_theme(theme_key)
+        colors.update(_vtk_mechanical_palette(theme_key))
         actors = []
         material_colors = {"monochromator": "mono"}
+        surface_finish = {
+            "omega_housing": (0.48, 0.60, 0.26),
+            "omega_rotor": (0.50, 0.58, 0.34),
+            "omega_flange": (0.50, 0.52, 0.34),
+            "omega_scale_band": (0.36, 0.58, 0.22),
+            "detector_scale": (0.58, 0.52, 0.32),
+            "detector_scale_band": (0.48, 0.54, 0.28),
+            "omega_reference": (0.42, 0.52, 0.20),
+            "detector_zero": (0.48, 0.52, 0.24),
+            "detector_zero_pointer": (0.32, 0.58, 0.12),
+            "detector_marker": (0.46, 0.52, 0.20),
+        }
         for material, polygons in data.solids.items():
             if polygons:
                 color_key = material_colors.get(material, material)
+                ambient, diffuse, specular = surface_finish.get(material, (0.24, 0.72, 0.16))
                 actors.append(self._poly_actor(
                     polygons, colors.get(color_key, colors["muted"]), opacity=1.0,
-                    ambient=0.24, diffuse=0.72, specular=0.16,
+                    ambient=ambient, diffuse=diffuse, specular=specular,
                 ))
         opacity = {"beam": 0.11, "kalpha2": 0.11, "sensor": 0.42}
         for material, polygons in data.translucent.items():
@@ -478,7 +933,11 @@ class InstrumentKinematicsVTKScene:
                     ambient=0.55, diffuse=0.40, specular=0.02,
                 ))
         line_width = {
-            "housing": 1.0, "psi": 1.55, "arm": 2.2, "omega": 1.55,
+            "housing": 0.85, "housing_seam": 0.75,
+            "omega_scale_minor": 1.0, "omega_scale_major": 1.35,
+            "detector_scale_minor": 1.0, "detector_scale_major": 1.35,
+            "detector_zero": 1.5, "detector_zero_pointer": 1.8,
+            "psi": 1.55, "arm": 2.2, "omega": 1.55,
             "beam": 1.65, "kalpha2": 1.55, "detector_metal": 1.0,
             "monochromator": 1.45, "muted": 1.0,
         }
@@ -486,7 +945,7 @@ class InstrumentKinematicsVTKScene:
             if paths:
                 actors.append(self._line_actor(
                     paths, colors.get(material, colors["muted"]),
-                    width=line_width.get(material, 1.0), opacity=0.94,
+                    width=line_width.get(material, 1.0), opacity=0.98,
                 ))
         for point, material, radius in data.markers:
             color = colors.get(material, colors["muted"])
@@ -494,7 +953,7 @@ class InstrumentKinematicsVTKScene:
         for point, label, material in data.labels:
             actors.append(self._label_actor(
                 point, label, colors.get(material, colors["text"]),
-                font_size=13,
+                font_size=11 if material == "scale_text" else 13,
             ))
 
         # A 2D overlay keeps the explanatory text legible without moving with
