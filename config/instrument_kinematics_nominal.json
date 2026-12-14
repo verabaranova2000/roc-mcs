@@ -16,7 +16,7 @@
   "specimen_x_mm": 8.0,
   "specimen_y_mm": 8.0,
   "specimen_z_mm": 20.0,
-  "omega_stage_top_clearance_mm": 0.0,
+  "omega_stage_top_clearance_mm": 9.0,
   "incident_beam_height_offset_mm": 0.0,
   "monochromator_enabled": false,
   "monochromator_hkl": "400",

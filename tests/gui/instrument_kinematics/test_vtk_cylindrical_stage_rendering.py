@@ -111,3 +111,81 @@ def test_vtk_mechanical_palette_keeps_scale_drums_readable_in_both_themes():
     assert light["omega_housing"] != light["omega_rotor"]
     assert light["detector_marker"].startswith("#")
     assert light["detector_zero_pointer"] != light["detector_zero"]
+
+
+def test_support_platforms_gussets_and_sample_carrier_follow_the_existing_rigid_body():
+    geometry = InstrumentGeometry()
+    scene = build_instrument_scene_data(geometry, "light")
+
+    assert len(scene.solids["support_base_plate"]) == 10
+    assert len(scene.solids["support_upper_plate"]) == 10
+    assert len(scene.solids["support_bracket"]) == 10
+    assert len(scene.solids["sample_carrier_disk"]) == 96 * 2
+    assert len(scene.lines["support_plate_edges"]) == 4
+    assert len(scene.lines["support_bracket_edges"]) == 4
+    for key in ("support_base_plate", "support_upper_plate", "support_bracket", "sample_carrier_disk"):
+        assert _finite_polygons(scene.solids[key])
+
+    # At the nominal pose, the two plates are exactly stacked: red base
+    # [-9,-6] mm, green upper [-6,-3] mm, and the existing table starts at -3.
+    base_upper_face = scene.solids["support_base_plate"][0]
+    upper_upper_face = scene.solids["support_upper_plate"][0]
+    assert np.allclose(base_upper_face[:, 2], -6.0)
+    assert np.allclose(upper_upper_face[:, 2], -3.0)
+    table_bottom = min(float(poly[:, 2].min()) for poly in scene.solids["table"])
+    np.testing.assert_allclose(table_bottom, -3.0, atol=1e-9)
+
+    moved = build_instrument_scene_data(
+        InstrumentGeometry(psi_deg=37.0, omega_deg=-21.0), "light"
+    )
+    assert not np.allclose(scene.solids["support_base_plate"][0], moved.solids["support_base_plate"][0])
+    assert not np.allclose(scene.solids["sample_carrier_disk"][0], moved.solids["sample_carrier_disk"][0])
+
+
+def test_omega_scale_collar_height_is_reduced_without_changing_tick_count():
+    geometry = InstrumentGeometry()
+    scene = build_instrument_scene_data(geometry, "light")
+    z_spans = [float(np.ptp(poly[:, 2])) for poly in scene.solids["omega_scale_band"]]
+    assert z_spans and max(z_spans) <= 0.44 + 1.0e-9
+    visual_stage_height = max(
+        geometry.omega_stage_height_mm,
+        0.92 * (2.0 * geometry.omega_stage_radius_mm),
+    )
+    rotor_z = np.concatenate([poly[:, 2] for poly in scene.solids["omega_rotor"]])
+    assert float(np.ptp(rotor_z)) < 0.23 * visual_stage_height
+    assert len(scene.lines["omega_scale_minor"]) == 72
+    assert len(scene.lines["omega_scale_major"]) == 72
+    # The two graduation rows remain distinct within the slimmer collar.
+    row_centres = sorted({round(float(np.mean(poly[:, 2])), 2)
+                          for poly in scene.solids["omega_scale_band"]})
+    assert len(row_centres) == 2
+    assert row_centres[1] - row_centres[0] > 10.0
+
+
+def test_detector_vertical_riser_is_tapered_only_in_the_renderer():
+    from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
+
+    geometry = InstrumentGeometry(detector_enabled=True)
+    domain = detector_assembly_geometry(geometry)
+    scene = build_instrument_scene_data(geometry, "light")
+    edges = scene.lines["detector_riser_edges"]
+    assert len(edges) == 4
+    assert all(np.all(np.isfinite(line)) and line.shape == (2, 3) for line in edges)
+
+    # The domain remains an ordinary constant-section arm; the display copy
+    # is broader at the elbow and narrower at its upper attachment.
+    display_bottom = np.asarray([edge[0] for edge in edges])
+    display_top = np.asarray([edge[1] for edge in edges])
+    radial = domain.radial
+    tangent = domain.tangent
+
+    def projected_span(points, axis):
+        projection = points @ axis
+        return float(projection.max() - projection.min())
+
+    assert all(float(edge[1, 2]) > float(edge[0, 2]) for edge in edges)
+    assert projected_span(display_top, radial) < projected_span(display_bottom, radial)
+    assert projected_span(display_top, tangent) < projected_span(display_bottom, tangent)
+    # Building the render scene must not mutate the frozen domain assembly.
+    domain_again = detector_assembly_geometry(geometry)
+    np.testing.assert_allclose(domain.vertical_arm_vertices, domain_again.vertical_arm_vertices)

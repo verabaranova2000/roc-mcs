@@ -16,7 +16,7 @@
   "specimen_x_mm": 8.0,
   "specimen_y_mm": 8.0,
   "specimen_z_mm": 20.0,
-  "omega_stage_top_clearance_mm": 0.0,
+  "omega_stage_top_clearance_mm": 9.0,
   "specimen_position_radius_mm": 0.0,
   "specimen_position_azimuth_deg": 0.0,
   "specimen_yaw_deg": 0.0

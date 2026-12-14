@@ -241,8 +241,8 @@ def _draw_housing_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> Non
 
     q = nominal_points(g)
     c = q["omega_axis_point"]
-    top = q["sample_seat"][2] - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-    bottom = top - g.omega_stage_height_mm
+    stage_low, stage_high = omega_stage_bounds(g)
+    top, bottom = float(stage_high[2]), float(stage_low[2])
     r = g.omega_stage_radius_mm
     if view == "side":
         ax.add_patch(Rectangle((-c[0]-r, bottom), 2*r, top-bottom,
@@ -729,9 +729,8 @@ def _draw_housing_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     q = nominal_points(g)
     c = q["omega_axis_point"]
     r = g.omega_stage_radius_mm
-    seat_z = q["sample_seat"][2]
-    z1 = seat_z - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-    z0 = z1 - g.omega_stage_height_mm
+    stage_low, stage_high = omega_stage_bounds(g)
+    z0, z1 = float(stage_low[2]), float(stage_high[2])
     theta = np.linspace(0.0, 2.0*math.pi, 96)
     x = c[0] + r*np.cos(theta)
     y = c[1] + r*np.sin(theta)
@@ -1354,9 +1353,8 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     hi = all_pts.max(axis=0)
     # Include the housing and a restrained viewing margin.
     r = g.omega_stage_radius_mm
-    seat_z = q["sample_seat"][2]
-    z1 = seat_z - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-    z0 = z1 - g.omega_stage_height_mm
+    stage_low, stage_high = omega_stage_bounds(g)
+    z0, z1 = float(stage_low[2]), float(stage_high[2])
     lo = np.minimum(lo, (om[0]-r, om[1]-r, z0))
     hi = np.maximum(hi, (om[0]+r, om[1]+r, z1))
     span = max(float(np.max(hi-lo)), 80.0)

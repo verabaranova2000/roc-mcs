@@ -20,6 +20,7 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (  # noqa: E402
     InstrumentGeometry,
+    geometry_from_mapping,
     self_test,
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (  # noqa: E402
@@ -33,13 +34,10 @@ from roc_mcs.diffraction_geometry.detector_assembly import (  # noqa: E402
 DEFAULT_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
 
 
-def _load_config(path: Path) -> InstrumentGeometry:
+def _load_config(path: Path, *, with_notices: bool = False):
     data = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
-    geometry = InstrumentGeometry(**data)
-    geometry.validate()
-    return geometry
+    geometry, notices = geometry_from_mapping(data)
+    return (geometry, notices) if with_notices else geometry
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
             print("OK: геометрическое автоцентрирование матрицы на LAB-луче выполнено.")
             return 0
 
-        geometry = _load_config(args.config)
+        geometry, config_notices = _load_config(args.config, with_notices=True)
         if args.export_png is not None:
             from matplotlib.backends.backend_agg import FigureCanvasAgg
             from roc_mcs.gui.app_settings import load_settings
@@ -168,7 +166,10 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return run_window(geometry, args.config, argv=sys.argv[:1])
+        return run_window(
+            geometry, args.config, argv=sys.argv[:1],
+            startup_notice="\n".join(config_notices) if config_notices else None,
+        )
 
     except Exception as exc:
         print(f"Ошибка геометрии установки: {type(exc).__name__}: {exc}", file=sys.stderr)

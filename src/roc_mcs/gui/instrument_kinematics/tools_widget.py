@@ -165,6 +165,9 @@ class InstrumentPlotToolsWidget(QWidget):
         button.setAutoRaise(True)
         button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        # Keep the ROI Explorer corner-marker convention: hide Qt's native
+        # menu arrow so only SmartDropdownButton's lower-right triangle shows.
+        button.setStyleSheet("SmartDropdownButton::menu-indicator { image: none; }")
         button.setFixedSize(self._VTK_BUTTON_SIZE, self._VTK_BUTTON_SIZE)
         button.setIconSize(QSize(self._icon_px, self._icon_px))
         button.setToolTip("Стандартные ракурсы 3D-сцены · LAB X/Y/Z")

@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import math
+from dataclasses import asdict
+
+import numpy as np
+import pytest
+
+from roc_mcs.diffraction_geometry.instrument_kinematics import (
+    InstrumentGeometry, geometry_from_mapping,
+)
+from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+    CLEARANCE_SAFETY_MARGIN_MM,
+    exact_minimum_omega_stage_top_clearance_mm,
+    minimum_omega_stage_top_clearance_mm,
+    omega_stage_top_z,
+    recommended_omega_stage_top_clearance_mm,
+    support_assembly_dimensions,
+)
+from roc_mcs.diffraction_geometry.kinematics import rotation_matrix
+
+
+def test_default_support_reconstruction_is_stack_contiguous_and_minimum_is_analytic():
+    geometry = InstrumentGeometry()
+    dims = support_assembly_dimensions(geometry)
+
+    assert dims.stack_depth_below_seat_mm == pytest.approx(3.0 * geometry.table_thickness_mm)
+    assert dims.base_platform_width_mm > geometry.table_width_mm
+    assert dims.upper_platform_width_mm < dims.base_platform_width_mm
+    assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(6.5)
+    assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(9.0)
+    assert geometry.omega_stage_top_clearance_mm >= minimum_omega_stage_top_clearance_mm(geometry)
+    assert omega_stage_top_z(geometry) == pytest.approx(
+        geometry.psi_axis_height_mm - geometry.ring_radius_mm
+        - dims.stack_depth_below_seat_mm - geometry.omega_stage_top_clearance_mm
+    )
+
+
+def test_legacy_zero_clearance_config_is_migrated_explicitly():
+    payload = asdict(InstrumentGeometry())
+    payload["omega_stage_top_clearance_mm"] = 0.0
+    migrated, notices = geometry_from_mapping(payload)
+    assert migrated.omega_stage_top_clearance_mm == pytest.approx(9.0)
+    assert len(notices) == 1
+    assert "полного поворота ψ" in notices[0]
+    migrated.validate()
+
+
+def test_clearance_envelope_covers_a_full_psi_sweep_with_eccentric_axis():
+    geometry = InstrumentGeometry(
+        psi_bearing_deg=31.0,
+        omega_eccentricity_x_mm=4.0,
+        omega_eccentricity_y_mm=-2.5,
+        omega_stage_top_clearance_mm=12.0,
+    )
+    dims = support_assembly_dimensions(geometry)
+    beta = math.radians(geometry.psi_bearing_deg)
+    u = np.asarray((math.cos(beta), math.sin(beta), 0.0))
+    v = np.asarray((-math.sin(beta), math.cos(beta), 0.0))
+    seat_z = geometry.psi_axis_height_mm - geometry.ring_radius_mm
+    psi_axis = np.asarray((geometry.ring_to_sample_mm * u[0],
+                           geometry.ring_to_sample_mm * u[1],
+                           geometry.psi_axis_height_mm))
+    omega_axis = np.asarray((geometry.omega_eccentricity_x_mm,
+                             geometry.omega_eccentricity_y_mm, seat_z))
+    rotate = rotation_matrix(u, 0.0)
+    lowest_inside_cylinder = math.inf
+    # A dense boundary/interior grid over the bottom of the reconstructed
+    # lower plate, evaluated at 721 psi poses. This independently samples the
+    # same rigid-body transform used by transform_points().
+    for x in np.linspace(-0.5 * dims.base_platform_length_mm,
+                         +0.5 * dims.base_platform_length_mm, 25):
+        for y in np.linspace(-0.5 * dims.base_platform_width_mm,
+                             +0.5 * dims.base_platform_width_mm, 25):
+            point0 = np.asarray((0.0, 0.0, seat_z)) + x*u + y*v
+            point0[2] -= dims.stack_depth_below_seat_mm
+            rel = point0 - psi_axis
+            for psi in np.linspace(-180.0, 180.0, 721):
+                r = rotation_matrix(u, float(psi))
+                point = psi_axis + r @ rel
+                radial_xy = np.linalg.norm(point[:2] - omega_axis[:2])
+                if radial_xy <= geometry.omega_stage_radius_mm + 1.0e-9:
+                    lowest_inside_cylinder = min(lowest_inside_cylinder, float(point[2]))
+    assert math.isfinite(lowest_inside_cylinder)
+    assert omega_stage_top_z(geometry) <= (
+        lowest_inside_cylinder - CLEARANCE_SAFETY_MARGIN_MM + 1.0e-6
+    )
+
+
+def test_clearance_minimum_tracks_support_width_and_omega_radial_reach():
+    narrow = InstrumentGeometry(omega_stage_top_clearance_mm=8.0, table_width_mm=14.0)
+    wide = InstrumentGeometry(omega_stage_top_clearance_mm=12.0, table_width_mm=30.0)
+    assert minimum_omega_stage_top_clearance_mm(wide) > minimum_omega_stage_top_clearance_mm(narrow)
+
+    small_radius = InstrumentGeometry(
+        omega_stage_radius_mm=18.0, omega_stage_top_clearance_mm=8.0,
+    )
+    assert math.isfinite(exact_minimum_omega_stage_top_clearance_mm(small_radius))
+    small_radius.validate()

@@ -19,7 +19,10 @@ from PyQt6.QtWidgets import (
 )
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
-    InstrumentGeometry, arm_endpoints, incident_beam_point, state,
+    InstrumentGeometry, arm_endpoints, geometry_from_mapping, incident_beam_point, state,
+)
+from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+    minimum_omega_stage_top_clearance_mm, support_assembly_dimensions,
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
     SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
@@ -123,8 +126,8 @@ PARAMETER_GROUPS = (
              "Условный внешний радиус корпуса. Это габарит визуализации, не измерение прибора."),
             ("omega_stage_height_mm", "Высота корпуса", 1, 500, 1, 1, " мм",
              "Условная высота корпуса вертикальной ступени."),
-            ("omega_stage_top_clearance_mm", "Зазор до столика", 0, 500, 0.5, 1, " мм",
-             "Зазор между верхом условного корпуса ω и нижней плоскостью столика."),
+            ("omega_stage_top_clearance_mm", "Зазор под платформой", 0, 500, 0.5, 1, " мм",
+             "Расстояние от верхней плоскости корпуса ω до нижней поверхности красной опорной платформы. Минимум рассчитывается аналитически по полной огибающей ψ для всего стека: столик + верхняя + нижняя платформы; учитываются радиус корпуса и эксцентриситет оси ω."),
         ),
     ),
 )
@@ -272,6 +275,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             for key, label, low, high, step, decimals, suffix, tooltip in specs:
                 spin = QDoubleSpinBox(form_host)
                 spin.setRange(float(low), float(high))
+                if key == "omega_stage_top_clearance_mm":
+                    spin.setMinimum(minimum_omega_stage_top_clearance_mm(self.geometry_model))
                 spin.setDecimals(int(decimals))
                 spin.setSingleStep(float(step))
                 spin.setKeyboardTracking(False)
@@ -784,6 +789,8 @@ class InstrumentKinematicsWindow(QMainWindow):
         try:
             for key, control in self._controls.items():
                 control.blockSignals(True)
+                if key == "omega_stage_top_clearance_mm":
+                    control.setMinimum(minimum_omega_stage_top_clearance_mm(geometry))
                 control.setValue(float(getattr(geometry, key)))
                 control.blockSignals(False)
             if hasattr(self, "_mono_enabled_checkbox"):
@@ -911,6 +918,18 @@ class InstrumentKinematicsWindow(QMainWindow):
                 monochromator_note += beam_note
             else:
                 monochromator_note += "Конечная огибающая пучка выключена.\n"
+        support_dims = support_assembly_dimensions(self.geometry_model)
+        clearance_min = minimum_omega_stage_top_clearance_mm(self.geometry_model)
+        clearance_value = float(self.geometry_model.omega_stage_top_clearance_mm)
+        clearance_note = (
+            f"Зазор над корпусом ω до нижней плоскости опорной подсборки: "
+            f"{clearance_value:.1f} мм; минимум по полному повороту ψ: "
+            f"{clearance_min:.1f} мм; запас сверх минимума: "
+            f"{clearance_value-clearance_min:.1f} мм. "
+            f"Ширина нижней платформы в реконструкции: "
+            f"{support_dims.base_platform_width_mm:.1f} мм; "
+            f"глубина всего стека: {support_dims.stack_depth_below_seat_mm:.1f} мм.\n"
+        )
         self.diagnostics_label.setText(
             "КОНТРОЛЬ НЕЗАВИСИМОСТИ УГЛОВ\n"
             f"βψ = {self.geometry_model.psi_bearing_deg:+.2f}°  — УСТАНОВКА: направление оси/плоскости движения при ω=0\n"
@@ -928,6 +947,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             + monochromator_note
             + detector_note
             + beta_omega_note
+            + clearance_note
             + "Посадка образца и жёсткие связи проверены."
         )
         self.status_label.setText(
@@ -960,10 +980,12 @@ class InstrumentKinematicsWindow(QMainWindow):
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-            candidate = InstrumentGeometry(**data)
-            candidate.validate()
+            candidate, migration_notices = geometry_from_mapping(data)
             self._set_model(candidate)
             self.config_path = Path(path).expanduser().resolve()
+            if migration_notices:
+                self.status_label.setText("Конфигурация загружена с обновлением геометрического зазора")
+                self.status_label.setToolTip("\n".join(migration_notices))
         except Exception as exc:
             QMessageBox.critical(self, "Не удалось открыть конфигурацию", str(exc))
 
@@ -1243,7 +1265,10 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.workspace.apply_theme(self._theme)
 
 
-def run_window(geometry: InstrumentGeometry, config_path: Path, argv=None) -> int:
+def run_window(
+    geometry: InstrumentGeometry, config_path: Path, argv=None,
+    *, startup_notice: str | None = None,
+) -> int:
     """Create and run the Qt application, respecting the global ROC-MCS theme."""
     app = QApplication.instance() or QApplication(list(argv or sys.argv[:1]))
     app.setApplicationName("ROC-MCS Instrument Kinematics")
@@ -1259,6 +1284,9 @@ def run_window(geometry: InstrumentGeometry, config_path: Path, argv=None) -> in
     app.setProperty("rocMcsTheme", theme)
     app.setProperty("rocMcsIconSize", icon_size)
     window = InstrumentKinematicsWindow(geometry, config_path)
+    if startup_notice:
+        window.status_label.setText("Конфигурация загружена с миграцией зазора")
+        window.status_label.setToolTip(str(startup_notice))
 
     screen = app.primaryScreen()
     if screen is not None:

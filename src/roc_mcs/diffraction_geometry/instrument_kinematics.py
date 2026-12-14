@@ -39,7 +39,7 @@ class InstrumentGeometry:
     # Schematic envelope of the omega-stage housing; dimensions are not known.
     omega_stage_radius_mm: float = 96.0
     omega_stage_height_mm: float = 42.0
-    omega_stage_top_clearance_mm: float = 0.0
+    omega_stage_top_clearance_mm: float = 9.0
 
     # Motor pose.
     omega_deg: float = 0.0
@@ -230,8 +230,14 @@ class InstrumentGeometry:
                 raise ValueError(f"{name}: полурасходимость должна лежать в диапазоне 0–20 мрад")
         if abs(float(self.beam_profile_azimuth_deg)) > 90.0:
             raise ValueError("beam_profile_azimuth_deg должен лежать в диапазоне ±90°")
-        if self.omega_stage_top_clearance_mm < 0.0:
-            raise ValueError("Зазор между корпусом ω и нижней плоскостью столика должен быть неотрицательным")
+        from .instrument_support_geometry import minimum_omega_stage_top_clearance_mm
+        minimum_clearance = minimum_omega_stage_top_clearance_mm(self)
+        if self.omega_stage_top_clearance_mm < minimum_clearance - 1.0e-9:
+            raise ValueError(
+                "Зазор над корпусом ω недостаточен для полного поворота ψ: "
+                f"требуется не менее {minimum_clearance:.1f} мм по огибающей "
+                "опорной платформы (с технологическим запасом 1.0 мм)."
+            )
         if self.ring_radial_width_mm >= self.ring_radius_mm:
             raise ValueError("Радиальная ширина кольца должна быть меньше его радиуса")
         if self.specimen_position_radius_mm < 0.0:
@@ -280,6 +286,33 @@ class InstrumentGeometry:
                 crystal_thickness_mm=self.monochromator_crystal_thickness_mm,
                 crystal_width_mm=self.monochromator_crystal_width_mm,
             )
+
+
+def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ...]]:
+    """Construct geometry from JSON data and migrate an obsolete clearance.
+
+    Older workbench configurations used the clearance only below the narrow
+    tabletop and commonly stored zero.  The current model includes two
+    reconstructed support plates; old values are migrated to a safe default
+    here, while direct interactive edits below the new minimum are rejected.
+    """
+    from .instrument_support_geometry import recommended_omega_stage_top_clearance_mm
+
+    if not isinstance(data, dict):
+        raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
+    geometry = InstrumentGeometry(**data)
+    notices: list[str] = []
+    minimum = recommended_omega_stage_top_clearance_mm(geometry)
+    if geometry.omega_stage_top_clearance_mm < minimum - 1.0e-9:
+        old_value = float(geometry.omega_stage_top_clearance_mm)
+        geometry.omega_stage_top_clearance_mm = minimum
+        notices.append(
+            f"Устаревший зазор ω {old_value:.1f} мм заменён на {minimum:.1f} мм: "
+            "добавлены две опорные платформы и проверка полного поворота ψ. "
+            "Проверьте зазор после загрузки конфигурации."
+        )
+    geometry.validate()
+    return geometry, tuple(notices)
 
 
 @dataclass(frozen=True)
@@ -595,12 +628,13 @@ def sample_vertices(g: InstrumentGeometry) -> np.ndarray:
 
 
 def omega_stage_bounds(g: InstrumentGeometry) -> tuple[np.ndarray, np.ndarray]:
-    """Opposite corners of the schematic fixed omega-housing envelope."""
+    """Opposite corners of the fixed omega housing below the full support stack."""
+    from .instrument_support_geometry import omega_stage_bottom_z, omega_stage_top_z
+
     q = nominal_points(g)
     c = q["omega_axis_point"]
-    seat_z = q["sample_seat"][2]
-    top = seat_z - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-    bottom = top - g.omega_stage_height_mm
+    top = omega_stage_top_z(g)
+    bottom = omega_stage_bottom_z(g)
     r = g.omega_stage_radius_mm
     return np.array((c[0] - r, c[1] - r, bottom)), np.array((c[0] + r, c[1] + r, top))
 

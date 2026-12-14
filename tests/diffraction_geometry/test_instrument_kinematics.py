@@ -261,16 +261,24 @@ def test_sample_yaw_remains_fully_supported_for_square_base():
     assert np.all(xy[:, 0] <= g.ring_to_sample_mm + 1e-12)
     assert np.all(np.abs(xy[:, 1]) <= 0.5*g.table_width_mm + 1e-12)
 
-def test_omega_housing_top_is_referenced_to_table_underside():
+def test_omega_housing_top_is_referenced_to_bottom_of_complete_support_stack():
     g = InstrumentGeometry(
         psi_axis_height_mm=91.0,
         ring_radius_mm=67.0,
         table_thickness_mm=4.0,
-        omega_stage_top_clearance_mm=2.5,
+        omega_stage_top_clearance_mm=8.0,
     )
     _, upper = omega_stage_bounds(g)
     expected_seat_z = g.psi_axis_height_mm - g.ring_radius_mm
-    assert upper[2] == pytest.approx(expected_seat_z - 4.0 - 2.5)
+    # Table slab + upper platform + lower platform; all three share the
+    # existing table-thickness scale. Clearance is measured below that stack.
+    assert upper[2] == pytest.approx(expected_seat_z - 3.0 * 4.0 - 8.0)
+
+
+def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
+    g = InstrumentGeometry(omega_stage_top_clearance_mm=0.0)
+    with pytest.raises(ValueError, match="полного поворота ψ"):
+        g.validate()
 
 
 def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_table_top():

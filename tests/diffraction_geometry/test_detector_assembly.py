@@ -40,9 +40,8 @@ def test_lower_detector_scale_is_coaxial_and_has_exactly_the_same_radius_as_omeg
                                       g.omega_eccentricity_y_mm,
                                       g.psi_axis_height_mm-g.ring_radius_mm))
     assert d.scale_radius_mm == pytest.approx(g.omega_stage_radius_mm, abs=0.0)
-    expected_stage_bottom = (g.psi_axis_height_mm-g.ring_radius_mm
-                             -g.table_thickness_mm-g.omega_stage_top_clearance_mm
-                             -g.omega_stage_height_mm)
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import omega_stage_bottom_z
+    expected_stage_bottom = omega_stage_bottom_z(g)
     assert d.scale_top_z_mm == pytest.approx(expected_stage_bottom-g.detector_scale_gap_mm)
     assert d.scale_bottom_z_mm == pytest.approx(d.scale_top_z_mm-g.detector_scale_height_mm)
 

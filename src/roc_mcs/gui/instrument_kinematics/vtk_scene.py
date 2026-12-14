@@ -202,6 +202,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
         ring_paths, sample_vertices, state, table_vertices, transform_points,
     )
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+        support_assembly_dimensions,
+    )
     from roc_mcs.gui.instrument_kinematics.plotting import (
         BOX_FACES, _beam_envelope_extent_points, _beam_envelope_for,
         _detector_front_panel_frame_faces, _detector_geometry,
@@ -225,6 +228,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "detector_zero": [], "detector_zero_pointer": [], "detector_marker": [],
         "detector_metal": [], "detector_body": [],
         "detector_face": [], "detector_glass": [], "monochromator": [],
+        "support_base_plate": [], "support_upper_plate": [],
+        "support_bracket": [], "sample_carrier_disk": [],
     }
     translucent: dict[str, list[np.ndarray]] = {"beam": [], "kalpha2": [], "sensor": []}
     lines: dict[str, list[np.ndarray]] = {
@@ -233,6 +238,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "detector_scale_major": [], "detector_zero": [], "detector_zero_pointer": [],
         "psi": [], "arm": [], "omega": [], "beam": [], "kalpha2": [],
         "detector_metal": [], "monochromator": [], "muted": [],
+        "support_plate_edges": [], "support_bracket_edges": [],
+        "sample_carrier_edge": [], "detector_riser_edges": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
@@ -293,8 +300,125 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             add_solid("ring_face", transform_points(face, geometry))
 
     # Main support surfaces.  The specimen underside is coincident with the
-    # tabletop and is intentionally omitted to prevent z-fighting.
+    # tabletop and is intentionally omitted to prevent z-fighting.  The two
+    # broad plates are a renderer-only reconstruction of the annotated slide:
+    # upper platform (green outline in the sketch) rests on the lower platform
+    # attached to the receiving ring (red outline).  Their vertical faces are
+    # exactly contiguous with the existing table slab: no geometry overlaps
+    # and no new kinematic degree of freedom is introduced.
     add_box("table", table)
+    support_dims = support_assembly_dimensions(geometry)
+    seat = q["sample_seat"]
+    support_u = q["table_arm_direction"]
+    support_v = q["table_width_axis"]
+    support_n = q["table_normal"]
+    plate_t = support_dims.plate_thickness_mm
+    stack_depth = support_dims.stack_depth_below_seat_mm
+    support_extent_points: list[np.ndarray] = []
+
+    def add_chamfered_platform(material: str, length: float, width: float,
+                               chamfer: float, z_bottom: float, z_top: float) -> None:
+        half_l, half_w = 0.5 * float(length), 0.5 * float(width)
+        cut = min(float(chamfer), 0.24 * min(half_l, half_w))
+        outline = np.asarray((
+            (-half_l + cut, -half_w), (half_l - cut, -half_w),
+            (half_l, -half_w + cut), (half_l, half_w - cut),
+            (half_l - cut, half_w), (-half_l + cut, half_w),
+            (-half_l, half_w - cut), (-half_l, -half_w + cut),
+        ), dtype=float)
+        lower = np.asarray([
+            seat + x * support_u + y * support_v + z_bottom * support_n
+            for x, y in outline
+        ])
+        upper = np.asarray([
+            seat + x * support_u + y * support_v + z_top * support_n
+            for x, y in outline
+        ])
+        lower, upper = transform_points(lower, geometry), transform_points(upper, geometry)
+        add_solid(material, upper)
+        add_solid(material, lower[::-1])
+        for index in range(len(outline)):
+            nxt = (index + 1) % len(outline)
+            add_solid(material, (lower[index], lower[nxt], upper[nxt], upper[index]))
+        add_line("support_plate_edges", np.vstack((upper, upper[0])))
+        add_line("support_plate_edges", np.vstack((lower, lower[0])))
+        support_extent_points.extend((lower, upper))
+
+    # The existing table slab occupies [-table_thickness, 0].  Thus the green
+    # upper plate occupies [-2t,-t], and the red lower plate [-3t,-2t].
+    # Their broad footprints are reconstructed from the ring/table proportions.
+    add_chamfered_platform(
+        "support_base_plate", support_dims.base_platform_length_mm,
+        support_dims.base_platform_width_mm, support_dims.platform_chamfer_mm,
+        -stack_depth, -2.0 * plate_t,
+    )
+    add_chamfered_platform(
+        "support_upper_plate", support_dims.upper_platform_length_mm,
+        support_dims.upper_platform_width_mm, 0.82 * support_dims.platform_chamfer_mm,
+        -2.0 * plate_t, -plate_t,
+    )
+
+    # Two triangular side gussets connect the receiving ring to the lower
+    # platform.  The 3-view sketch explicitly distinguishes these two orange
+    # holders from the press/support rods; only the ring-to-platform gussets
+    # are represented here.
+    bracket_angle = math.radians(support_dims.bracket_ring_angle_deg)
+    for side in (-1.0, 1.0):
+        ring_radial = (
+            math.cos(bracket_angle) * np.asarray((0.0, 0.0, 1.0))
+            + side * math.sin(bracket_angle) * support_v
+        )
+        ring_anchor = q["ring_center"] + float(geometry.ring_radius_mm) * ring_radial
+        base_xy = (
+            0.5 * support_dims.base_platform_length_mm - 1.5,
+            side * (0.5 * support_dims.base_platform_width_mm - 1.5),
+        )
+        base_top = seat + base_xy[0] * support_u + base_xy[1] * support_v - 2.0 * plate_t * support_n
+        base_bottom = base_top - plate_t * support_n
+        tri = np.asarray((base_top, base_bottom, ring_anchor), dtype=float)
+        normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm > 1.0e-10:
+            normal /= normal_norm
+            half = 0.5 * support_dims.bracket_thickness_mm * normal
+            front = transform_points(tri + half, geometry)
+            back = transform_points(tri - half, geometry)
+            add_solid("support_bracket", front)
+            add_solid("support_bracket", back[::-1])
+            for i in range(3):
+                j = (i + 1) % 3
+                add_solid("support_bracket", (front[i], front[j], back[j], back[i]))
+            add_line("support_bracket_edges", np.vstack((front, front[0])))
+            add_line("support_bracket_edges", np.vstack((back, back[0])))
+            support_extent_points.extend((front, back))
+            markers.append((transform_points(base_top, geometry), "support_fastener", 1.25))
+            markers.append((transform_points(ring_anchor, geometry), "support_fastener", 1.25))
+
+    # Shallow circular sample-carrier insert on the tabletop.  Its top surface
+    # is biased by only 0.02 mm to avoid z-fighting with the omitted specimen
+    # underside; the insert is not part of the mechanics or clearance model.
+    disk_center = st.sample_base_center
+    disk_u, disk_v, disk_n = st.sample_u_direction, st.sample_v_direction, st.sample_normal
+    disk_radius = support_dims.sample_carrier_radius_mm
+    disk_bottom = -support_dims.disk_edge_recess_mm
+    disk_top = support_dims.disk_depth_bias_mm
+    disk_angles = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
+    disk_low = np.asarray([
+        disk_center + disk_radius * (math.cos(a) * disk_u + math.sin(a) * disk_v)
+        + disk_bottom * disk_n for a in disk_angles
+    ])
+    disk_high = np.asarray([
+        disk_center + disk_radius * (math.cos(a) * disk_u + math.sin(a) * disk_v)
+        + disk_top * disk_n for a in disk_angles
+    ])
+    for i in range(len(disk_angles)):
+        nxt = (i + 1) % len(disk_angles)
+        add_solid("sample_carrier_disk", (disk_low[i], disk_low[nxt], disk_high[nxt], disk_high[i]))
+        add_solid("sample_carrier_disk", (disk_center + disk_top * disk_n,
+                                          disk_high[i], disk_high[nxt]))
+    add_line("sample_carrier_edge", np.vstack((disk_high, disk_high[0])))
+    support_extent_points.extend((disk_low, disk_high))
+
     add_box("sample", specimen, skip_faces=(0,))
 
     # Renderer-only reconstruction of the coaxial mechanics shown in the
@@ -319,7 +443,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     )
     stage_bottom = stage_top - stage_height
     detector_display_shift_z = stage_bottom - model_stage_bottom
-    rotor_height = 0.36 * stage_height
+    rotor_height = 0.22 * stage_height
     rotor_bottom = stage_top - rotor_height
     body_radius = stage_radius - max(1.0, 0.012 * stage_radius)
     rotor_radius = stage_radius - 0.45
@@ -378,13 +502,13 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     omega_rotation = float(geometry.omega_deg)
     for row_z in omega_rows:
         for face in _cylinder_side_polygons(
-            omega_center[:2], stage_radius - 0.08, row_z - 0.46,
-            row_z + 0.46, segments=angles_for_body,
+            omega_center[:2], stage_radius - 0.08, row_z - 0.22,
+            row_z + 0.22, segments=angles_for_body,
         ):
             add_solid("omega_scale_band", face)
         minor_ticks, major_ticks = _cylindrical_scale_ticks(
             omega_center[:2], stage_radius - 0.03, row_z, omega_rotation,
-            step_deg=5, radial_offset_mm=0.12, length_scale=1.45,
+            step_deg=5, radial_offset_mm=0.12, length_scale=1.30,
         )
         lines["omega_scale_minor"].extend(minor_ticks)
         lines["omega_scale_major"].extend(major_ticks)
@@ -570,10 +694,36 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
                 for a in np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
             ], dtype=float)
             visual_vertical_arm = np.asarray(detector.vertical_arm_vertices, dtype=float).copy()
-            # The assembly box topology places its lower four vertices first.
-            # Move only this lower face; the upper face remains attached to the
-            # manufacturer's TPX3 housing at its exact calculated position.
-            visual_vertical_arm[:4, 2] += shift
+            # Extend the display-only riser down to the lowered detector drum,
+            # then render it as a slimmer machined upright.  Its axis, bottom
+            # elbow and top attachment remain the ones calculated by the
+            # detector assembly; only the visible cross-section is reduced.
+            # Canonical BOX topology from detector_assembly._box_vertices:
+            # lower Z face = (0, 1, 4, 5), upper Z face = (2, 3, 6, 7).
+            # The earlier [:4] slice selected one side face, not the bottom;
+            # moving it sheared the upright. Shift the complete lower face.
+            lower_face_indices = (0, 1, 4, 5)
+            upper_face_indices = (2, 3, 6, 7)
+            visual_vertical_arm[list(lower_face_indices), 2] += shift
+            radial = np.asarray(detector.radial, dtype=float)
+            tangent = np.asarray(detector.tangent, dtype=float)
+            # The upright is slightly tapered: broader at the elbow, narrower
+            # at the upper detector attachment. Scale each end face around its
+            # own centre to preserve straight, untwisted longitudinal edges.
+            for face_indices, radial_scale, tangent_scale in (
+                (lower_face_indices, 0.86, 0.88),
+                (upper_face_indices, 0.68, 0.72),
+            ):
+                face_center = np.mean(visual_vertical_arm[list(face_indices)], axis=0)
+                for vertex_index in face_indices:
+                    delta = visual_vertical_arm[vertex_index] - face_center
+                    radial_offset = float(np.dot(delta, radial))
+                    tangent_offset = float(np.dot(delta, tangent))
+                    visual_vertical_arm[vertex_index] = (
+                        face_center + radial_scale * radial_offset * radial
+                        + tangent_scale * tangent_offset * tangent
+                        + delta[2] * np.asarray((0.0, 0.0, 1.0))
+                    )
             visual_extent = np.vstack((
                 detector.body_vertices, detector.front_panel_corners,
                 detector.service_panel_corners, detector.window_frame_corners,
@@ -708,6 +858,13 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         add_box("detector_metal", detector.scale_mount_vertices)
         add_box("detector_metal", detector.horizontal_arm_vertices)
         add_box("detector_metal", detector.vertical_arm_vertices)
+        # Four true Z-directed corner edges of the oriented box.
+        # In _box_vertices topology the vertical pairs are 0-3, 1-2, 4-7, 5-6.
+        for lower_index, upper_index in ((0, 3), (1, 2), (4, 7), (5, 6)):
+            lines["detector_riser_edges"].append(np.asarray((
+                detector.vertical_arm_vertices[lower_index],
+                detector.vertical_arm_vertices[upper_index],
+            ), dtype=float))
         add_box("detector_metal", detector.elbow_vertices)
         add_box("detector_metal", detector.mount_plate_vertices)
         add_box("detector_body", detector.body_vertices, skip_faces=(0,))
@@ -740,6 +897,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     all_parts = [
         np.vstack(ring_paths_now), table, specimen, endpoints, psi_locus,
         beam_points, beam_point.reshape(1, 3), optical_points, detector_points,
+        *support_extent_points,
     ]
     all_parts = [part for part in all_parts if np.asarray(part).size]
     all_points = np.vstack(all_parts)
@@ -830,6 +988,9 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_marker": "#ED7A34",
             "detector_body": "#9BA9B0", "detector_face": "#C7D0D4",
             "machine_fastener": "#59676D",
+            "support_base_plate": "#AEB9BE", "support_upper_plate": "#D4DDE1",
+            "support_bracket": "#8D9BA1", "support_fastener": "#59676D",
+            "sample_carrier_disk": "#A8B6BC",
         },
         "dark": {
             "omega_housing": "#86949B", "omega_rotor": "#B8C4C9",
@@ -842,6 +1003,9 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_marker": "#F18A45",
             "detector_body": "#75858E", "detector_face": "#AAB7BE",
             "machine_fastener": "#46545D",
+            "support_base_plate": "#7C8B93", "support_upper_plate": "#AAB8BF",
+            "support_bracket": "#65767F", "support_fastener": "#46545D",
+            "sample_carrier_disk": "#899AA3",
         },
     }
     return palettes["dark" if str(theme).lower() == "dark" else "light"].copy()
@@ -915,6 +1079,10 @@ class InstrumentKinematicsVTKScene:
             "detector_zero": (0.48, 0.52, 0.24),
             "detector_zero_pointer": (0.32, 0.58, 0.12),
             "detector_marker": (0.46, 0.52, 0.20),
+            "support_base_plate": (0.30, 0.66, 0.24),
+            "support_upper_plate": (0.30, 0.66, 0.24),
+            "support_bracket": (0.30, 0.66, 0.24),
+            "sample_carrier_disk": (0.36, 0.62, 0.22),
         }
         for material, polygons in data.solids.items():
             if polygons:
@@ -939,6 +1107,8 @@ class InstrumentKinematicsVTKScene:
             "detector_zero": 1.5, "detector_zero_pointer": 1.8,
             "psi": 1.55, "arm": 2.2, "omega": 1.55,
             "beam": 1.65, "kalpha2": 1.55, "detector_metal": 1.0,
+            "support_plate_edges": 1.05, "support_bracket_edges": 1.0,
+            "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
             "monochromator": 1.45, "muted": 1.0,
         }
         for material, paths in data.lines.items():

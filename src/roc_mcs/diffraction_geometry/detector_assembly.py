@@ -119,9 +119,8 @@ def detector_assembly_geometry(g: "InstrumentGeometry") -> DetectorAssembly:
     radial, tangent = _unit2(g.detector_angle_deg)
     radius = float(g.omega_stage_radius_mm)  # intentionally identical to omega housing
 
-    stage_bottom = (g.psi_axis_height_mm - g.ring_radius_mm
-                    - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-                    - g.omega_stage_height_mm)
+    from .instrument_support_geometry import omega_stage_bottom_z
+    stage_bottom = omega_stage_bottom_z(g)
     scale_top = float(stage_bottom - g.detector_scale_gap_mm)
     scale_bottom = scale_top - float(g.detector_scale_height_mm)
     scale_center_z = 0.5 * (scale_top + scale_bottom)
@@ -376,9 +375,8 @@ def validate_detector_geometry(g: "InstrumentGeometry") -> None:
         raise ValueError("Детектор слишком близко к оси: радиальная консоль не имеет положительной длины")
     beam_z = float(g.psi_axis_height_mm - g.ring_radius_mm
                    + g.incident_beam_height_offset_mm + g.detector_vertical_offset_mm)
-    stage_bottom = (g.psi_axis_height_mm - g.ring_radius_mm
-                    - g.table_thickness_mm - g.omega_stage_top_clearance_mm
-                    - g.omega_stage_height_mm)
+    from .instrument_support_geometry import omega_stage_bottom_z
+    stage_bottom = omega_stage_bottom_z(g)
     scale_top = stage_bottom - float(g.detector_scale_gap_mm)
     scale_bottom = scale_top - float(g.detector_scale_height_mm)
     scale_center_z = 0.5*(scale_top + scale_bottom)

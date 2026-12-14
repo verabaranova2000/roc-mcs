@@ -144,6 +144,7 @@ def test_panel_toolbars_restore_roi_style_standard_orientation_flyout():
     assert "SmartDropdownButton" in tools and "QWidgetAction" in tools and "QMenu" in tools
     assert 'for axis in ("x", "y", "z")' in tools
     assert '"instrumentStandardViewsButton"' in tools
+    assert '"SmartDropdownButton::menu-indicator { image: none; }"' in tools
     assert '"InstrumentStandardViewsMenu"' in tools
     assert '"instrumentCameraAxis_{axis}"' in tools
     assert '"vtk_camera_perspective.svg"' in tools
@@ -153,6 +154,9 @@ def test_panel_toolbars_restore_roi_style_standard_orientation_flyout():
     assert "projection_buttons" not in tools or "projection_buttons: dict" in tools
     assert "vtkOrientationMenuButton" in roi_source
     assert "_build_orientation_menu" in roi_source
+    dropdown_style = (ROOT / "src" / "roc_mcs" / "gui" / "roi_explorer" / "plot_toolbar_style.py").read_text(encoding="utf-8")
+    assert "SMART_DROPDOWN_INDICATOR_RGBA = (91, 153, 220, 225)" in dropdown_style
+    assert "SMART_DROPDOWN_INDICATOR_SIZE = 7" in dropdown_style
     assert "projection_requested.connect" not in source
     assert 'mpl_connect("scroll_event"' in interaction
     assert 'mpl_connect("button_press_event"' in interaction
