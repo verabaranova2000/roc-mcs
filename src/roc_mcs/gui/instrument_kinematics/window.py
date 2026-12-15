@@ -15,7 +15,8 @@ from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
@@ -30,6 +31,8 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
 from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
 from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
 from roc_mcs.diffraction_geometry.sample_alignment import auto_center_transverse_offset
+from roc_mcs.diffraction_geometry.instrument_diffraction import calculate_instrument_reflection
+from roc_mcs.theory.crystals import available_crystal_models, get_crystal_model
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.icon_provider import svg_icon
@@ -103,12 +106,12 @@ PARAMETER_GROUPS = (
     (
         "ОБРАЗЕЦ", True,
         (
-            ("specimen_x_mm", "Xₛ · размер основания", 1, 100, 0.5, 1, " мм",
-             "Размер основания вдоль собственной оси Xₛ образца. При χ≠0 эта сторона поворачивается в плоскости столика вместе с образцом."),
-            ("specimen_y_mm", "Yₛ · размер основания", 1, 100, 0.5, 1, " мм",
-             "Размер основания вдоль собственной оси Yₛ образца. При χ≠0 эта сторона поворачивается в плоскости столика вместе с образцом."),
-            ("specimen_z_mm", "Z · высота", 1, 200, 0.5, 1, " мм",
-             "Высота образца от нижней грани. Нижняя грань остаётся в полном плоском контакте с верхней поверхностью столика."),
+            ("specimen_x_mm", "Xₛ · толщина пластины", 0.05, 100, 0.05, 2, " мм",
+             "Размер механического блока вдоль локальной Xₛ. В принятом креплении это толщина пластины по нормали к срезу; нижнее основание блока остаётся на столике."),
+            ("specimen_y_mm", "Yₛ · ширина пластины", 0.1, 100, 0.5, 1, " мм",
+             "Размер блока вдоль локальной Yₛ; в принятом креплении это ширина пластины. При χ≠0 ширина поворачивается в плоскости столика вместе с образцом."),
+            ("specimen_z_mm", "Zₛ · высота пластины", 0.1, 200, 0.5, 1, " мм",
+             "Высота пластины/образца от нижней грани. Нижняя грань остаётся в полном плоском контакте с верхней поверхностью столика."),
         ),
     ),
     (
@@ -147,6 +150,12 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._theme = resolve_theme(self)
         self._applying_theme = False
         self._controls: dict[str, QDoubleSpinBox] = {}
+        self._diffraction_controls: dict[str, QDoubleSpinBox | QSpinBox] = {}
+        self._diffraction_material_combo: QComboBox | None = None
+        self._diffraction_result_edit: QPlainTextEdit | None = None
+        self._diffraction_calculate_button: QPushButton | None = None
+        self._last_diffraction_result: str | None = None
+        self._calculating_diffraction = False
         self._sections: dict[str, CollapsibleSection] = {}
         self._updating_controls = False
         self._restoring_ui_preferences = False
@@ -344,7 +353,23 @@ class InstrumentKinematicsWindow(QMainWindow):
                     action_row.addStretch(1)
                     form.addRow("", action_host)
             section.content_layout.addWidget(form_host)
+            if title == "ОБРАЗЕЦ":
+                sample_note = QLabel(
+                    "Модель держателя: вертикальная пластина с полностью опёртой нижней гранью. "
+                    "Правый базис крепления задан явно: кристаллографические +u, +v, +n "
+                    "соответствуют локальным +Yₛ, +Zₛ, +Xₛ. Поэтому Xₛ — толщина, "
+                    "Yₛ — ширина, Zₛ — высота. При расчёте рефлекса сохраняются положение "
+                    "и поворот столика; подбираются только реальные вращения ψ и ω, а "
+                    "поперечный ход s⊥ оценивается отдельно. Наклона держателя вокруг G "
+                    "в механике этой установки нет.",
+                    section.body,
+                )
+                sample_note.setWordWrap(True)
+                sample_note.setObjectName("instrumentSampleCrystalMountNote")
+                section.content_layout.addWidget(sample_note)
             layout.addWidget(section)
+
+        self._build_diffraction_sidebar(layout, body)
 
         monochromator = CollapsibleSection("МОНОХРОМАТОР Si · БРЭГГ", expanded=False, parent=body)
         self._sections["monochromator"] = monochromator
@@ -720,6 +745,23 @@ class InstrumentKinematicsWindow(QMainWindow):
         actions.content_layout.addLayout(actions_grid)
         layout.addWidget(actions)
 
+        diffraction_result = CollapsibleSection(
+            "РЕФЛЕКС · РЕКОМЕНДАЦИИ МОТОРОВ", expanded=True, parent=body
+        )
+        self._sections["diffraction_result"] = diffraction_result
+        diffraction_result.expandedChanged.connect(self._schedule_ui_preferences_save)
+        self._diffraction_result_edit = QPlainTextEdit(diffraction_result.body)
+        self._diffraction_result_edit.setObjectName("instrumentDiffractionResult")
+        self._diffraction_result_edit.setReadOnly(True)
+        self._diffraction_result_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._diffraction_result_edit.setFixedHeight(154)
+        self._diffraction_result_edit.setPlaceholderText(
+            "После расчёта здесь появятся целевые ω, ψ и s⊥, невязка ориентации, "
+            "проверка стороны отражения и замечания по достижимости."
+        )
+        diffraction_result.content_layout.addWidget(self._diffraction_result_edit)
+        layout.addWidget(diffraction_result)
+
         self.diagnostics_label = QLabel("", body)
         self.diagnostics_label.setObjectName("instrumentKinematicsDiagnostics")
         self.diagnostics_label.setWordWrap(True)
@@ -744,6 +786,284 @@ class InstrumentKinematicsWindow(QMainWindow):
         # Sidebar is inserted first in the splitter even though the workspace
         # widget is created later; the visual order is fixed explicitly below.
 
+    def _build_diffraction_sidebar(self, layout: QVBoxLayout, parent: QWidget) -> None:
+        """Build compact crystal/reflection and plate-cut input sections."""
+        crystal = CollapsibleSection("КРИСТАЛЛ И ОТРАЖЕНИЕ", expanded=True, parent=parent)
+        self._sections["diffraction_crystal"] = crystal
+        crystal.expandedChanged.connect(self._schedule_ui_preferences_save)
+        form_host = QWidget(crystal.body)
+        form = QFormLayout(form_host)
+        form.setContentsMargins(2, 1, 2, 1)
+        form.setHorizontalSpacing(7)
+        form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        self._diffraction_material_combo = QComboBox(form_host)
+        self._diffraction_material_combo.setObjectName("instrumentDiffractionMaterial")
+        self._diffraction_material_combo.setMinimumWidth(185)
+        model_entries = list(available_crystal_models())
+        for model_id, display_name in model_entries:
+            self._diffraction_material_combo.addItem(display_name, model_id)
+        known_ids = {model_id for model_id, _ in model_entries}
+        if self.geometry_model.diffraction_material_id not in known_ids:
+            self._diffraction_material_combo.addItem(
+                f"{self.geometry_model.diffraction_material_id} · сохранённая метка",
+                self.geometry_model.diffraction_material_id,
+            )
+        selected = self._diffraction_material_combo.findData(
+            self.geometry_model.diffraction_material_id
+        )
+        self._diffraction_material_combo.setCurrentIndex(max(selected, 0))
+        self._diffraction_material_combo.setToolTip(
+            "Выбор модели задаёт начальные параметры ячейки. Шесть метрик ниже остаются "
+            "редактируемыми и именно они используются в расчёте."
+        )
+        self._diffraction_material_combo.currentIndexChanged.connect(
+            self._on_diffraction_material_changed
+        )
+        form.addRow("Материал / модель", self._diffraction_material_combo)
+
+        def add_scalar(key: str, label: str, low: float, high: float,
+                       step: float, decimals: int, suffix: str, tooltip: str) -> None:
+            spin = QDoubleSpinBox(form_host)
+            spin.setRange(float(low), float(high))
+            spin.setDecimals(int(decimals))
+            spin.setSingleStep(float(step))
+            spin.setKeyboardTracking(False)
+            spin.setAccelerated(True)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setFixedWidth(92)
+            spin.setSuffix(suffix)
+            spin.setValue(float(getattr(self.geometry_model, key)))
+            spin.setToolTip(tooltip)
+            spin.setObjectName(f"instrumentParameter_{key}")
+            spin.valueChanged.connect(
+                lambda value, parameter=key: self._on_parameter_changed(parameter, value)
+            )
+            self._diffraction_controls[key] = spin
+            form.addRow(label, spin)
+
+        def add_scalar_triplet(keys, labels, suffix, low, high, step, decimals, tooltips):
+            host = QWidget(form_host)
+            row = QHBoxLayout(host)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(3)
+            for key, short_label, tooltip in zip(keys, labels, tooltips):
+                slot = QWidget(host)
+                slot_layout = QHBoxLayout(slot)
+                slot_layout.setContentsMargins(0, 0, 0, 0)
+                slot_layout.setSpacing(2)
+                tag = QLabel(short_label, slot)
+                tag.setToolTip(tooltip)
+                spin = QDoubleSpinBox(slot)
+                spin.setRange(float(low), float(high))
+                spin.setDecimals(int(decimals))
+                spin.setSingleStep(float(step))
+                spin.setKeyboardTracking(False)
+                spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+                spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                spin.setFixedWidth(82)
+                spin.setSuffix(suffix)
+                spin.setValue(float(getattr(self.geometry_model, key)))
+                spin.setToolTip(tooltip)
+                spin.setObjectName(f"instrumentParameter_{key}")
+                spin.valueChanged.connect(
+                    lambda value, parameter=key: self._on_parameter_changed(parameter, value)
+                )
+                self._diffraction_controls[key] = spin
+                slot_layout.addWidget(tag)
+                slot_layout.addWidget(spin, 1)
+                row.addWidget(slot, 1)
+            form.addRow("", host)
+
+        def add_index_triplet(keys, labels, tooltip):
+            host = QWidget(form_host)
+            row = QHBoxLayout(host)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(7)
+            for key, short_label in zip(keys, labels):
+                slot = QWidget(host)
+                slot_layout = QHBoxLayout(slot)
+                slot_layout.setContentsMargins(0, 0, 0, 0)
+                slot_layout.setSpacing(2)
+                tag = QLabel(short_label, slot)
+                spin = QSpinBox(slot)
+                spin.setRange(-30, 30)
+                # Commit a complete multi-digit index on Enter/focus loss rather
+                # than emitting partially typed values (e.g. -1 before -10).
+                spin.setKeyboardTracking(False)
+                spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+                spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                spin.setFixedWidth(42)
+                spin.setValue(int(getattr(self.geometry_model, key)))
+                spin.setToolTip(tooltip)
+                spin.setObjectName(f"instrumentParameter_{key}")
+                spin.valueChanged.connect(
+                    lambda value, parameter=key: self._on_parameter_changed(parameter, int(value))
+                )
+                self._diffraction_controls[key] = spin
+                slot_layout.addWidget(tag)
+                slot_layout.addWidget(spin)
+                row.addWidget(slot)
+            row.addStretch(1)
+            row.setSpacing(5)
+            form.addRow("", host)
+
+        add_scalar_triplet(
+            ("diffraction_a_A", "diffraction_b_A", "diffraction_c_A"),
+            ("a", "b", "c"), " Å", 0.001, 10000.0, 0.01, 5,
+            ("Параметр прямой ячейки a в Å.", "Параметр прямой ячейки b в Å.",
+             "Параметр прямой ячейки c в Å."),
+        )
+        add_scalar_triplet(
+            ("diffraction_alpha_deg", "diffraction_beta_deg", "diffraction_gamma_deg"),
+            ("α", "β", "γ"), "°", 0.1, 179.9, 0.1, 2,
+            ("Угол между осями b и c.", "Угол между осями a и c.",
+             "Угол между осями a и b."),
+        )
+        add_index_triplet(
+            ("diffraction_h", "diffraction_k", "diffraction_l"),
+            ("h", "k", "l"), "Три целых индекса отражающего вектора G=(hkl). (000) не допускается.",
+        )
+        add_scalar(
+            "diffraction_wavelength_A", "Длина волны λ", 0.001, 100.0,
+            0.0001, 6, " Å",
+            "Длина волны для расчёта Брэгга. Вводится независимо от настроек монохроматора; "
+            "для Kα₁/Kα₂ нужны отдельные расчёты с соответствующими λ.",
+        )
+        add_scalar(
+            "diffraction_azimuth_deg", "Азимут рассеяния η", -180.0, 180.0,
+            0.1, 2, "°",
+            "Азимут выходного луча в поперечной плоскости YZ: η=0° направляет поперечную "
+            "составляющую kf вдоль +Y, η=+90° — вдоль +Z.",
+        )
+        crystal_note = QLabel(
+            "G=(hkl) — выбранный вектор обратной решётки; 2θ рассчитывается из закона Брэгга. "
+            "Метрики a,b,c,α,β,γ из этой панели используются напрямую. Для метрической модели "
+            "(например, α-кварца без атомной базы) расчёт не проверяет систематические погасания "
+            "и интенсивность рефлекса.", crystal.body
+        )
+        crystal_note.setWordWrap(True)
+        crystal_note.setObjectName("instrumentDiffractionCrystalNote")
+        crystal.content_layout.addWidget(form_host)
+        crystal.content_layout.addWidget(crystal_note)
+        layout.addWidget(crystal)
+
+        plate = CollapsibleSection("ПЛАСТИНА / СРЕЗ", expanded=True, parent=parent)
+        self._sections["diffraction_plate"] = plate
+        plate.expandedChanged.connect(self._schedule_ui_preferences_save)
+        plate_form_host = QWidget(plate.body)
+        plate_form = QFormLayout(plate_form_host)
+        plate_form.setContentsMargins(2, 1, 2, 1)
+        plate_form.setHorizontalSpacing(7)
+        plate_form.setVerticalSpacing(4)
+        plate_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        plate_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        def add_plate_indices(keys, labels, label, tooltip):
+            host = QWidget(plate_form_host)
+            row = QHBoxLayout(host)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(7)
+            for key, short_label in zip(keys, labels):
+                slot = QWidget(host)
+                slot_layout = QHBoxLayout(slot)
+                slot_layout.setContentsMargins(0, 0, 0, 0)
+                slot_layout.setSpacing(2)
+                tag = QLabel(short_label, slot)
+                spin = QSpinBox(slot)
+                spin.setRange(-30, 30)
+                # Commit a complete multi-digit index on Enter/focus loss rather
+                # than emitting partially typed values (e.g. -1 before -10).
+                spin.setKeyboardTracking(False)
+                spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+                spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                spin.setFixedWidth(42)
+                spin.setValue(int(getattr(self.geometry_model, key)))
+                spin.setToolTip(tooltip)
+                spin.setObjectName(f"instrumentParameter_{key}")
+                spin.valueChanged.connect(
+                    lambda value, parameter=key: self._on_parameter_changed(parameter, int(value))
+                )
+                self._diffraction_controls[key] = spin
+                slot_layout.addWidget(tag)
+                slot_layout.addWidget(spin)
+                row.addWidget(slot)
+            row.addStretch(1)
+            plate_form.addRow(label, host)
+
+        add_plate_indices(
+            ("diffraction_surface_h", "diffraction_surface_k", "diffraction_surface_l"),
+            ("h", "k", "l"), "Нормаль среза (hkl)s",
+            "Индексы плоскости реального среза/поверхности пластины.",
+        )
+        add_plate_indices(
+            ("diffraction_uvw_u", "diffraction_uvw_v", "diffraction_uvw_w"),
+            ("u", "v", "w"), "Направление в срезе [uvw]",
+            "Целочисленное направление в плоскости среза: h·u+k·v+l·w=0.",
+        )
+
+        def add_plate_scalar(key, label, low, high, step, decimals, tooltip):
+            spin = QDoubleSpinBox(plate_form_host)
+            spin.setRange(float(low), float(high))
+            spin.setDecimals(int(decimals))
+            spin.setSingleStep(float(step))
+            spin.setKeyboardTracking(False)
+            spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setFixedWidth(92)
+            spin.setSuffix("°")
+            spin.setValue(float(getattr(self.geometry_model, key)))
+            spin.setToolTip(tooltip)
+            spin.setObjectName(f"instrumentParameter_{key}")
+            spin.valueChanged.connect(
+                lambda value, parameter=key: self._on_parameter_changed(parameter, value)
+            )
+            self._diffraction_controls[key] = spin
+            plate_form.addRow(label, spin)
+
+        add_plate_scalar(
+            "diffraction_in_plane_rotation_deg", "Поворот в плоскости φs", -180.0, 180.0,
+            0.1, 2, "Правосторонний поворот направления [uvw] вокруг номинальной нормали среза.",
+        )
+        add_plate_scalar(
+            "diffraction_miscut_angle_deg", "Угол miscut αm", 0.0, 89.9,
+            0.05, 2, "Отклонение фактической нормали пластины от номинальной нормали (hkl)s.",
+        )
+        add_plate_scalar(
+            "diffraction_miscut_azimuth_deg", "Азимут miscut ψm", -180.0, 180.0,
+            0.1, 2, "Азимут направления наклона miscut в повернутом базисе пластины.",
+        )
+        plate_note = QLabel(
+            "Размеры пластины задаются в блоке «Образец»: Xₛ = толщина, Yₛ = ширина, Zₛ = высота. "
+            "[uvw] должно лежать в (hkl)s: h·u+k·v+l·w=0. Конечная толщина уже задана "
+            "размером Xₛ и присутствует в геометрии образца. В rocking-симуляторе "
+            "finite_thickness_enabled включает объёмное взвешивание интенсивности, а не задаёт "
+            "толщину тела; здесь интенсивность и её объёмный интеграл не рассчитываются. "
+            "Поворот mount_roll_about_G намеренно не перенесён: в механике нет соответствующей "
+            "оси/держателя, а основание должно сохранять полный контакт со столиком.",
+            plate.body,
+        )
+        plate_note.setWordWrap(True)
+        plate_note.setObjectName("instrumentDiffractionPlateNote")
+        plate.content_layout.addWidget(plate_form_host)
+        plate.content_layout.addWidget(plate_note)
+        self._diffraction_calculate_button = QPushButton(
+            "Рассчитать ориентацию и показать плоскости", plate.body
+        )
+        self._diffraction_calculate_button.setObjectName("instrumentCalculateDiffractionButton")
+        self._diffraction_calculate_button.setToolTip(
+            "Рассчитать Брэгговский вектор, подобрать только реальные оси ψ и ω, затем независимо "
+            "оценить поперечный ход s⊥ существующим геометрическим автоцентрированием. Ничего "
+            "автоматически не перемещается. Плоскости на графиках показываются для текущих "
+            "моторных углов; после ручного ввода рекомендуемых значений они обновятся.",
+        )
+        self._diffraction_calculate_button.clicked.connect(self._calculate_diffraction)
+        plate.content_layout.addWidget(self._diffraction_calculate_button)
+        layout.addWidget(plate)
+
     def _build_shortcuts(self) -> None:
         actions = [
             ("Сохранить параметры", QKeySequence.StandardKey.Save,
@@ -764,11 +1084,134 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._shortcuts.append(action)
 
     # --------------------------------------------------------------- parameters
-    def _on_parameter_changed(self, key: str, value: float) -> None:
-        self._apply_parameter_change(key, float(value))
+    def _on_parameter_changed(self, key: str, value: float | int) -> None:
+        # QDoubleSpinBox emits float, while QSpinBox emits int. Preserve that
+        # distinction: the geometry model validates crystallographic indices
+        # as strict integers and must never receive them as 1.0, 2.0, etc.
+        self._apply_parameter_change(key, value)
 
     def _on_monochromator_parameter_changed(self, key: str, value) -> None:
         self._apply_parameter_change(key, value)
+
+    def _on_diffraction_material_changed(self, _index: int) -> None:
+        if self._updating_controls or self._diffraction_material_combo is None:
+            return
+        model_id = self._diffraction_material_combo.currentData()
+        if not model_id:
+            return
+        try:
+            model = get_crystal_model(str(model_id))
+            parameters = model.unit_cell_parameters_A
+            angles = model.unit_cell_angles_deg
+            candidate = InstrumentGeometry(**asdict(self.geometry_model))
+            candidate.diffraction_material_id = str(model_id)
+            candidate.diffraction_a_A = float(parameters["a"])
+            candidate.diffraction_b_A = float(parameters["b"])
+            candidate.diffraction_c_A = float(parameters["c"])
+            candidate.diffraction_alpha_deg = float(angles["alpha"])
+            candidate.diffraction_beta_deg = float(angles["beta"])
+            candidate.diffraction_gamma_deg = float(angles["gamma"])
+            candidate.diffraction_enabled = False
+            self._set_model(candidate)
+            self.status_label.setText("Метрика ячейки загружена; проверьте параметры и пересчитайте отражение")
+        except Exception as exc:
+            self._sync_parameter_controls(self.geometry_model)
+            self.status_label.setText("Не удалось загрузить параметры модели кристалла")
+            self.status_label.setToolTip(str(exc))
+
+    def _mark_diffraction_result_stale(self, reason: str) -> None:
+        if self._last_diffraction_result is None or self._diffraction_result_edit is None:
+            return
+        self._diffraction_result_edit.setPlainText(
+            "РАСЧЁТ УСТАРЕЛ — " + str(reason) + ".\n"
+            "Рекомендации ω, ψ и s⊥ ниже больше не гарантируют соответствие текущему набору параметров. "
+            "Нажмите «Рассчитать ориентацию и показать плоскости» повторно."
+        )
+
+    @staticmethod
+    def _format_diffraction_result(result) -> str:
+        g = result.geometry
+        solution = result.motor_solution
+        lines = [
+            f"Рефлекс ({g.hkl[0]} {g.hkl[1]} {g.hkl[2]})  |  λ={g.wavelength_A:.6f} Å",
+            f"d={g.d_A:.8f} Å  ·  θB={g.theta_bragg_deg:.6f}°  ·  2θB={g.two_theta_bragg_deg:.6f}°  ·  η={g.detector_azimuth_deg:+.3f}°",
+            f"Текущая ошибка направления G↔Q: {result.current_orientation_error_deg:.6f}°",
+        ]
+        if solution.orientation_reachable:
+            lines.append(
+                f"ЦЕЛЬ:  ψ={result.target_psi_deg:+.4f}° (Δψ={result.delta_psi_deg:+.4f}°); "
+                f"ω={result.target_omega_deg:+.4f}° (Δω={result.delta_omega_deg:+.4f}°)."
+            )
+        else:
+            lines.append(
+                f"НЕТ ТОЧНОГО РЕШЕНИЯ: ближайшая поза ψ={result.target_psi_deg:+.4f}°, "
+                f"ω={result.target_omega_deg:+.4f}°; невязка={solution.orientation_error_deg:.6f}°."
+            )
+        lines.append(
+            f"Угловая невязка после подбора: {solution.orientation_error_deg:.6e}°; "
+            f"проверка порядка осей: {result.mechanical_composition_error_deg:.3e}°."
+        )
+        if result.target_transverse_offset_mm is not None:
+            lines.append(
+                f"Поперечный ход: s⊥={result.target_transverse_offset_mm:+.3f} мм "
+                f"(Δs⊥={result.delta_transverse_offset_mm:+.3f} мм от текущего)."
+            )
+        else:
+            lines.append("Поперечный ход: допустимое центрирование не найдено; текущий s⊥ не менять автоматически.")
+        lines.append(
+            f"Путь через срез: n·ki={result.surface_path.incident_normal_cosine:+.4f}, "
+            f"n·kf={result.surface_path.exit_normal_cosine:+.4f}; "
+            f"{'отражательная сторона согласована' if result.surface_path.compatible else 'отражательная сторона НЕ подтверждена'}."
+        )
+        if result.centering.success:
+            lines.append(
+                f"Центрирование: {result.centering.mode}; доля пересечения пучка="
+                f"{100.0*result.centering.beam_fraction:.1f}%; средняя хорда="
+                f"{result.centering.mean_chord_mm:.3f} мм."
+            )
+        else:
+            lines.append("Центрирование: " + result.centering.details)
+        lines.append("Плоскости на графиках относятся к текущим введённым ω/ψ, не к целевой позе.")
+        lines.append("Ни один мотор и ни одно положение столика автоматически не изменены.")
+        if result.note:
+            lines.append("ПРЕДУПРЕЖДЕНИЕ: " + result.note)
+        return "\n".join(lines)
+
+    def _calculate_diffraction(self) -> None:
+        button = self._diffraction_calculate_button
+        result_edit = self._diffraction_result_edit
+        if button is None or result_edit is None or not button.isEnabled():
+            return
+        button.setEnabled(False)
+        result_edit.setPlainText("Расчёт метрики, Брэгговского вектора, моторной ориентации и поперечного центрирования…")
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        try:
+            snapshot = InstrumentGeometry(**asdict(self.geometry_model))
+            result = calculate_instrument_reflection(snapshot)
+            candidate = InstrumentGeometry(**asdict(snapshot))
+            candidate.diffraction_enabled = True
+            self._calculating_diffraction = True
+            try:
+                self._set_model(candidate)
+            finally:
+                self._calculating_diffraction = False
+            text = self._format_diffraction_result(result)
+            self._last_diffraction_result = text
+            result_edit.setPlainText(text)
+            if result.motor_solution.orientation_reachable and result.surface_path.compatible:
+                self.status_label.setText("Решение по геометрии отражения найдено; моторы не перемещались")
+                self.status_label.setToolTip(result.note or "Целевые значения показаны как рекомендация.")
+            else:
+                self.status_label.setText("Расчёт выполнен с предупреждением; проверьте блок результата")
+                self.status_label.setToolTip(result.note or result.surface_path.message)
+        except Exception as exc:
+            result_edit.setPlainText(
+                "РАСЧЁТ НЕ ВЫПОЛНЕН — параметры и геометрия не изменены.\n" + str(exc)
+            )
+            self.status_label.setText("Расчёт отражения не выполнен; прежняя геометрия сохранена")
+            self.status_label.setToolTip(str(exc))
+        finally:
+            button.setEnabled(True)
 
     def _auto_align_detector(self) -> None:
         candidate = InstrumentGeometry(**asdict(self.geometry_model))
@@ -801,6 +1244,10 @@ class InstrumentKinematicsWindow(QMainWindow):
                 )
         candidate = InstrumentGeometry(**asdict(self.geometry_model))
         setattr(candidate, key, value)
+        if str(key).startswith("diffraction_"):
+            # Any edit to the diffraction input invalidates the previously
+            # computed overlay until the user explicitly recalculates it.
+            candidate.diffraction_enabled = False
         try:
             candidate.validate()
         except (ValueError, TypeError, RuntimeError) as exc:
@@ -810,6 +1257,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             return False
 
         self.geometry_model = candidate
+        if not self._calculating_diffraction:
+            self._mark_diffraction_result_stale(f"изменён параметр {key}")
         self.status_label.setText("Обновление четырёх видов…")
         self._refresh_timer.start()
         return True
@@ -936,6 +1385,23 @@ class InstrumentKinematicsWindow(QMainWindow):
                     control.setMinimum(minimum_omega_stage_top_clearance_mm(geometry))
                 control.setValue(float(getattr(geometry, key)))
                 control.blockSignals(False)
+            for key, control in self._diffraction_controls.items():
+                control.blockSignals(True)
+                control.setValue(getattr(geometry, key))
+                control.blockSignals(False)
+            if self._diffraction_material_combo is not None:
+                self._diffraction_material_combo.blockSignals(True)
+                model_index = self._diffraction_material_combo.findData(
+                    geometry.diffraction_material_id
+                )
+                if model_index < 0:
+                    self._diffraction_material_combo.addItem(
+                        f"{geometry.diffraction_material_id} · сохранённая метка",
+                        geometry.diffraction_material_id,
+                    )
+                    model_index = self._diffraction_material_combo.count() - 1
+                self._diffraction_material_combo.setCurrentIndex(model_index)
+                self._diffraction_material_combo.blockSignals(False)
             if hasattr(self, "_mono_enabled_checkbox"):
                 self._mono_enabled_checkbox.blockSignals(True)
                 self._mono_enabled_checkbox.setChecked(bool(geometry.monochromator_enabled))
@@ -1132,6 +1598,8 @@ class InstrumentKinematicsWindow(QMainWindow):
                 "Результат последнего геометрического автоцентрирования; сбрасывается при загрузке другой геометрии."
             )
         self._sync_parameter_controls(candidate)
+        if not self._calculating_diffraction:
+            self._mark_diffraction_result_stale("загружена или применена другая конфигурация")
         self._update_diagnostics()
 
     # ------------------------------------------------------------------ files

@@ -37,6 +37,12 @@ class InstrumentSceneData:
     bounds: tuple[float, float, float, float, float, float]
     caption: str
     initial_camera_direction: tuple[float, float, float]
+    diffraction_enabled: bool = False
+    detail_solids: dict[str, tuple[np.ndarray, ...]] | None = None
+    detail_translucent: dict[str, tuple[np.ndarray, ...]] | None = None
+    detail_lines: dict[str, tuple[np.ndarray, ...]] | None = None
+    detail_bounds: tuple[float, float, float, float, float, float] | None = None
+    detail_caption: str = ""
 
 
 def _polygon(points) -> np.ndarray:
@@ -231,7 +237,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "support_base_plate": [], "support_upper_plate": [],
         "support_bracket": [], "sample_carrier_disk": [],
     }
-    translucent: dict[str, list[np.ndarray]] = {"beam": [], "kalpha2": [], "sensor": []}
+    translucent: dict[str, list[np.ndarray]] = {
+        "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
+    }
     lines: dict[str, list[np.ndarray]] = {
         "housing": [], "housing_seam": [], "omega_scale_minor": [],
         "omega_scale_major": [], "detector_scale_minor": [],
@@ -241,9 +249,22 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "support_plate_edges": [], "support_bracket_edges": [],
         "sample_carrier_edge": [], "detector_riser_edges": [],
         "transverse_slide_axis": [], "transverse_slide_offset": [],
+        "sample_outline": [], "diffraction_plane": [],
+        "diffraction_plane_primary": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
+    detail_solids: dict[str, list[np.ndarray]] = {"sample": []}
+    detail_translucent: dict[str, list[np.ndarray]] = {"diffraction_plane": []}
+    detail_lines: dict[str, list[np.ndarray]] = {
+        "sample_outline": [], "diffraction_plane": [],
+        "diffraction_plane_primary": [],
+    }
+    detail_bounds = None
+    detail_caption = ""
+    diffraction_active = False
+    diffraction_summary = ""
+    diffraction_warning = ""
 
     def add_solid(material: str, points) -> None:
         solids[material].append(_polygon(points))
@@ -421,6 +442,100 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     support_extent_points.extend((disk_low, disk_high))
 
     add_box("sample", specimen, skip_faces=(0,))
+
+    # The interactive D panel is rendered by VTK (not by plotting.py).  Build
+    # its diffraction primitives here from the single authoritative domain
+    # calculation and carry the exact same LAB polygons into both the main
+    # installation view and the specimen-detail viewport.
+    if bool(getattr(geometry, "diffraction_enabled", False)):
+        try:
+            from roc_mcs.diffraction_geometry.instrument_diffraction import (
+                reflection_plane_sections,
+            )
+
+            sections = reflection_plane_sections(geometry)
+            polygons_lab = tuple(
+                _polygon(polygon) for polygon in sections.polygons_lab_mm
+            )
+            if polygons_lab:
+                diffraction_active = True
+                middle = len(polygons_lab) // 2
+                specimen_rotation = np.asarray(st.sample_rotation, dtype=float)
+                specimen_center = np.asarray(st.sample_center, dtype=float)
+                specimen_local = (specimen - specimen_center) @ specimen_rotation
+                planes_local = tuple(
+                    _polygon((polygon - specimen_center) @ specimen_rotation)
+                    for polygon in polygons_lab
+                )
+
+                # Main installation view: translucent lattice faces plus crisp
+                # outlines.  The sample itself is faded by the VTK actor factory
+                # only while a valid diffraction overlay is present.
+                for index, polygon in enumerate(polygons_lab):
+                    add_translucent("diffraction_plane", polygon)
+                    closed = np.vstack((polygon, polygon[:1]))
+                    add_line(
+                        "diffraction_plane_primary" if index == middle else "diffraction_plane",
+                        closed,
+                    )
+                # Explicit sample silhouette makes the plate readable after
+                # its opaque fill is reduced for internal-plane visibility.
+                edge_ids = set()
+                for face in BOX_FACES:
+                    for index in range(len(face)):
+                        a = int(face[index])
+                        b = int(face[(index + 1) % len(face)])
+                        edge_ids.add(tuple(sorted((a, b))))
+                for a, b in sorted(edge_ids):
+                    add_line("sample_outline", (specimen[a], specimen[b]))
+
+                # A non-interactive VTK viewport displays the same geometry in
+                # the specimen's local XYZ frame, large enough to inspect while
+                # retaining the full instrument context in the main renderer.
+                for face in BOX_FACES:
+                    detail_solids["sample"].append(
+                        _polygon(specimen_local[list(face)])
+                    )
+                for polygon in planes_local:
+                    detail_translucent["diffraction_plane"].append(polygon)
+                for a, b in sorted(edge_ids):
+                    detail_lines["sample_outline"].append(
+                        _line((specimen_local[a], specimen_local[b]))
+                    )
+                for index, polygon in enumerate(planes_local):
+                    closed = np.vstack((polygon, polygon[:1]))
+                    detail_lines[
+                        "diffraction_plane_primary" if index == middle else "diffraction_plane"
+                    ].append(_line(closed))
+
+                half = 0.5 * np.asarray(
+                    (geometry.specimen_x_mm, geometry.specimen_y_mm, geometry.specimen_z_mm),
+                    dtype=float,
+                )
+                margin = max(0.06 * float(np.max(half)), 0.5)
+                detail_bounds = (
+                    float(-half[0] - margin), float(half[0] + margin),
+                    float(-half[1] - margin), float(half[1] + margin),
+                    float(-half[2] - margin), float(half[2] + margin),
+                )
+                detail_caption = (
+                    f"ОБРАЗЕЦ · ({geometry.diffraction_h} {geometry.diffraction_k} "
+                    f"{geometry.diffraction_l}) · d={sections.d_spacing_A:.4g} Å\n"
+                    f"{sections.displayed_plane_count} сечений · шаг "
+                    f"{sections.display_spacing_A * 1.0e-7:.4g} мм\n"
+                    "X — толщина · Y — ширина · Z — высота"
+                )
+                diffraction_summary = (
+                    f"\nОтражающие плоскости ({geometry.diffraction_h} "
+                    f"{geometry.diffraction_k} {geometry.diffraction_l}): "
+                    f"{sections.displayed_plane_count}; d={sections.d_spacing_A:.6g} Å"
+                )
+            else:
+                diffraction_warning = "\nДифракция включена, но сечения не пересекают конечный образец."
+        except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError) as exc:
+            # Keep the instrument renderable if a user is editing an invalid
+            # crystallographic combination. Never silently claim planes exist.
+            diffraction_warning = f"\nПлоскости не построены: {type(exc).__name__}: {exc}"
 
     # Renderer-only reconstruction of the coaxial mechanics shown in the
     # annotated installation photo.  The dataclass explicitly calls these
@@ -973,6 +1088,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             f"r={geometry.detector_distance_mm:.1f} мм; "
             f"CdTe={geometry.detector_sensor_thickness_mm:.1f} мм"
         )
+    caption += diffraction_summary + diffraction_warning
 
     initial_direction = (2.1, -1.6, 1.5) if geometry.detector_enabled else (1.7, -2.3, 1.6)
     return InstrumentSceneData(
@@ -981,6 +1097,11 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         lines={key: tuple(value) for key, value in lines.items()},
         markers=tuple(markers), labels=tuple(labels), bounds=bounds,
         caption=caption, initial_camera_direction=initial_direction,
+        diffraction_enabled=diffraction_active,
+        detail_solids={key: tuple(value) for key, value in detail_solids.items()},
+        detail_translucent={key: tuple(value) for key, value in detail_translucent.items()},
+        detail_lines={key: tuple(value) for key, value in detail_lines.items()},
+        detail_bounds=detail_bounds, detail_caption=detail_caption,
     )
 
 
@@ -1057,18 +1178,40 @@ class InstrumentKinematicsVTKScene:
         self._vtk = _vtk_modules()
         self._render_window = render_window
         self._interactor = interactor
+        self._render_window.SetNumberOfLayers(max(2, int(self._render_window.GetNumberOfLayers())))
         self._renderer = self._vtk["vtkRenderer"]()
+        self._renderer.SetLayer(0)
         self._render_window.AddRenderer(self._renderer)
         self._renderer.SetUseDepthPeeling(1)
         self._renderer.SetMaximumNumberOfPeels(100)
         self._renderer.SetOcclusionRatio(0.05)
+
+        # Dedicated overlay renderer: it keeps a magnified sample view visible
+        # at every camera zoom of the full instrument and does not intercept
+        # mouse interaction. Layer 1 is composited over the main scene.
+        self._detail_renderer = self._vtk["vtkRenderer"]()
+        self._detail_renderer.SetLayer(1)
+        self._detail_renderer.SetViewport(0.012, 0.675, 0.345, 0.988)
+        self._detail_renderer.SetInteractive(0)
+        self._detail_renderer.SetPreserveColorBuffer(1)
+        self._detail_renderer.SetErase(1)
+        self._detail_renderer.SetGradientBackground(0)
+        self._detail_renderer.SetBackgroundAlpha(0.96)
+        self._detail_renderer.SetUseDepthPeeling(1)
+        self._detail_renderer.SetMaximumNumberOfPeels(100)
+        self._detail_renderer.SetOcclusionRatio(0.05)
+        self._detail_renderer.SetDraw(0)
+        self._render_window.AddRenderer(self._detail_renderer)
+
         self._actors: list[Any] = []
+        self._detail_actors: list[Any] = []
         self._scene_data: InstrumentSceneData | None = None
         self._geometry = None
         self._theme = "light"
         self._axes_widget = None
         self._cube_axes = None
         self._caption_actor = None
+        self._detail_caption_actor = None
         self._initial_camera_direction = (1.7, -2.3, 1.6)
         self._camera_state = None
 
@@ -1127,11 +1270,15 @@ class InstrumentKinematicsVTKScene:
             if polygons:
                 color_key = material_colors.get(material, material)
                 ambient, diffuse, specular = surface_finish.get(material, (0.24, 0.72, 0.16))
+                solid_opacity = (0.18 if material == "sample" and data.diffraction_enabled else 1.0)
                 actors.append(self._poly_actor(
-                    polygons, colors.get(color_key, colors["muted"]), opacity=1.0,
+                    polygons, colors.get(color_key, colors["muted"]), opacity=solid_opacity,
                     ambient=ambient, diffuse=diffuse, specular=specular,
                 ))
-        opacity = {"beam": 0.11, "kalpha2": 0.11, "sensor": 0.42}
+        opacity = {
+            "beam": 0.11, "kalpha2": 0.11, "sensor": 0.42,
+            "diffraction_plane": 0.22,
+        }
         for material, polygons in data.translucent.items():
             if polygons:
                 color = colors.get(material, colors["beam"])
@@ -1150,11 +1297,18 @@ class InstrumentKinematicsVTKScene:
             "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
             "transverse_slide_axis": 0.9, "transverse_slide_offset": 1.55,
             "monochromator": 1.45, "muted": 1.0,
+            "sample_outline": 1.15, "diffraction_plane": 1.25,
+            "diffraction_plane_primary": 2.25,
+        }
+        main_line_colors = {
+            "sample_outline": colors["text"],
+            "diffraction_plane": colors["diffraction_plane"],
+            "diffraction_plane_primary": colors["diffraction_plane"],
         }
         for material, paths in data.lines.items():
             if paths:
                 actors.append(self._line_actor(
-                    paths, colors.get(material, colors["muted"]),
+                    paths, main_line_colors.get(material, colors.get(material, colors["muted"])),
                     width=line_width.get(material, 1.0), opacity=0.98,
                 ))
         for point, material, radius in data.markers:
@@ -1165,6 +1319,50 @@ class InstrumentKinematicsVTKScene:
                 point, label, colors.get(material, colors["text"]),
                 font_size=11 if material == "scale_text" else 13,
             ))
+
+        # Build the magnified specimen viewport from the same clipped polygons
+        # as the main scene, transformed only into the specimen-local frame.
+        detail_actors = []
+        detail_caption = None
+        if data.diffraction_enabled and data.detail_bounds is not None:
+            for material, polygons in (data.detail_solids or {}).items():
+                if polygons:
+                    detail_actors.append(self._poly_actor(
+                        polygons, colors.get("sample", colors["muted"]),
+                        opacity=0.16, ambient=0.48, diffuse=0.48, specular=0.04,
+                    ))
+            for material, polygons in (data.detail_translucent or {}).items():
+                if polygons:
+                    detail_actors.append(self._poly_actor(
+                        polygons, colors["diffraction_plane"], opacity=0.24,
+                        ambient=0.66, diffuse=0.30, specular=0.02,
+                    ))
+            detail_line_widths = {
+                "sample_outline": 1.4, "diffraction_plane": 1.25,
+                "diffraction_plane_primary": 2.35,
+            }
+            detail_line_colors = {
+                "sample_outline": colors["text"],
+                "diffraction_plane": colors["diffraction_plane"],
+                "diffraction_plane_primary": colors["diffraction_plane"],
+            }
+            for material, paths in (data.detail_lines or {}).items():
+                if paths:
+                    detail_actors.append(self._line_actor(
+                        paths, detail_line_colors[material],
+                        width=detail_line_widths[material], opacity=1.0,
+                    ))
+            detail_caption = self._vtk["vtkTextActor"]()
+            detail_caption.SetInput(data.detail_caption)
+            detail_caption.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+            detail_caption.SetPosition(0.045, 0.925)
+            detail_caption.GetTextProperty().SetFontFamilyToArial()
+            detail_caption.GetTextProperty().SetFontSize(9)
+            detail_caption.GetTextProperty().SetBold(True)
+            detail_caption.GetTextProperty().SetColor(*_rgb(colors["text"]))
+            detail_caption.GetTextProperty().SetVerticalJustificationToTop()
+            detail_caption.GetTextProperty().SetLineSpacing(0.9)
+            detail_actors.append(detail_caption)
 
         # A 2D overlay keeps the explanatory text legible without moving with
         # the camera or consuming physical scene bounds.
@@ -1200,46 +1398,82 @@ class InstrumentKinematicsVTKScene:
             "geometry": geometry, "theme": theme_key, "data": data,
             "actors": actors, "cube_axes": cube_axes,
             "caption": caption,
+            "detail_actors": detail_actors,
+            "detail_caption": detail_caption,
+            "detail_active": bool(data.diffraction_enabled and data.detail_bounds is not None),
         }
 
     def commit(self, prepared, *, preserve_camera: bool = True) -> None:
-        """Atomically replace the actor set, rolling back if rendering fails.
+        """Atomically replace main and specimen-detail actors.
 
-        The old actors remain attached but hidden until the new scene has been
-        rendered successfully.  This avoids both a blank scene on failure and
-        a one-frame overlap/z-fighting while the replacement is prepared.
+        Both renderers are committed as one transaction. If rendering either
+        layer fails, the previous complete scene (including the inset) is
+        restored; no half-updated diffraction overlay can remain on screen.
         """
         if not prepared or not isinstance(prepared, dict):
             raise TypeError("VTK scene preparation payload is invalid")
 
         old_actors = list(self._actors)
+        old_detail_actors = list(self._detail_actors)
         old_visibility = [(actor, int(actor.GetVisibility())) for actor in old_actors]
+        old_detail_visibility = [
+            (actor, int(actor.GetVisibility())) for actor in old_detail_actors
+        ]
         old_camera = self._capture_camera_state() if self._scene_data is not None else None
+        old_caption_actor = self._caption_actor
+        old_detail_caption_actor = self._detail_caption_actor
         old_scene = (
             self._scene_data, self._geometry, self._theme, self._cube_axes,
-            self._caption_actor, self._initial_camera_direction,
+            self._caption_actor, self._detail_caption_actor,
+            self._initial_camera_direction,
         )
         old_background = tuple(self._renderer.GetBackground())
+        old_detail_background = tuple(self._detail_renderer.GetBackground())
+        old_detail_background_alpha = float(self._detail_renderer.GetBackgroundAlpha())
+        old_detail_draw = int(self._detail_renderer.GetDraw())
         new_actors = list(prepared["actors"])
-        added = []
+        new_detail_actors = list(prepared.get("detail_actors", ()))
+        added_main = []
+        added_detail = []
         try:
             for actor in old_actors:
                 actor.SetVisibility(0)
+            for actor in old_detail_actors:
+                actor.SetVisibility(0)
+
             for actor in new_actors:
                 if actor is prepared["caption"]:
-                    self._renderer.AddActor2D(actor)
+                    self._renderer.AddViewProp(actor)
                 else:
                     self._renderer.AddActor(actor)
-                added.append(actor)
+                added_main.append(actor)
+
+            detail_caption = prepared.get("detail_caption")
+            for actor in new_detail_actors:
+                if actor is detail_caption:
+                    self._detail_renderer.AddViewProp(actor)
+                else:
+                    self._detail_renderer.AddActor(actor)
+                added_detail.append(actor)
 
             self._actors = new_actors
+            self._detail_actors = new_detail_actors
             self._scene_data = prepared["data"]
             self._geometry = prepared["geometry"]
             self._theme = prepared["theme"]
             self._cube_axes = prepared["cube_axes"]
             self._caption_actor = prepared["caption"]
+            self._detail_caption_actor = prepared.get("detail_caption")
             self._initial_camera_direction = self._scene_data.initial_camera_direction
-            self._renderer.SetBackground(*_rgb(self._get_theme_color("canvas")))
+            canvas_color = _rgb(self._get_theme_color("canvas"))
+            self._renderer.SetBackground(*canvas_color)
+            self._detail_renderer.SetBackground(*canvas_color)
+            self._detail_renderer.SetBackgroundAlpha(0.96)
+            self._detail_renderer.SetDraw(1 if prepared.get("detail_active", False) else 0)
+
+            detail_bounds = self._scene_data.detail_bounds
+            if detail_bounds is not None:
+                self._set_detail_camera(detail_bounds)
 
             if preserve_camera and old_camera is not None:
                 self._restore_camera_state(old_camera, self._scene_data.bounds)
@@ -1247,34 +1481,77 @@ class InstrumentKinematicsVTKScene:
                 self._set_initial_camera()
             self._render_window.Render()
         except Exception:
-            for actor in added:
+            for actor in added_main:
                 try:
-                    self._renderer.RemoveActor(actor)
+                    if actor is prepared.get("caption"):
+                        self._renderer.RemoveViewProp(actor)
+                    else:
+                        self._renderer.RemoveActor(actor)
+                except Exception:
+                    pass
+            for actor in added_detail:
+                try:
+                    if actor is prepared.get("detail_caption"):
+                        self._detail_renderer.RemoveViewProp(actor)
+                    else:
+                        self._detail_renderer.RemoveActor(actor)
                 except Exception:
                     pass
             (
                 self._scene_data, self._geometry, self._theme, self._cube_axes,
-                self._caption_actor, self._initial_camera_direction,
+                self._caption_actor, self._detail_caption_actor,
+                self._initial_camera_direction,
             ) = old_scene
             self._actors = old_actors
+            self._detail_actors = old_detail_actors
             self._renderer.SetBackground(*old_background)
-            for actor, visibility in old_visibility:
+            self._detail_renderer.SetBackground(*old_detail_background)
+            self._detail_renderer.SetBackgroundAlpha(old_detail_background_alpha)
+            self._detail_renderer.SetDraw(old_detail_draw)
+            for actor, visibility in (*old_visibility, *old_detail_visibility):
                 try:
                     actor.SetVisibility(visibility)
                 except Exception:
                     pass
             if old_camera is not None and self._scene_data is not None:
                 self._restore_camera_state(old_camera, self._scene_data.bounds)
+            if self._scene_data is not None and self._scene_data.detail_bounds is not None:
+                self._set_detail_camera(self._scene_data.detail_bounds)
             try:
                 self._render_window.Render()
             except Exception:
                 pass
             raise
 
-        # The replacement has made it through a render. Removing the hidden
-        # previous actors is now a non-rendering cleanup operation.
+        # The replacement has rendered successfully; release hidden actors only
+        # after the two scene layers are visible together.
         for actor in old_actors:
-            self._renderer.RemoveActor(actor)
+            if actor is old_caption_actor:
+                self._renderer.RemoveViewProp(actor)
+            else:
+                self._renderer.RemoveActor(actor)
+        for actor in old_detail_actors:
+            if actor is old_detail_caption_actor:
+                self._detail_renderer.RemoveViewProp(actor)
+            else:
+                self._detail_renderer.RemoveActor(actor)
+
+    def _set_detail_camera(self, bounds) -> None:
+        """Frame the local specimen and its planes in the fixed detail viewport."""
+        camera = self._detail_renderer.GetActiveCamera()
+        low = np.asarray((bounds[0], bounds[2], bounds[4]), dtype=float)
+        high = np.asarray((bounds[1], bounds[3], bounds[5]), dtype=float)
+        focal = 0.5 * (low + high)
+        span = max(float(np.max(high - low)), 1.0)
+        direction = np.asarray((1.7, -2.3, 1.6), dtype=float)
+        direction /= max(float(np.linalg.norm(direction)), 1.0e-12)
+        camera.SetFocalPoint(*map(float, focal))
+        camera.SetPosition(*map(float, focal + direction * span * 3.2))
+        camera.SetViewUp(0.0, 0.0, 1.0)
+        camera.SetViewAngle(28.0)
+        camera.SetParallelProjection(1)
+        camera.SetParallelScale(0.67 * span)
+        self._detail_renderer.ResetCameraClippingRange(*map(float, bounds))
 
     def update_geometry(self, geometry) -> None:
         self.commit(self.prepare(geometry, self._theme), preserve_camera=True)
@@ -1482,7 +1759,7 @@ class InstrumentKinematicsVTKScene:
         self._render_window.Render()
 
     def finalize(self) -> None:
-        """Release the orientation widget and render resources on widget teardown."""
+        """Release both render layers, actors and widget resources on teardown."""
         if self._axes_widget is not None:
             try:
                 self._axes_widget.SetEnabled(0)
@@ -1491,7 +1768,23 @@ class InstrumentKinematicsVTKScene:
                 pass
             self._axes_widget = None
         for actor in self._actors:
-            self._renderer.RemoveActor(actor)
+            if actor is self._caption_actor:
+                self._renderer.RemoveViewProp(actor)
+            else:
+                self._renderer.RemoveActor(actor)
+        for actor in self._detail_actors:
+            if actor is self._detail_caption_actor:
+                self._detail_renderer.RemoveViewProp(actor)
+            else:
+                self._detail_renderer.RemoveActor(actor)
         self._actors.clear()
+        self._detail_actors.clear()
+        self._detail_renderer.SetDraw(0)
+        try:
+            self._render_window.RemoveRenderer(self._detail_renderer)
+        except Exception:
+            pass
         self._scene_data = None
         self._geometry = None
+        self._caption_actor = None
+        self._detail_caption_actor = None

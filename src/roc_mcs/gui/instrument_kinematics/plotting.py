@@ -19,6 +19,7 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
 from roc_mcs.diffraction_geometry.beam_envelope import BeamEnvelope, build_beam_envelope
+from roc_mcs.diffraction_geometry.instrument_diffraction import reflection_plane_sections
 
 # Geometry semantics use per-theme colors in _PLOT_THEMES below.
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
@@ -38,6 +39,7 @@ _PLOT_THEMES = {
         "detector_body": "#252b31", "detector_face": "#343c43",
         "detector_window": "#12465a", "detector_glass": "#79bfd0",
         "detector_metal": "#7d8a93", "detector_scale": "#8c9aa3",
+        "diffraction_plane": "#d97706",
     },
     "dark": {
         "canvas": "#11151b", "text": "#d8e0ec", "muted": "#9eafc3",
@@ -50,6 +52,7 @@ _PLOT_THEMES = {
         "detector_body": "#141a21", "detector_face": "#26323d",
         "detector_window": "#081d29", "detector_glass": "#58a9c4",
         "detector_metal": "#a5b5c2", "detector_scale": "#63788b",
+        "diffraction_plane": "#f5c15d",
     },
 }
 
@@ -101,6 +104,33 @@ def _project(points: np.ndarray, view: str) -> tuple[np.ndarray, np.ndarray]:
 def _line2d(ax, points: np.ndarray, view: str, **kwargs) -> None:
     u, v = _project(points, view)
     ax.plot(u, v, **kwargs)
+
+
+def _current_diffraction_sections(g: InstrumentGeometry):
+    """Best-effort current-pose plane sections; incomplete edits never break plots."""
+    if not bool(getattr(g, "diffraction_enabled", False)):
+        return None
+    try:
+        return reflection_plane_sections(g)
+    except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
+        return None
+
+
+def _draw_diffraction_planes_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
+    style = style or _PLOT_THEMES["light"]
+    sections = _current_diffraction_sections(g)
+    if sections is None:
+        return
+    middle = len(sections.polygons_lab_mm) // 2
+    for index, polygon in enumerate(sections.polygons_lab_mm):
+        u, v = _project(polygon, view)
+        # The exact polygon projection may collapse to a line in an edge-on view.
+        ax.plot(
+            np.r_[u, u[:1]], np.r_[v, v[:1]],
+            color=style["diffraction_plane"],
+            lw=1.05 if index == middle else 0.72,
+            alpha=0.92, linestyle="-", zorder=8,
+        )
 
 def _projection_view_vector(view: str) -> np.ndarray:
     """Unit direction from a projected object toward the orthographic viewer."""
@@ -216,6 +246,7 @@ def _draw_table_sample_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -
     _draw_box_edges_2d(ax, table, view, color=style["text"], lw=0.8, zorder=5)
     _draw_box_fill_2d(ax, specimen, view, style["sample"], style["text"], 0.42)
     _draw_box_edges_2d(ax, specimen, view, color=style["text"], lw=1.0, zorder=7)
+    _draw_diffraction_planes_2d(ax, g, view, style=style)
 
     # The polar placement is a coordinate vector, not a physical rod or support.
     # Show it only in plan view, as a thin dashed arrow lying in the tabletop.
@@ -1018,7 +1049,8 @@ def _draw_detector_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 
 def _draw_mechanical_solid_mesh_3d(
     ax, g: InstrumentGeometry, table: np.ndarray, specimen: np.ndarray, *,
-    detector=None, envelope: BeamEnvelope | None = None, style=None,
+    detector=None, envelope: BeamEnvelope | None = None,
+    diffraction_planes=(), style=None,
 ) -> None:
     """Render all principal opaque instrument solids in one depth-sorted mesh.
 
@@ -1103,7 +1135,14 @@ def _draw_mechanical_solid_mesh_3d(
     # is exactly the underside (−n) in the domain topology. It is coplanar
     # with the tabletop and omitted to avoid z-fighting; no side wall is dropped.
     add_box(table, style["table"], 1.0, linewidth=0.55)
-    add_box(specimen, style["sample"], 1.0, skip_faces=(0,), linewidth=0.65)
+    # The specimen is deliberately rendered as a translucent body while the
+    # diffraction overlay is active.  Internal lattice planes are NOT inserted
+    # into this large mechanical mesh: mplot3d sorts polygons inside a
+    # Poly3DCollection independently, which can bury small internal sections
+    # behind the specimen/table faces.  They are drawn as a dedicated overlay
+    # after the mechanical mesh in _draw_3d().
+    sample_alpha = 0.20 if diffraction_planes else 1.0
+    add_box(specimen, style["sample"], sample_alpha, skip_faces=(0,), linewidth=0.65)
 
     # Add the detector support/body faces to this same painter-sorted mesh.
     screw_points = np.empty((0, 3), dtype=float)
@@ -1309,6 +1348,50 @@ def _draw_table_normal_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -
             fontsize=6.0, color=style["sample"], ha="left", va="bottom", zorder=13)
 
 
+def _draw_diffraction_planes_3d(ax, sections, *, style=None) -> None:
+    """Draw exact lattice-plane polygons above the mechanical painter mesh.
+
+    The polygons are the already clipped physical intersections supplied by
+    ``reflection_plane_sections``.  This routine changes only their visual
+    layering: no geometry is expanded, translated or recomputed.
+    """
+    if sections is None or not sections.polygons_lab_mm:
+        return
+
+    from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
+    from matplotlib.colors import to_rgba
+
+    style = style or _PLOT_THEMES["light"]
+    polygons = [np.asarray(polygon, dtype=float) for polygon in sections.polygons_lab_mm]
+    middle = len(polygons) // 2
+    color = style["diffraction_plane"]
+
+    # A very light fill gives the planes a visible surface without making the
+    # handful of display planes look like a solid slab.  Outlines are drawn in
+    # a separate high-zorder artist so they remain legible through the sample.
+    fills = Poly3DCollection(
+        polygons,
+        facecolors=[to_rgba(color, 0.12 if i != middle else 0.20)
+                    for i in range(len(polygons))],
+        edgecolors="none",
+        linewidths=0.0,
+        zsort="average",
+        antialiaseds=True,
+    )
+    fills.set_zorder(18)
+    ax.add_collection3d(fills, autolim=False)
+
+    closed_edges = [np.vstack((polygon, polygon[:1])) for polygon in polygons]
+    outlines = Line3DCollection(
+        closed_edges,
+        colors=[color] * len(closed_edges),
+        linewidths=[1.55 if i == middle else 0.95 for i in range(len(closed_edges))],
+        alpha=0.98,
+    )
+    outlines.set_zorder(19)
+    ax.add_collection3d(outlines, autolim=False)
+
+
 def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     style = style or _PLOT_THEMES["light"]
     q = nominal_points(g)
@@ -1405,10 +1488,17 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     # detector scale and detector housing faces against one another. The beam
     # volume has already been drawn behind this opaque assembly.
     detector_data = _detector_geometry(g)
+    diffraction_sections = _current_diffraction_sections(g)
+    diffraction_polygons = (
+        diffraction_sections.polygons_lab_mm if diffraction_sections is not None else ()
+    )
     _draw_mechanical_solid_mesh_3d(
         ax, g, table, specimen, detector=detector_data,
-        envelope=beam_envelope, style=style,
+        envelope=beam_envelope, diffraction_planes=diffraction_polygons, style=style,
     )
+    # Draw lattice cuts as a dedicated overlay after the mechanical depth mesh.
+    # This avoids mplot3d hiding internal planes while sorting the full assembly.
+    _draw_diffraction_planes_3d(ax, diffraction_sections, style=style)
 
     # No 3-D bar, hook or pivot is drawn between the nominal table reference
     # and the translated specimen. The specimen is supported by the table face;
@@ -1482,6 +1572,13 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             f"сенсор CdTe={g.detector_sensor_thickness_mm:.1f} мм; "
             f"утопление={g.detector_matrix_recess_mm:.1f} мм\n"
         )
+    if diffraction_sections is not None:
+        mono_caption += (
+            f"Семейство ({g.diffraction_h} {g.diffraction_k} {g.diffraction_l}): "
+            f"d={diffraction_sections.d_spacing_A:.6g} Å; "
+            f"каждый {diffraction_sections.display_stride_planes}-й слой "
+            f"(шаг {diffraction_sections.display_spacing_A:.6g} Å)\n"
+        )
     ax.text2D(0.02, 0.965,
               f"Пунктир: траектория центра образца при изменении ψ; сама ось ψ не поворачивается\n"
               f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
@@ -1507,6 +1604,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
             axis._axinfo["grid"]["linewidth"] = 0.35
         except (AttributeError, KeyError, TypeError):
             pass
+
 
 def make_figure(g: InstrumentGeometry, theme: str = "light"):
     from matplotlib.figure import Figure

@@ -164,6 +164,33 @@ class InstrumentGeometry:
     # Appended to preserve the positional constructor contract of older code.
     carrier_transverse_offset_mm: float = 0.0
 
+    # Optional single-crystal reflection geometry.  These are deliberately
+    # flat JSON-friendly fields: old InstrumentGeometry positional arguments
+    # and saved configuration files remain compatible.  The reflection model
+    # is opt-in so an existing instrument scene is visually unchanged.
+    diffraction_enabled: bool = False
+    diffraction_material_id: str = "alpha_quartz_metric"
+    diffraction_a_A: float = 4.9137
+    diffraction_b_A: float = 4.9137
+    diffraction_c_A: float = 5.4047
+    diffraction_alpha_deg: float = 90.0
+    diffraction_beta_deg: float = 90.0
+    diffraction_gamma_deg: float = 120.0
+    diffraction_h: int = 1
+    diffraction_k: int = 0
+    diffraction_l: int = 1
+    diffraction_wavelength_A: float = 0.7093
+    diffraction_azimuth_deg: float = 0.0
+    diffraction_surface_h: int = 0
+    diffraction_surface_k: int = 0
+    diffraction_surface_l: int = 1
+    diffraction_uvw_u: int = 1
+    diffraction_uvw_v: int = 0
+    diffraction_uvw_w: int = 0
+    diffraction_in_plane_rotation_deg: float = 0.0
+    diffraction_miscut_angle_deg: float = 0.0
+    diffraction_miscut_azimuth_deg: float = 0.0
+
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
 
@@ -218,6 +245,31 @@ class InstrumentGeometry:
             raise ValueError("beam_envelope_enabled должен быть логическим значением")
         if not isinstance(self.detector_enabled, bool):
             raise ValueError("detector_enabled должен быть логическим значением")
+        if not isinstance(self.diffraction_enabled, bool):
+            raise ValueError("diffraction_enabled должен быть логическим значением")
+        if not isinstance(self.diffraction_material_id, str) or not self.diffraction_material_id.strip():
+            raise ValueError("diffraction_material_id должен быть непустым идентификатором модели")
+        diffraction_indices = (
+            "diffraction_h", "diffraction_k", "diffraction_l",
+            "diffraction_surface_h", "diffraction_surface_k", "diffraction_surface_l",
+            "diffraction_uvw_u", "diffraction_uvw_v", "diffraction_uvw_w",
+        )
+        for name in diffraction_indices:
+            value = getattr(self, name)
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+                raise ValueError(f"{name} должен быть целым индексом")
+        if any(abs(int(getattr(self, name))) > 30 for name in diffraction_indices):
+            raise ValueError("Индексы кристалла ограничены диапазоном −30…30")
+        for name in ("diffraction_a_A", "diffraction_b_A", "diffraction_c_A"):
+            if float(getattr(self, name)) <= 0.0:
+                raise ValueError(f"{name}: параметр решётки должен быть положительным")
+        for name in ("diffraction_alpha_deg", "diffraction_beta_deg", "diffraction_gamma_deg"):
+            if not 0.0 < float(getattr(self, name)) < 180.0:
+                raise ValueError(f"{name}: угол ячейки должен лежать строго между 0° и 180°")
+        if float(self.diffraction_wavelength_A) <= 0.0:
+            raise ValueError("diffraction_wavelength_A должна быть положительной")
+        if not 0.0 <= float(self.diffraction_miscut_angle_deg) < 90.0:
+            raise ValueError("Угол miscut должен лежать в диапазоне [0°, 90°)")
         from .silicon_monochromator import parse_silicon_hkl
         parse_silicon_hkl(self.monochromator_hkl)
         if self.monochromator_line_source not in {"project_calibrated", "xraylib"}:

@@ -329,6 +329,14 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "beam_profile_azimuth_deg", "beam_meridional_half_divergence_mrad",
         "beam_sagittal_half_divergence_mrad", "beam_observed_detector_dx_px",
         "carrier_transverse_offset_mm",
+        "diffraction_enabled", "diffraction_material_id", "diffraction_a_A",
+        "diffraction_b_A", "diffraction_c_A", "diffraction_alpha_deg",
+        "diffraction_beta_deg", "diffraction_gamma_deg", "diffraction_h",
+        "diffraction_k", "diffraction_l", "diffraction_wavelength_A",
+        "diffraction_azimuth_deg", "diffraction_surface_h", "diffraction_surface_k",
+        "diffraction_surface_l", "diffraction_uvw_u", "diffraction_uvw_v",
+        "diffraction_uvw_w", "diffraction_in_plane_rotation_deg",
+        "diffraction_miscut_angle_deg", "diffraction_miscut_azimuth_deg",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

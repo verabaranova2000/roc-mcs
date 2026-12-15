@@ -1,13 +1,13 @@
 """VTK-сцена геометрии монокристальной дифракции."""
 from __future__ import annotations
 
-from itertools import product
 import math
 
 import numpy as np
 import vtk
 
 from roc_mcs.diffraction_geometry.attenuation import centered_box_half_chord_mm
+from roc_mcs.diffraction_geometry.plane_intersections import plane_box_intersection
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:
@@ -17,59 +17,6 @@ def _unit(vector: np.ndarray) -> np.ndarray:
         raise ValueError("Нулевой или неконечный вектор сцены")
     return value / norm
 
-
-def plane_box_intersection(normal, offset, basis, dimensions, tolerance=1e-10):
-    """Вершины точного сечения ориентированного параллелепипеда плоскостью."""
-    n = _unit(np.asarray(normal, dtype=np.float64))
-    B = np.asarray(basis, dtype=np.float64)
-    dims = np.asarray(dimensions, dtype=np.float64)
-    offset = float(offset)
-    tolerance = float(tolerance)
-    if not np.isfinite(offset):
-        raise ValueError("Смещение плоскости должно быть конечным")
-    if not np.isfinite(tolerance) or tolerance < 0.0:
-        raise ValueError("Допуск сечения должен быть конечным и неотрицательным")
-    if B.shape != (3, 3) or dims.shape != (3,) or not np.isfinite(B).all() or not np.isfinite(dims).all() or np.any(dims <= 0):
-        raise ValueError("Для сечения нужны конечный базис 3×3 и три положительных размера")
-    if abs(float(np.linalg.det(B))) <= 1e-12:
-        raise ValueError("Базис образца вырожден: объём параллелепипеда равен нулю")
-    half = 0.5 * dims
-    signs = np.asarray(list(product((-1.0, 1.0), repeat=3)), dtype=np.float64)
-    vertices = (B @ (signs * half).T).T
-    signed = vertices @ n - float(offset)
-    scale = max(float(np.max(dims)), 1.0)
-    eps = max(float(tolerance) * scale, np.finfo(float).eps * scale * 32)
-    points = []
-    edges = []
-    for i, si in enumerate(signs):
-        for j in range(i + 1, len(signs)):
-            if np.count_nonzero(si != signs[j]) == 1:
-                edges.append((i, j))
-    for i, j in edges:
-        d0, d1 = float(signed[i]), float(signed[j])
-        if abs(d0) <= eps and abs(d1) <= eps:
-            points.extend((vertices[i], vertices[j]))
-        elif abs(d0) <= eps:
-            points.append(vertices[i])
-        elif abs(d1) <= eps:
-            points.append(vertices[j])
-        elif d0 * d1 < 0.0:
-            fraction = d0 / (d0 - d1)
-            points.append(vertices[i] + fraction * (vertices[j] - vertices[i]))
-    unique = []
-    for point in points:
-        if not any(float(np.linalg.norm(point - old)) <= eps * 4 for old in unique):
-            unique.append(np.asarray(point, dtype=np.float64))
-    if len(unique) < 3:
-        return np.empty((0, 3), dtype=np.float64)
-    polygon = np.asarray(unique, dtype=np.float64)
-    center = polygon.mean(axis=0)
-    seed = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
-    u = _unit(seed - n * float(np.dot(seed, n)))
-    v = _unit(np.cross(n, u))
-    relative = polygon - center
-    angles = np.arctan2(relative @ v, relative @ u)
-    return polygon[np.argsort(angles)]
 
 
 class CrystalGeometryScene:
