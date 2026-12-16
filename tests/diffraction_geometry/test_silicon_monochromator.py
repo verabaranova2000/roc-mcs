@@ -503,3 +503,203 @@ def test_finite_beam_envelope_renders_without_artist_errors_in_all_panels():
     overview = make_figure(geometry)
     overview.canvas.draw()
     plt.close(overview)
+
+
+def test_si440_asymmetry_20_7132_degrees_corresponds_to_b_0025_for_project_kalpha1():
+    trace = _trace(
+        hkl="440",
+        asymmetry_deg=20.7132,
+        source_to_crystal_mm=80.0,
+        crystal_to_sample_mm=250.0,
+    )
+    assert trace.d_spacing_angstrom == pytest.approx(0.9600778580228, abs=1e-10)
+    assert trace.theta_kalpha1_deg == pytest.approx(21.6789725261, abs=1e-8)
+    assert trace.asymmetry_factor_magnitude == pytest.approx(0.02500011, abs=2e-7)
+    assert 1.0 / trace.asymmetry_factor_magnitude == pytest.approx(40.0, abs=0.01)
+    # Kα2 is at a different Bragg angle, so its b and magnification are not
+    # identical to Kα1 even though both lines share the same crystal cut.
+    assert trace.asymmetry_factor_kalpha2_magnitude != pytest.approx(
+        trace.asymmetry_factor_magnitude, rel=1e-3
+    )
+
+
+def test_sample_plane_reference_back_solves_the_pre_si_section_for_si440():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="440",
+        monochromator_asymmetry_deg=20.7132,
+        monochromator_source_distance_mm=80.0,
+        monochromator_to_sample_mm=250.0,
+        beam_profile_reference="sample_plane",
+        beam_input_width_mm=8.25,
+        beam_input_height_mm=14.08,
+        beam_profile_azimuth_deg=0.0,
+        beam_meridional_half_divergence_mrad=0.0,
+        beam_sagittal_half_divergence_mrad=0.0,
+    )
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        hkl=geometry.monochromator_hkl,
+        asymmetry_deg=geometry.monochromator_asymmetry_deg,
+        roll_deg=geometry.monochromator_roll_deg,
+        source_to_crystal_mm=geometry.monochromator_source_distance_mm,
+        crystal_to_sample_mm=geometry.monochromator_to_sample_mm,
+        crystal_length_mm=geometry.monochromator_crystal_length_mm,
+        crystal_thickness_mm=geometry.monochromator_crystal_thickness_mm,
+        crystal_width_mm=geometry.monochromator_crystal_width_mm,
+    )
+    envelope = build_beam_envelope(geometry, trace)
+    first = envelope.branches[0]
+    assert first.output_width_mm == pytest.approx(8.25, abs=1e-10)
+    assert first.output_height_mm == pytest.approx(14.08, abs=1e-10)
+    assert first.equivalent_input_width_mm == pytest.approx(
+        8.25 * trace.asymmetry_factor_magnitude, abs=1e-8
+    )
+    assert first.equivalent_input_height_mm == pytest.approx(14.08, abs=1e-10)
+    assert first.equivalent_input_width_mm < 0.21
+    second = envelope.branches[1]
+    # Kα1 defines the measured sample-plane width. Both spectral branches share
+    # the same incoming profile; Kα2 must keep its own wavelength-dependent b₂
+    # rather than being artificially forced to the Kα1 width.
+    assert second.equivalent_input_width_mm == pytest.approx(first.equivalent_input_width_mm)
+    assert second.output_width_mm == pytest.approx(
+        8.25 * trace.asymmetry_factor_magnitude / trace.asymmetry_factor_kalpha2_magnitude,
+        abs=1e-7,
+    )
+
+
+def test_sample_plane_reference_accounts_for_output_divergence_over_si_sample_distance():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="440",
+        monochromator_asymmetry_deg=20.7132,
+        monochromator_source_distance_mm=80.0,
+        monochromator_to_sample_mm=250.0,
+        beam_profile_reference="sample_plane",
+        beam_divergence_reference="after_si",
+        beam_input_width_mm=8.25,
+        beam_input_height_mm=14.08,
+        beam_meridional_half_divergence_mrad=0.10,
+        beam_sagittal_half_divergence_mrad=0.05,
+    )
+    geometry.validate()
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry),
+        hkl=geometry.monochromator_hkl,
+        asymmetry_deg=geometry.monochromator_asymmetry_deg,
+        source_to_crystal_mm=geometry.monochromator_source_distance_mm,
+        crystal_to_sample_mm=geometry.monochromator_to_sample_mm,
+        crystal_length_mm=geometry.monochromator_crystal_length_mm,
+        crystal_thickness_mm=geometry.monochromator_crystal_thickness_mm,
+        crystal_width_mm=geometry.monochromator_crystal_width_mm,
+    )
+    first = build_beam_envelope(geometry, trace).branches[0]
+    m = first.meridional_axis
+    s = first.sagittal_axis
+    projected_u = first.sample_plane_points @ m
+    projected_v = first.sample_plane_points @ s
+    assert float(projected_u.max() - projected_u.min()) == pytest.approx(8.25, abs=1e-7)
+    assert float(projected_v.max() - projected_v.min()) == pytest.approx(14.08, abs=1e-7)
+    assert first.half_divergence_meridional_mrad == pytest.approx(0.10)
+    assert first.half_divergence_sagittal_mrad == pytest.approx(0.05)
+
+
+def test_after_si_divergence_reference_does_not_apply_the_asymmetry_factor_again():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    base = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="440",
+        monochromator_asymmetry_deg=20.7132,
+        beam_divergence_reference="after_si",
+        beam_meridional_half_divergence_mrad=0.25,
+        beam_sagittal_half_divergence_mrad=0.10,
+    )
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(base), hkl="440", asymmetry_deg=20.7132
+    )
+    branch = build_beam_envelope(base, trace).branches[0]
+    assert branch.half_divergence_meridional_mrad == pytest.approx(0.25)
+    assert branch.half_divergence_sagittal_mrad == pytest.approx(0.10)
+
+
+def test_tube_focus_geometric_cone_is_diagnostic_and_orientation_swaps_projected_axes():
+    from dataclasses import replace
+    from roc_mcs.diffraction_geometry.beam_envelope import (
+        tube_focus_geometric_half_divergences_mrad,
+    )
+
+    geometry = InstrumentGeometry(
+        monochromator_source_distance_mm=80.0,
+        monochromator_focus_short_mm=0.4,
+        monochromator_focus_long_mm=12.0,
+        monochromator_focus_azimuth_deg=0.0,
+    )
+    meridional, sagittal = tube_focus_geometric_half_divergences_mrad(geometry)
+    assert meridional == pytest.approx(2.5, abs=0.02)
+    assert sagittal == pytest.approx(74.86, abs=0.1)
+    swapped = tube_focus_geometric_half_divergences_mrad(
+        replace(geometry, monochromator_focus_azimuth_deg=90.0)
+    )
+    assert swapped[0] == pytest.approx(sagittal, abs=1e-8)
+    assert swapped[1] == pytest.approx(meridional, abs=1e-8)
+
+
+def test_sample_plane_reference_preserves_requested_support_after_profile_azimuth_rotation():
+    from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+
+    angle_deg = 17.0
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="440",
+        monochromator_asymmetry_deg=20.7132,
+        monochromator_source_distance_mm=80.0,
+        monochromator_to_sample_mm=250.0,
+        beam_profile_reference="sample_plane",
+        beam_divergence_reference="after_si",
+        beam_input_width_mm=15.0,
+        beam_input_height_mm=5.0,
+        beam_profile_azimuth_deg=angle_deg,
+        beam_meridional_half_divergence_mrad=0.08,
+        beam_sagittal_half_divergence_mrad=0.04,
+    )
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry), hkl="440", asymmetry_deg=20.7132,
+        source_to_crystal_mm=80.0, crystal_to_sample_mm=250.0,
+    )
+    first = build_beam_envelope(geometry, trace).branches[0]
+    angle = math.radians(angle_deg)
+    eu = math.cos(angle) * first.meridional_axis + math.sin(angle) * first.sagittal_axis
+    ev = -math.sin(angle) * first.meridional_axis + math.cos(angle) * first.sagittal_axis
+    u = first.sample_plane_points @ eu
+    v = first.sample_plane_points @ ev
+    assert float(u.max() - u.min()) == pytest.approx(15.0, abs=1e-7)
+    assert float(v.max() - v.min()) == pytest.approx(5.0, abs=1e-7)
+
+
+def test_sample_plane_phase_space_sampler_uses_the_same_common_incident_profile_for_both_lines():
+    from roc_mcs.diffraction_geometry.beam_envelope import sample_beam_phase_space_rays
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="440",
+        monochromator_asymmetry_deg=20.7132,
+        monochromator_source_distance_mm=80.0,
+        monochromator_to_sample_mm=250.0,
+        beam_profile_reference="sample_plane",
+        beam_input_width_mm=8.25,
+        beam_input_height_mm=6.0,
+    )
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=incident_beam_point(geometry), hkl="440", asymmetry_deg=20.7132,
+        source_to_crystal_mm=80.0, crystal_to_sample_mm=250.0,
+    )
+    first, second = sample_beam_phase_space_rays(geometry, trace, spatial_order=3, angular_order=2)
+    assert first.half_width_mm == pytest.approx(second.half_width_mm)
+    assert first.half_height_mm == pytest.approx(second.half_height_mm)
+    assert first.origins.shape == second.origins.shape

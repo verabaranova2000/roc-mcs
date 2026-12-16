@@ -338,6 +338,9 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "diffraction_uvw_w", "diffraction_in_plane_rotation_deg",
         "diffraction_miscut_angle_deg", "diffraction_miscut_azimuth_deg",
         "diffraction_geometry_mode",
+        "beam_profile_reference", "beam_divergence_reference",
+        "monochromator_focus_short_mm", "monochromator_focus_long_mm",
+        "monochromator_focus_azimuth_deg", "beam_observed_detector_dx_enabled",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

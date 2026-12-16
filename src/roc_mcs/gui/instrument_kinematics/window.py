@@ -29,7 +29,9 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
-from roc_mcs.diffraction_geometry.beam_envelope import build_beam_envelope
+from roc_mcs.diffraction_geometry.beam_envelope import (
+    build_beam_envelope, tube_focus_geometric_half_divergences_mrad,
+)
 from roc_mcs.diffraction_geometry.sample_alignment import auto_center_transverse_offset
 from roc_mcs.diffraction_geometry.instrument_diffraction import calculate_instrument_reflection
 from roc_mcs.theory.crystals import available_crystal_models, get_crystal_model
@@ -153,6 +155,10 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._diffraction_controls: dict[str, QDoubleSpinBox | QSpinBox] = {}
         self._diffraction_material_combo: QComboBox | None = None
         self._diffraction_mode_combo: QComboBox | None = None
+        self._beam_profile_reference_combo: QComboBox | None = None
+        self._beam_divergence_reference_combo: QComboBox | None = None
+        self._beam_observed_dx_checkbox: QCheckBox | None = None
+        self._beam_profile_dimension_labels: dict[str, QLabel] = {}
         self._diffraction_result_edit: QPlainTextEdit | None = None
         self._diffraction_calculate_button: QPushButton | None = None
         self._last_diffraction_result: str | None = None
@@ -480,10 +486,19 @@ class InstrumentKinematicsWindow(QMainWindow):
              "(LAB +X, через точку отражения Kα₁). При +90° дисперсия Kα₂ направлена по +Y, "
              "а поперечное сечение пучка ориентируется относительно LAB; для вертикальных длинных "
              "сторон на детекторе дополнительно учитываются азимут профиля и γD. Луч Kα₁ остаётся неизменным."),
-            ("monochromator_source_distance_mm", "Фокус трубки—Si", 10.0, 10000.0, 5.0, 1, " мм",
-             "Условное расстояние от общего точечного фокуса Mo-трубки до точки отражения Kα₁. "
-             "Не является измеренным размером/положением реального фокуса."),
-            ("monochromator_to_sample_mm", "Si—плоскость X=0", 10.0, 5000.0, 5.0, 1, " мм",
+            ("monochromator_source_distance_mm", "Фокус трубки → точка Si", 10.0, 10000.0, 5.0, 1, " мм",
+             "Расстояние от центра эффективного фокального пятна трубки до расчётной точки отражения Kα₁ на Si. "
+             "Центральная геометрия использует точечный источник; конечный размер пятна задаётся отдельно ниже."),
+            ("monochromator_focus_short_mm", "Фокус трубки · короткая ось", 0.01, 20.0, 0.01, 3, " мм",
+             "Полный размер короткой оси эффективного линейного фокуса Mo-трубки. Для указанной схемы — 0,4 мм; "
+             "это паспортный размер источника, не размер пучка на образце и не выходная расходимость после Si."),
+            ("monochromator_focus_long_mm", "Фокус трубки · длинная ось", 0.01, 50.0, 0.1, 3, " мм",
+             "Полный размер длинной оси эффективного линейного фокуса Mo-трубки. Для указанной схемы — 12 мм. "
+             "Ориентацию относительно меридиональной плоскости задаёт отдельный азимут."),
+            ("monochromator_focus_azimuth_deg", "Ориентация фокуса", -90.0, 90.0, 1.0, 1, "°",
+             "Азимут короткой оси фокального пятна от меридиональной плоскости Si. 0°: короткая ось в меридиональной "
+             "плоскости; ±90°: длинная ось в ней. Это геометрия источника, не угловая acceptance Si."),
+            ("monochromator_to_sample_mm", "Si → плоскость образца X=0", 10.0, 5000.0, 5.0, 1, " мм",
              "Расстояние вдоль выходящего луча Kα₁ от точки отражения до плоскости X=0, "
              "на которой задана существующая линия падающего пучка."),
             ("monochromator_crystal_length_mm", "Длина пластины", 2.0, 500.0, 1.0, 1, " мм",
@@ -519,11 +534,13 @@ class InstrumentKinematicsWindow(QMainWindow):
         mono_note = QLabel(
             "d(Si,hkl) и θB рассчитываются через xraylib (с явно выбранной метрикой ячейки); "
             "лучевые направления и пересечения строятся векторной геометрией. Mo-трубка не задаёт две фиксированные направления: "
-            "обе линии испускаются из одного фокального пятна, а кристалл Брэгга выбирает "
+            "обе линии испускаются из конечного фокального пятна, а кристалл Брэгга выбирает "
             "соответствующие центральные лучи. Поворот вокруг Kα₁ согласованно перемещает "
-            "источник и пластину, не меняя выход Kα₁. Конечное прямоугольное сечение и ограниченная "
-            "расходимость задаются в отдельном разделе ниже; динамическая отражательная способность, "
-            "Darwin-ширина, поглощение и поляризация здесь не рассчитываются.", monochromator.body
+            "источник и пластину, не меняя выход Kα₁. Размеры фокуса дают только верхнюю геометрическую "
+            "оценку входного конуса: они не подставляются автоматически как расходимость после Si, "
+            "поскольку её ограничивает углово-спектральная acceptance/кривая качания кристалла. "
+            "Динамическая отражательная способность, Darwin-ширина, поглощение и поляризация "
+            "здесь не рассчитываются.", monochromator.body
         )
         mono_note.setWordWrap(True)
         mono_note.setObjectName("instrumentMonochromatorNote")
@@ -561,27 +578,70 @@ class InstrumentKinematicsWindow(QMainWindow):
         beam_form.setVerticalSpacing(4)
         beam_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         beam_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        self._beam_profile_reference_combo = QComboBox(beam_form_host)
+        self._beam_profile_reference_combo.setObjectName("instrumentBeamProfileReference")
+        self._beam_profile_reference_combo.addItem("До Si · входное сечение", "before_si")
+        self._beam_profile_reference_combo.addItem("На плоскости образца · после Si", "sample_plane")
+        self._beam_profile_reference_combo.setCurrentIndex(max(
+            self._beam_profile_reference_combo.findData(self.geometry_model.beam_profile_reference), 0
+        ))
+        self._beam_profile_reference_combo.setToolTip(
+            "Задаёт плоскость, в которой определены ширина и высота. Для опубликованных ~8 мм, "
+            "измеренных на образце после асимметричного Si(440), выберите ‘На плоскости образца’. "
+            "Будет рассчитано эквивалентное сечение сразу после Si с учётом заданной угловой "
+            "огибающей до плоскости X=0."
+        )
+        self._beam_profile_reference_combo.currentIndexChanged.connect(
+            self._on_beam_profile_reference_changed
+        )
+        beam_form.addRow("Где задано сечение", self._beam_profile_reference_combo)
+
+        self._beam_divergence_reference_combo = QComboBox(beam_form_host)
+        self._beam_divergence_reference_combo.setObjectName("instrumentBeamDivergenceReference")
+        self._beam_divergence_reference_combo.addItem("До Si · входная угловая огибающая", "before_si")
+        self._beam_divergence_reference_combo.addItem("После Si · измеренная выходная огибающая", "after_si")
+        self._beam_divergence_reference_combo.setCurrentIndex(max(
+            self._beam_divergence_reference_combo.findData(self.geometry_model.beam_divergence_reference), 0
+        ))
+        self._beam_divergence_reference_combo.setToolTip(
+            "До Si: сохранённый для совместимости упрощённый перенос меридионального углового диапазона "
+            "с множителем |b|; это НЕ расчёт реальной выходной расходимости и НЕ динамическая теория. "
+            "После Si: вводятся непосредственно измеренные полууглы выходящего пучка без повторного "
+            "масштабирования. Для экспериментальной калибровки предпочтителен режим ‘После Si’. "
+            "Не выводите выходную расходимость только из размера фокуса трубки: acceptance Si "
+            "задаётся кривой качания и должна быть измерена или рассчитана отдельно."
+        )
+        self._beam_divergence_reference_combo.currentIndexChanged.connect(
+            self._on_beam_divergence_reference_changed
+        )
+        beam_form.addRow("Плоскость угловой огибающей", self._beam_divergence_reference_combo)
+
         beam_specs = (
-            ("beam_input_width_mm", "Ширина до Si", 0.05, 100.0, 0.25, 2, " мм",
-             "Полная ширина входного сечения пучка в меридиональном направлении до отражения "
-             "на Si. После асимметричного отражения этот размер масштабируется на 1/|b|."),
-            ("beam_input_height_mm", "Высота до Si", 0.05, 100.0, 0.25, 2, " мм",
-             "Полная высота входного сечения пучка в сагиттальном направлении. В текущем "
-             "первом приближении идеального плоского кристалла не изменяется фактором b."),
+            ("beam_input_width_mm", "Ширина до Si", 0.01, 500.0, 0.25, 3, " мм",
+             "Полная ширина заданного прямоугольного сечения. Опорная плоскость выбирается выше. "
+             "В режиме ‘до Si’ отражение с |b|<1 увеличивает меридиональный размер примерно в 1/|b|; "
+             "в режиме ‘на плоскости образца’ это уже целевой размер после Si и свободного пробега до X=0."),
+            ("beam_input_height_mm", "Высота до Si", 0.01, 500.0, 0.25, 3, " мм",
+             "Полная высота заданного прямоугольного сечения. Опорная плоскость выбирается выше. "
+             "В плоской асимметричной геометрии фактор |b| непосредственно масштабирует только "
+             "меридиональное направление; сагиттальное не масштабируется в первом порядке."),
             ("beam_profile_azimuth_deg", "Азимут профиля", -90.0, 90.0, 0.5, 1, "°",
              "Поворот прямоугольного входного сечения вокруг центрального луча относительно "
              "меридиональной/сагиттальной осей. Это калибровочный параметр ориентации формы "
              "пучка, а не асимметрия α и не поворот центральной дисперсии roll. Определяет "
              "наклон длинных границ прямоугольника на детекторе совместно с roll и γD."),
             ("beam_meridional_half_divergence_mrad", "Полурасходимость меридиональная", 0.0, 20.0, 0.01, 3, " мрад",
-             "Предельная половина углового диапазона входного пучка в плоскости дифракции. "
-             "В первом приближении после асимметричного отражения умножается на |b|."),
+             "Предельная полуширина углового диапазона. В режиме ‘до Si’ сохраняется историческое "
+             "приближение |b| только для совместимости; оно не является точным расчётом распространения "
+             "углового фазового объёма через динамический кристалл. Для реального пучка используйте "
+             "измеренный выходной полуугол в режиме ‘после Si’."),
             ("beam_sagittal_half_divergence_mrad", "Полурасходимость сагиттальная", 0.0, 20.0, 0.01, 3, " мрад",
-             "Предельная половина углового диапазона поперёк плоскости дифракции. В этой "
-             "геометрической модели не преобразуется фактором b."),
-            ("beam_observed_detector_dx_px", "Измеренное Δx(Kα₂−Kα₁)", -256.0, 256.0, 1.0, 1, " px",
-             "Экспериментальное смещение центров двух профилей на детекторе (17 px по текущему "
-             "наблюдению). Используется только для сравнения с расчётом; не влияет на лучи."),
+             "Предельная полуширина углового диапазона поперёк плоскости дифракции. Её опорная "
+             "плоскость выбирается выше; фактор |b| её не масштабирует в этой плоской модели."),
+            ("beam_observed_detector_dx_px", "Контрольное Δu(Kα₂−Kα₁)", -256.0, 256.0, 1.0, 1, " px",
+             "Измеренное расстояние между центрами прямых Kα₁/Kα₂ профилей на матрице. Используется "
+             "только как контрольный остаток после включения флажка ниже; не подгоняет и не меняет лучи."),
         )
         for key, label, low, high, step, decimals, suffix, tooltip in beam_specs:
             spin = QDoubleSpinBox(beam_form_host)
@@ -603,11 +663,32 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._controls[key] = spin
             label_widget = QLabel(label, beam_form_host)
             label_widget.setToolTip(tooltip)
+            if key in {"beam_input_width_mm", "beam_input_height_mm"}:
+                self._beam_profile_dimension_labels[key] = label_widget
             beam_form.addRow(label_widget, spin)
+
+        self._beam_observed_dx_checkbox = QCheckBox(
+            "Сравнивать расчётное Δu с измеренным значением", beam_section.body
+        )
+        self._beam_observed_dx_checkbox.setObjectName("instrumentBeamObservedDeltaEnabled")
+        self._beam_observed_dx_checkbox.setChecked(
+            bool(self.geometry_model.beam_observed_detector_dx_enabled)
+        )
+        self._beam_observed_dx_checkbox.setToolTip(
+            "Включает только показ разности ‘расчёт − измерено’. Δu рассчитывается из центральных "
+            "геометрических лучей Kα₁/Kα₂; измерение не используется для подгонки лучей, roll, "
+            "расходимости или расстояний. По умолчанию отключено, пока измерение не откалибровано."
+        )
+        self._beam_observed_dx_checkbox.toggled.connect(
+            lambda value: self._apply_parameter_change("beam_observed_detector_dx_enabled", bool(value))
+        )
+        beam_layout.addWidget(self._beam_observed_dx_checkbox)
         beam_layout.addWidget(beam_form_host)
+        self._update_beam_field_labels(self.geometry_model.beam_profile_reference)
         beam_note = QLabel(
             "Огибающая строится как конечный фазовый объём: прямоугольное поперечное сечение "
-            "× ограниченный диапазон направлений. Показаны сечения в плоскости образца и, "
+            "× ограниченный диапазон направлений. Опорная плоскость сечения и угловой огибающей "
+            "задаются явно. Показаны сечения в плоскости образца и, "
             "при включённом детекторе, на его активной плоскости; фактическое пересечение "
             "пучка с образцом выделяется отдельно. Это геометрическая модель, не расчёт "
             "отражательной способности, кривой Дарвина, поглощения или интенсивности.",
@@ -1260,6 +1341,16 @@ class InstrumentKinematicsWindow(QMainWindow):
             finally:
                 self._calculating_diffraction = False
             text = self._format_diffraction_result(result)
+            if snapshot.monochromator_enabled:
+                text += (
+                    "\nМОНОХРОМАТОР / ОБРАЗЕЦ: прямое геометрическое разделение Kα₁/Kα₂, "
+                    "показанное в диагностике конечного пучка, относится к пути после Si без "
+                    "дифракции на образце. Этот расчёт ориентации решает отражение только для "
+                    f"введённой длины волны λ={snapshot.diffraction_wavelength_A:.6f} Å. "
+                    "Вторую линию нельзя автоматически копировать в дифрагированный пучок: "
+                    "для неё отдельно проверяются условие Эвальда и спектрально-угловая "
+                    "acceptance отражения; Darwin-кривая в данной модели не рассчитывается."
+                )
             self._last_diffraction_result = text
             result_edit.setPlainText(text)
             if result.motor_solution.orientation_reachable and result.surface_path.compatible:
@@ -1440,6 +1531,35 @@ class InstrumentKinematicsWindow(QMainWindow):
         if self._auto_center_button is not None:
             self._auto_center_button.setEnabled(True)
 
+    def _on_beam_profile_reference_changed(self, _index: int) -> None:
+        combo = self._beam_profile_reference_combo
+        if combo is None or self._updating_controls:
+            return
+        value = str(combo.currentData())
+        if self._apply_parameter_change("beam_profile_reference", value):
+            self._update_beam_field_labels(value)
+
+    def _on_beam_divergence_reference_changed(self, _index: int) -> None:
+        combo = self._beam_divergence_reference_combo
+        if combo is None or self._updating_controls:
+            return
+        self._apply_parameter_change("beam_divergence_reference", str(combo.currentData()))
+
+    def _update_beam_field_labels(self, reference: str) -> None:
+        """Keep width/height labels synchronized with their declared reference plane."""
+        if not self._beam_profile_dimension_labels:
+            return
+        if reference == "sample_plane":
+            self._beam_profile_dimension_labels["beam_input_width_mm"].setText(
+                "Ширина на плоскости образца"
+            )
+            self._beam_profile_dimension_labels["beam_input_height_mm"].setText(
+                "Высота на плоскости образца"
+            )
+        else:
+            self._beam_profile_dimension_labels["beam_input_width_mm"].setText("Ширина до Si")
+            self._beam_profile_dimension_labels["beam_input_height_mm"].setText("Высота до Si")
+
     def _sync_parameter_controls(self, geometry: InstrumentGeometry) -> None:
         self._updating_controls = True
         try:
@@ -1491,6 +1611,21 @@ class InstrumentKinematicsWindow(QMainWindow):
                 cell_index = self._mono_cell_source_combo.findData(geometry.monochromator_cell_source)
                 self._mono_cell_source_combo.setCurrentIndex(max(cell_index, 0))
                 self._mono_cell_source_combo.blockSignals(False)
+            if self._beam_profile_reference_combo is not None:
+                self._beam_profile_reference_combo.blockSignals(True)
+                index = self._beam_profile_reference_combo.findData(geometry.beam_profile_reference)
+                self._beam_profile_reference_combo.setCurrentIndex(max(index, 0))
+                self._beam_profile_reference_combo.blockSignals(False)
+            if self._beam_divergence_reference_combo is not None:
+                self._beam_divergence_reference_combo.blockSignals(True)
+                index = self._beam_divergence_reference_combo.findData(geometry.beam_divergence_reference)
+                self._beam_divergence_reference_combo.setCurrentIndex(max(index, 0))
+                self._beam_divergence_reference_combo.blockSignals(False)
+            self._update_beam_field_labels(geometry.beam_profile_reference)
+            if self._beam_observed_dx_checkbox is not None:
+                self._beam_observed_dx_checkbox.blockSignals(True)
+                self._beam_observed_dx_checkbox.setChecked(bool(geometry.beam_observed_detector_dx_enabled))
+                self._beam_observed_dx_checkbox.blockSignals(False)
             if hasattr(self, "_beam_enabled_checkbox"):
                 self._beam_enabled_checkbox.blockSignals(True)
                 self._beam_enabled_checkbox.setChecked(bool(geometry.beam_envelope_enabled))
@@ -1570,6 +1705,7 @@ class InstrumentKinematicsWindow(QMainWindow):
                 crystal_width_mm=self.geometry_model.monochromator_crystal_width_mm,
             )
             delta_y, delta_z = mono.sample_plane_separation_mm[1:3]
+            focus_m, focus_s = tube_focus_geometric_half_divergences_mrad(self.geometry_model)
             monochromator_note = (
                 f"Si({format_silicon_hkl(mono.hkl)}), a={mono.lattice_parameter_angstrom:.9f} Å "
                 f"({mono.cell_source}), d={mono.d_spacing_angstrom:.8f} Å; "
@@ -1578,15 +1714,34 @@ class InstrumentKinematicsWindow(QMainWindow):
                 f"λ₁/λ₂={mono.wavelength_kalpha1_angstrom:.9f}/{mono.wavelength_kalpha2_angstrom:.9f} Å "
                 f"({mono.spectral_source}); E₁/E₂={mono.energy_kalpha1_kev:.6f}/"
                 f"{mono.energy_kalpha2_kev:.6f} keV; b₁/b₂="
-                f"{mono.asymmetry_factor_magnitude:.4f}/{mono.asymmetry_factor_kalpha2_magnitude:.4f}.\n"
+                f"{mono.asymmetry_factor_magnitude:.6f}/{mono.asymmetry_factor_kalpha2_magnitude:.6f}; "
+                f"M₁/M₂={1.0/mono.asymmetry_factor_magnitude:.2f}/"
+                f"{1.0/mono.asymmetry_factor_kalpha2_magnitude:.2f}.\n"
+                f"Фокус Mo {self.geometry_model.monochromator_focus_short_mm:.3f}×"
+                f"{self.geometry_model.monochromator_focus_long_mm:.3f} мм, "
+                f"азимут короткой оси={self.geometry_model.monochromator_focus_azimuth_deg:+.1f}°; "
+                f"нефильтрованный геометрический входной конус на Si: "
+                f"±{focus_m:.2f}/±{focus_s:.2f} мрад (meridional/sagittal). "
+                f"Это НЕ расходимость после Si: угловая acceptance кристалла отдельно не моделируется.\n"
             )
             if self.geometry_model.beam_envelope_enabled:
                 envelope = build_beam_envelope(self.geometry_model, mono)
+                profile_reference_label = (
+                    "на плоскости образца X=0" if self.geometry_model.beam_profile_reference == "sample_plane"
+                    else "до Si"
+                )
+                branch1, branch2 = envelope.branches
                 beam_note = (
-                    f"Конечная огибающая: W₁/W₂={envelope.branches[0].output_width_mm:.3f}/"
-                    f"{envelope.branches[1].output_width_mm:.3f} мм; "
-                    f"H₁/H₂={envelope.branches[0].output_height_mm:.3f}/"
-                    f"{envelope.branches[1].output_height_mm:.3f} мм; "
+                    f"Конечная огибающая ({profile_reference_label}): "
+                    f"W₁/W₂={branch1.output_width_mm:.3f}/{branch2.output_width_mm:.3f} мм; "
+                    f"H₁/H₂={branch1.output_height_mm:.3f}/{branch2.output_height_mm:.3f} мм; "
+                    f"эквивалентное сечение на входе Si: Kα₁="
+                    f"{branch1.equivalent_input_width_mm:.4f}×{branch1.equivalent_input_height_mm:.4f} мм, "
+                    f"Kα₂={branch2.equivalent_input_width_mm:.4f}×{branch2.equivalent_input_height_mm:.4f} мм; "
+                    f"выходные полууглы Kα₁={branch1.half_divergence_meridional_mrad:.4f}/"
+                    f"{branch1.half_divergence_sagittal_mrad:.4f} мрад, "
+                    f"Kα₂={branch2.half_divergence_meridional_mrad:.4f}/"
+                    f"{branch2.half_divergence_sagittal_mrad:.4f} мрад; "
                     f"азимут профиля={self.geometry_model.beam_profile_azimuth_deg:+.2f}°.\n"
                 )
                 if envelope.vertical_edge_deviation_deg is not None:
@@ -1595,14 +1750,20 @@ class InstrumentKinematicsWindow(QMainWindow):
                         f"{envelope.vertical_edge_deviation_deg:.2f}°. "
                     )
                 if envelope.detector_delta_u_px is not None:
-                    residual = envelope.detector_delta_u_px - self.geometry_model.beam_observed_detector_dx_px
                     beam_note += (
-                        f"Расчётное Δu={envelope.detector_delta_u_mm:+.4f} мм "
+                        f"Прямой геометрический дублет Kα₂−Kα₁ (монохроматор, без дифракции "
+                        f"на образце): Δu={envelope.detector_delta_u_mm:+.4f} мм "
                         f"({envelope.detector_delta_u_px:+.2f} px при шаге "
-                        f"{envelope.detector_pixel_pitch_mm*1000:.1f} мкм); "
-                        f"измерено={self.geometry_model.beam_observed_detector_dx_px:+.1f} px; "
-                        f"остаток={residual:+.2f} px.\n"
+                        f"{envelope.detector_pixel_pitch_mm*1000:.1f} мкм). "
                     )
+                    if self.geometry_model.beam_observed_detector_dx_enabled:
+                        residual = envelope.detector_delta_u_px - self.geometry_model.beam_observed_detector_dx_px
+                        beam_note += (
+                            f"Контрольное измерение={self.geometry_model.beam_observed_detector_dx_px:+.1f} px; "
+                            f"остаток расчёт−измерение={residual:+.2f} px.\n"
+                        )
+                    else:
+                        beam_note += "Сравнение с измерением выключено.\n"
                 monochromator_note += beam_note
             else:
                 monochromator_note += "Конечная огибающая пучка выключена.\n"

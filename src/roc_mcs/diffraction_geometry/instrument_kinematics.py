@@ -194,6 +194,23 @@ class InstrumentGeometry:
     # quartz plate.  Appended for backward-compatible JSON/positional loading.
     diffraction_geometry_mode: str = "laue_transmission"
 
+    # Finite-beam profile reference plane. "before_si" preserves the original
+    # API: beam_input_width/height describe the cross-section incident on Si.
+    # "sample_plane" treats those two values as the requested cross-section
+    # at X=0 (after Si), and back-solves the equivalent outgoing profile at Si.
+    beam_profile_reference: str = "before_si"
+    # Manual angular support may be referenced to the incident side of Si
+    # (legacy behaviour: meridional half-angle is multiplied by |b|) or to the
+    # outgoing beam (direct measured support after Si). Tube focal-spot sizes
+    # are stored separately and are diagnostic only: a Darwin/rocking-curve
+    # acceptance model is required before they can define the accepted exit fan.
+    beam_divergence_reference: str = "before_si"
+    monochromator_focus_short_mm: float = 0.4
+    monochromator_focus_long_mm: float = 12.0
+    monochromator_focus_azimuth_deg: float = 0.0
+    # Observed Kα line separation is optional validation data, never a fit input.
+    beam_observed_detector_dx_enabled: bool = False
+
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
 
@@ -250,6 +267,12 @@ class InstrumentGeometry:
             raise ValueError("detector_enabled должен быть логическим значением")
         if not isinstance(self.diffraction_enabled, bool):
             raise ValueError("diffraction_enabled должен быть логическим значением")
+        if not isinstance(self.beam_observed_detector_dx_enabled, bool):
+            raise ValueError("beam_observed_detector_dx_enabled должен быть логическим значением")
+        if self.beam_profile_reference not in {"before_si", "sample_plane"}:
+            raise ValueError("beam_profile_reference должен быть 'before_si' или 'sample_plane'")
+        if self.beam_divergence_reference not in {"before_si", "after_si"}:
+            raise ValueError("beam_divergence_reference должен быть 'before_si' или 'after_si'")
         if not isinstance(self.diffraction_material_id, str) or not self.diffraction_material_id.strip():
             raise ValueError("diffraction_material_id должен быть непустым идентификатором модели")
         if self.diffraction_geometry_mode not in {"laue_transmission", "bragg_reflection"}:
@@ -304,6 +327,12 @@ class InstrumentGeometry:
             value = float(getattr(self, name))
             if value < 0.0 or value > 20.0:
                 raise ValueError(f"{name}: полурасходимость должна лежать в диапазоне 0–20 мрад")
+        for name in ("monochromator_focus_short_mm", "monochromator_focus_long_mm"):
+            value = float(getattr(self, name))
+            if value <= 0.0:
+                raise ValueError(f"{name}: размер фокального пятна должен быть положительным")
+        if abs(float(self.monochromator_focus_azimuth_deg)) > 90.0:
+            raise ValueError("monochromator_focus_azimuth_deg должен лежать в диапазоне ±90°")
         if abs(float(self.beam_profile_azimuth_deg)) > 90.0:
             raise ValueError("beam_profile_azimuth_deg должен лежать в диапазоне ±90°")
         from .instrument_support_geometry import minimum_omega_stage_top_clearance_mm

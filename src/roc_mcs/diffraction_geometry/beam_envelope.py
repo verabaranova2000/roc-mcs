@@ -247,6 +247,8 @@ class BeamBranchEnvelope:
     specimen_face_patches: tuple[tuple[int, np.ndarray, np.ndarray], ...]
     output_width_mm: float
     output_height_mm: float
+    equivalent_input_width_mm: float
+    equivalent_input_height_mm: float
     half_divergence_meridional_mrad: float
     half_divergence_sagittal_mrad: float
     detector_center_hit: np.ndarray | None
@@ -280,6 +282,167 @@ class BeamPhaseSpaceRays:
     angular_weights: np.ndarray
 
 
+def tube_focus_geometric_half_divergences_mrad(g: InstrumentGeometry) -> tuple[float, float]:
+    """Return the unfiltered geometric source cone at Si in meridional/sagittal axes.
+
+    This is only the cone subtended by the rectangular tube focal spot. It is
+    deliberately NOT applied to the outgoing beam: the Si rocking-curve
+    acceptance (dynamical diffraction) must clip the source phase space first.
+    The focus dimensions are full sizes; azimuth zero places the short axis in
+    the meridional plane, and 90 degrees places the long axis in that plane.
+    """
+    distance = float(g.monochromator_source_distance_mm)
+    short = float(g.monochromator_focus_short_mm)
+    long = float(g.monochromator_focus_long_mm)
+    angle = math.radians(float(g.monochromator_focus_azimuth_deg))
+    if not all(math.isfinite(value) and value > 0.0 for value in (distance, short, long)):
+        raise ValueError("Расстояние и размеры фокального пятна должны быть положительными")
+    cp, sp = abs(math.cos(angle)), abs(math.sin(angle))
+    half_m = 0.5 * (cp * short + sp * long)
+    half_s = 0.5 * (sp * short + cp * long)
+    return (
+        math.atan2(half_m, distance) * 1000.0,
+        math.atan2(half_s, distance) * 1000.0,
+    )
+
+
+def _branch_beam_profile(
+    g: InstrumentGeometry,
+    point: np.ndarray,
+    direction: np.ndarray,
+    meridional_axis: np.ndarray,
+    sagittal_axis: np.ndarray,
+    asymmetry_factor: float,
+    reference_input_sizes: tuple[float, float] | None = None,
+):
+    """Resolve one branch's finite section and outgoing angular support.
+
+    ``before_si`` retains the historic input-plane contract. ``sample_plane``
+    uses the requested Kα1 full widths as the reference at LAB X=0 and solves
+    the inverse support problem at Si. Kα2 is propagated from exactly the same
+    pre-Si section, preserving the real wavelength-dependent b₂ magnification.
+    The inverse uses the same bounded rectangular phase-space model as the
+    renderer; it does not infer a Darwin width or an intensity profile.
+    """
+    width = float(g.beam_input_width_mm)
+    height = float(g.beam_input_height_mm)
+    profile_angle = math.radians(float(g.beam_profile_azimuth_deg))
+    cp, sp = math.cos(profile_angle), math.sin(profile_angle)
+    b = abs(float(asymmetry_factor))
+    if not math.isfinite(b) or b <= _EPS:
+        raise ValueError("Недопустимый фактор асимметрии при построении огибающей")
+
+    input_m = math.radians(float(g.beam_meridional_half_divergence_mrad) * 1.0e-3)
+    input_s = math.radians(float(g.beam_sagittal_half_divergence_mrad) * 1.0e-3)
+    if g.beam_divergence_reference == "before_si":
+        divergence_m = b * input_m
+        divergence_s = input_s
+    else:
+        divergence_m = input_m
+        divergence_s = input_s
+
+    m = _unit(meridional_axis)
+    s = _unit(sagittal_axis)
+    k = _unit(direction)
+    profile_u = (cp / b) * m + sp * s
+    profile_v = (-sp / b) * m + cp * s
+    eu = cp * m + sp * s
+    ev = -sp * m + cp * s
+
+    if g.beam_profile_reference == "before_si":
+        half_width = 0.5 * width
+        half_height = 0.5 * height
+        output_width = width * float(np.linalg.norm(profile_u))
+        output_height = height * float(np.linalg.norm(profile_v))
+        equivalent_input_width = width
+        equivalent_input_height = height
+    else:
+        # Compute the exact angular fan support on the X=0 sample reference
+        # plane. Every ray starts at the same Si point and intersects the same
+        # plane used by the main beam-envelope projection.
+        if k[0] <= _EPS or float(point[0]) >= -_EPS:
+            raise ValueError(
+                "Режим сечения на плоскости образца требует, чтобы точка Si "
+                "находилась перед плоскостью LAB X=0 и выходящий луч шёл по +X"
+            )
+        central_hit = np.asarray(point, dtype=float) + (
+            -float(point[0]) / float(k[0])
+        ) * k
+        spread_u = 0.0
+        spread_v = 0.0
+        for sign_m in (-1.0, 1.0):
+            for sign_s in (-1.0, 1.0):
+                ray = _unit(
+                    k
+                    + sign_m * math.tan(divergence_m) * m
+                    + sign_s * math.tan(divergence_s) * s
+                )
+                if ray[0] <= _EPS:
+                    raise ValueError(
+                        "Угловая огибающая содержит луч, не пересекающий плоскость образца по +X"
+                    )
+                distance = -float(point[0]) / float(ray[0])
+                hit = np.asarray(point, dtype=float) + distance * ray
+                displacement = hit - central_hit
+                spread_u = max(spread_u, abs(float(np.dot(displacement, eu))))
+                spread_v = max(spread_v, abs(float(np.dot(displacement, ev))))
+
+        remaining_u = width - 2.0 * spread_u
+        remaining_v = height - 2.0 * spread_v
+        if remaining_u <= 1.0e-9 or remaining_v <= 1.0e-9:
+            raise ValueError(
+                "Заданная полуширина углового пучка сама превышает требуемое "
+                "сечение на плоскости образца; уменьшите расходимость или увеличьте сечение"
+            )
+        # The exit section is a parallelogram generated by the two transformed
+        # rectangle axes. Solve its support widths along the requested sample
+        # profile axes after accounting for the propagated angular fan.
+        support_matrix = np.asarray((
+            (abs(float(np.dot(eu, profile_u))), abs(float(np.dot(eu, profile_v)))),
+            (abs(float(np.dot(ev, profile_u))), abs(float(np.dot(ev, profile_v)))),
+        ), dtype=float)
+        if reference_input_sizes is None:
+            try:
+                equivalent = np.linalg.solve(
+                    support_matrix, np.asarray((remaining_u, remaining_v), dtype=float)
+                )
+            except np.linalg.LinAlgError as exc:
+                raise ValueError(
+                    "Не удаётся обратить геометрию прямоугольного профиля при данном азимуте"
+                ) from exc
+            if not np.isfinite(equivalent).all() or np.any(equivalent <= 1.0e-9):
+                raise ValueError(
+                    "Требуемое сечение на плоскости образца несовместимо с заданным "
+                    "азимутом профиля и асимметричным увеличением Si"
+                )
+            equivalent_input_width = float(equivalent[0])
+            equivalent_input_height = float(equivalent[1])
+        else:
+            # Both spectral lines traverse the same incident beam cross-section.
+            # The sample-plane target is referenced to Kα1; Kα2 is propagated
+            # from that same pre-Si profile and therefore keeps its own b₂ gain.
+            equivalent_input_width = float(reference_input_sizes[0])
+            equivalent_input_height = float(reference_input_sizes[1])
+        half_width = 0.5 * equivalent_input_width
+        half_height = 0.5 * equivalent_input_height
+        spatial_width = float(
+            abs(float(np.dot(eu, profile_u))) * equivalent_input_width
+            + abs(float(np.dot(eu, profile_v))) * equivalent_input_height
+        )
+        spatial_height = float(
+            abs(float(np.dot(ev, profile_u))) * equivalent_input_width
+            + abs(float(np.dot(ev, profile_v))) * equivalent_input_height
+        )
+        output_width = spatial_width + 2.0 * spread_u
+        output_height = spatial_height + 2.0 * spread_v
+
+    return (
+        profile_u, profile_v, eu, ev, half_width, half_height,
+        divergence_m, divergence_s, output_width, output_height,
+        equivalent_input_width, equivalent_input_height,
+    )
+
+
 def sample_beam_phase_space_rays(
     g: InstrumentGeometry,
     trace,
@@ -296,7 +459,9 @@ def sample_beam_phase_space_rays(
     objective is a discontinuous ray/solid intersection indicator.
 
     The model therefore estimates the intercepted *fraction* of the configured
-    uniform phase space. It does not invent a Gaussian profile, measured flux,
+    uniform phase space. The profile may be referenced before Si or at X=0;
+    its inverse transform is shared with the rendered envelope. It does not
+    invent a Gaussian profile, measured flux,
     Kα spectral ratio or attenuation weighting. This sampler is separate from
     the boundary lattice used to render specimen-face polygons.
     """
@@ -308,27 +473,19 @@ def sample_beam_phase_space_rays(
     width = float(g.beam_input_width_mm)
     height = float(g.beam_input_height_mm)
     if not all(math.isfinite(value) and value > 0.0 for value in (width, height)):
-        raise ValueError("Размеры входного сечения пучка должны быть положительными")
+        raise ValueError("Размеры заданного сечения пучка должны быть положительными")
 
     # Midpoints of equal-width strata on [-1, 1]. All spatial and angular
     # cells have equal probability under the currently configured uniform model.
     spatial_nodes = (np.arange(int(spatial_order), dtype=float) + 0.5) * (2.0 / int(spatial_order)) - 1.0
     angular_nodes = (np.arange(int(angular_order), dtype=float) + 0.5) * (2.0 / int(angular_order)) - 1.0
-    profile_angle = math.radians(float(g.beam_profile_azimuth_deg))
-    cp, sp = math.cos(profile_angle), math.sin(profile_angle)
-    half_width, half_height = 0.5 * width, 0.5 * height
-    divergence_m = math.radians(float(g.beam_meridional_half_divergence_mrad) * 1.0e-3)
-    divergence_s = math.radians(float(g.beam_sagittal_half_divergence_mrad) * 1.0e-3)
-    # A zero configured divergence is a single exact angular state, not a
-    # duplicated set of identical rays. This keeps the common parallel-beam
-    # centering case inexpensive while retaining five strata for nonzero fans.
-    meridional_nodes = angular_nodes if divergence_m > 1.0e-15 else np.asarray((0.0,))
-    sagittal_nodes = angular_nodes if divergence_s > 1.0e-15 else np.asarray((0.0,))
-    cell_weight = 1.0 / (
-        int(spatial_order) ** 2 * len(meridional_nodes) * len(sagittal_nodes)
-    )
+    # Per-branch dimensions and angular support are resolved below because
+    # b differs slightly between the two characteristic wavelengths.
+    # Zero divergence is represented by one exact angular state; otherwise
+    # use midpoint strata to avoid endpoint bias.
 
     bundles: list[BeamPhaseSpaceRays] = []
+    common_input_sizes: tuple[float, float] | None = None
     for label, point, direction, b_value in (
         ("Kα₁", trace.reflection_point_kalpha1, trace.exit_direction_kalpha1,
          trace.asymmetry_factor_magnitude),
@@ -339,17 +496,26 @@ def sample_beam_phase_space_rays(
         meridional = np.asarray(trace.dispersion_direction, dtype=float)
         meridional = _unit(meridional - float(np.dot(meridional, k)) * k)
         sagittal = _unit(np.cross(k, meridional))
-        b = abs(float(b_value))
-        if not math.isfinite(b) or b <= _EPS:
-            raise ValueError("Недопустимый фактор асимметрии при выборке фазового объёма")
-        magnification = 1.0 / b
-        profile_u = magnification * cp * meridional + sp * sagittal
-        profile_v = -magnification * sp * meridional + cp * sagittal
+        (
+            profile_u, profile_v, _eu, _ev, half_width, half_height,
+            divergence_m, divergence_s, _out_width, _out_height,
+            _input_width, _input_height,
+        ) = _branch_beam_profile(
+            g, np.asarray(point, dtype=float), k, meridional, sagittal, b_value,
+            reference_input_sizes=common_input_sizes,
+        )
+        if g.beam_profile_reference == "sample_plane" and common_input_sizes is None:
+            common_input_sizes = (2.0 * half_width, 2.0 * half_height)
+        meridional_nodes = angular_nodes if divergence_m > 1.0e-15 else np.asarray((0.0,))
+        sagittal_nodes = angular_nodes if divergence_s > 1.0e-15 else np.asarray((0.0,))
+        cell_weight = 1.0 / (
+            int(spatial_order) ** 2 * len(meridional_nodes) * len(sagittal_nodes)
+        )
 
         angular_directions = np.asarray([
             _unit(
                 k
-                + angle_m * math.tan(b * divergence_m) * meridional
+                + angle_m * math.tan(divergence_m) * meridional
                 + angle_s * math.tan(divergence_s) * sagittal
             )
             for angle_m in meridional_nodes
@@ -385,27 +551,24 @@ def sample_beam_phase_space_rays(
 def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
     """Propagate finite rectangular phase-space bounds through the Si optic.
 
-    The input rectangle is defined immediately before the monochromator.
-    Asymmetric Bragg reflection scales the meridional coordinate by 1/|b|
-    and its angular half-width by |b|; the sagittal coordinate is unchanged
-    in this first-order geometric model. The independent profile azimuth
-    rotates the input rectangular section relative to the diffraction plane.
+    The default input rectangle is defined immediately before the monochromator.
+    In the optional sample-plane reference mode its requested support widths are
+    imposed at LAB X=0 by an inverse rectangular phase-space calculation.
+    The meridional spatial coordinate scales by 1/|b|. Manual angular support
+    may be referenced before Si (legacy |b| scaling in the meridional plane) or
+    after Si (direct measured output half-angle). This is a geometric envelope,
+    not a dynamical-diffraction/rocking-curve model.
     """
     if not g.beam_envelope_enabled:
         raise ValueError("Огибающая пучка отключена")
     if g.beam_input_width_mm <= 0 or g.beam_input_height_mm <= 0:
-        raise ValueError("Размеры входного сечения пучка должны быть положительными")
+        raise ValueError("Размеры заданного сечения пучка должны быть положительными")
     st = state(g)
     detector = detector_assembly_geometry(g) if g.detector_enabled else None
-    profile_angle = math.radians(float(g.beam_profile_azimuth_deg))
-    cp, sp = math.cos(profile_angle), math.sin(profile_angle)
-    half_width = 0.5 * float(g.beam_input_width_mm)
-    half_height = 0.5 * float(g.beam_input_height_mm)
-    divergence_m = math.radians(float(g.beam_meridional_half_divergence_mrad) * 1.0e-3)
-    divergence_s = math.radians(float(g.beam_sagittal_half_divergence_mrad) * 1.0e-3)
 
     results: list[BeamBranchEnvelope] = []
     central_detector_hits: list[np.ndarray | None] = []
+    common_input_sizes: tuple[float, float] | None = None
     for index, (label, point, direction, b_value) in enumerate((
         ("Kα₁", trace.reflection_point_kalpha1, trace.exit_direction_kalpha1,
          trace.asymmetry_factor_magnitude),
@@ -417,18 +580,16 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
         meridional = meridional - float(np.dot(meridional, k)) * k
         meridional = _unit(meridional)
         sagittal = _unit(np.cross(k, meridional))
-        b = abs(float(b_value))
-        if not math.isfinite(b) or b <= _EPS:
-            raise ValueError("Недопустимый фактор асимметрии при построении огибающей")
-        magnification = 1.0 / b
-        # The input profile axes are rotated in the transverse plane. The
-        # asymmetric crystal acts anisotropically in the meridional/sagittal
-        # basis, so a non-zero profile azimuth produces a physical parallelogram
-        # (not a cosmetically sheared rectangle).
-        profile_u = magnification * cp * meridional + sp * sagittal
-        profile_v = -magnification * sp * meridional + cp * sagittal
-        output_width = float(g.beam_input_width_mm) * float(np.linalg.norm(profile_u))
-        output_height = float(g.beam_input_height_mm) * float(np.linalg.norm(profile_v))
+        (
+            profile_u, profile_v, _eu, _ev, half_width, half_height,
+            divergence_m, divergence_s, output_width, output_height,
+            equivalent_input_width, equivalent_input_height,
+        ) = _branch_beam_profile(
+            g, np.asarray(point, dtype=float), k, meridional, sagittal, b_value,
+            reference_input_sizes=common_input_sizes,
+        )
+        if g.beam_profile_reference == "sample_plane" and common_input_sizes is None:
+            common_input_sizes = (2.0 * half_width, 2.0 * half_height)
         exit_corners = np.asarray((
             point - half_width * profile_u - half_height * profile_v,
             point + half_width * profile_u - half_height * profile_v,
@@ -451,7 +612,7 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
             for sign_m in (-1.0, 1.0):
                 for sign_s in (-1.0, 1.0):
                     ray_direction = _unit(
-                        k + sign_m * math.tan(b * divergence_m) * meridional
+                        k + sign_m * math.tan(divergence_m) * meridional
                         + sign_s * math.tan(divergence_s) * sagittal
                     )
                     phase_ray_origins.append(np.asarray(corner, dtype=float))
@@ -507,7 +668,7 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
                 for angle_m in meridional_nodes:
                     for angle_s in sagittal_nodes:
                         direction_sample = _unit(
-                            k + angle_m * math.tan(b * divergence_m) * meridional
+                            k + angle_m * math.tan(divergence_m) * meridional
                             + angle_s * math.tan(divergence_s) * sagittal
                         )
                         footprint_origins.append(origin)
@@ -576,8 +737,10 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
             specimen_face_patches=specimen_face_patches,
             output_width_mm=output_width,
             output_height_mm=output_height,
-            half_divergence_meridional_mrad=float(g.beam_meridional_half_divergence_mrad) * b,
-            half_divergence_sagittal_mrad=float(g.beam_sagittal_half_divergence_mrad),
+            equivalent_input_width_mm=equivalent_input_width,
+            equivalent_input_height_mm=equivalent_input_height,
+            half_divergence_meridional_mrad=math.degrees(divergence_m) * 1000.0,
+            half_divergence_sagittal_mrad=math.degrees(divergence_s) * 1000.0,
             detector_center_hit=centre_hit,
         ))
 
