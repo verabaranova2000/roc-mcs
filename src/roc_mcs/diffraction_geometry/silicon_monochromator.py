@@ -267,6 +267,73 @@ def _xraylib_bragg_data(
     return d_spacing, theta1, theta2, energy1, energy2, float(crystal["a"])
 
 
+def silicon_bragg_angles_deg(
+    hkl: str | Iterable[int] = "440",
+    *,
+    wavelength_source: str = "project_calibrated",
+    cell_source: str = "nist_codata_2018",
+    lattice_parameter_angstrom: float | None = None,
+) -> tuple[float, float]:
+    """Return the Mo Kα₁/Kα₂ Bragg angles for the selected Si reflection.
+
+    This is the single source of Bragg-angle data for UI conversions between
+    surface asymmetry α and the Kα₁ asymmetry-factor magnitude b₁.
+    """
+    indices = parse_silicon_hkl(hkl)
+    wavelengths = molybdenum_kalpha_wavelengths_angstrom(wavelength_source)
+    _, theta1, theta2, *_ = _xraylib_bragg_data(
+        indices, wavelengths, lattice_parameter_angstrom, cell_source
+    )
+    return math.degrees(theta1), math.degrees(theta2)
+
+
+def asymmetry_factor_from_angle(theta_bragg_deg: float, asymmetry_deg: float) -> float:
+    r"""Return positive magnitude ``b=sin(θB−α)/sin(θB+α)``.
+
+    The sign convention is the one used by the monochromator ray tracer.
+    Both numerator and denominator must be positive, which requires
+    ``|α| < θB < 90°`` for the supported first-order geometry.
+    """
+    theta = math.radians(float(theta_bragg_deg))
+    alpha = math.radians(float(asymmetry_deg))
+    if not (math.isfinite(theta) and math.isfinite(alpha) and 0.0 < theta < math.pi / 2.0):
+        raise ValueError("Угол Брэгга должен лежать в интервале (0°, 90°)")
+    if abs(alpha) >= theta:
+        raise ValueError("Для положительного коэффициента асимметрии требуется |α| < θB")
+    numerator = math.sin(theta - alpha)
+    denominator = math.sin(theta + alpha)
+    if numerator <= 0.0 or denominator <= 0.0:
+        raise ValueError("Невозможная геометрия входа/выхода для заданной асимметрии")
+    factor = numerator / denominator
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise ValueError("Коэффициент асимметрии должен быть положительным и конечным")
+    return factor
+
+
+def asymmetry_angle_from_factor(theta_bragg_deg: float, asymmetry_factor: float) -> float:
+    r"""Invert the positive-magnitude asymmetry relation and return α in degrees.
+
+    From ``b=sin(θ−α)/sin(θ+α)`` follows
+    ``tan(α)=((1−b)/(1+b))*tan(θ)``.  The returned α uses the same sign
+    convention as :func:`trace_silicon_bragg_monochromator`.
+    """
+    theta = math.radians(float(theta_bragg_deg))
+    factor = float(asymmetry_factor)
+    if not math.isfinite(theta) or not 0.0 < theta < math.pi / 2.0:
+        raise ValueError("Угол Брэгга должен лежать в интервале (0°, 90°)")
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise ValueError("Коэффициент асимметрии b₁ должен быть положительным и конечным")
+    alpha = math.atan(((1.0 - factor) / (1.0 + factor)) * math.tan(theta))
+    alpha_deg = math.degrees(alpha)
+    if not math.isfinite(alpha_deg) or abs(alpha) >= theta:
+        raise ValueError("Не удалось получить физически допустимый угол асимметрии")
+    # Guard the inverse against implementation/precision mistakes.
+    recovered = asymmetry_factor_from_angle(math.degrees(theta), alpha_deg)
+    if not math.isclose(recovered, factor, rel_tol=2.0e-12, abs_tol=1.0e-14):
+        raise ArithmeticError("Нарушена обратимость преобразования α↔b₁")
+    return alpha_deg
+
+
 def _rotation_about_x(angle_rad: float) -> np.ndarray:
     c, s = math.cos(angle_rad), math.sin(angle_rad)
     return np.array(((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c)), dtype=float)

@@ -13,9 +13,9 @@ import sys
 from PyQt6.QtCore import QEventLoop, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QFileDialog,
     QFormLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-    QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QToolButton,
+    QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -26,7 +26,9 @@ from roc_mcs.diffraction_geometry.instrument_support_geometry import (
     minimum_omega_stage_top_clearance_mm, support_assembly_dimensions,
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
-    SILICON_ALLOWED_REFLECTIONS, format_silicon_hkl, trace_silicon_bragg_monochromator,
+    SILICON_ALLOWED_REFLECTIONS, asymmetry_angle_from_factor,
+    asymmetry_factor_from_angle, format_silicon_hkl, silicon_bragg_angles_deg,
+    trace_silicon_bragg_monochromator,
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_alignment_for_beam, detector_assembly_geometry
 from roc_mcs.diffraction_geometry.beam_envelope import (
@@ -37,7 +39,12 @@ from roc_mcs.diffraction_geometry.instrument_diffraction import calculate_instru
 from roc_mcs.theory.crystals import available_crystal_models, get_crystal_model
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
+from roc_mcs.gui.components.compact_mode_button import CompactModeButton
 from roc_mcs.gui.components.icon_provider import svg_icon
+from roc_mcs.gui.components.paste_aware_spinbox import (
+    PasteAwareDoubleSpinBox as QDoubleSpinBox,
+    PasteAwareIntSpinBox as QSpinBox,
+)
 from roc_mcs.gui.instrument_kinematics.workspace import InstrumentWorkspaceWidget
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
@@ -161,9 +168,15 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._beam_profile_dimension_labels: dict[str, QLabel] = {}
         self._diffraction_result_edit: QPlainTextEdit | None = None
         self._diffraction_calculate_button: QPushButton | None = None
+        self._recommendation_actions: dict[str, QToolButton] = {}
+        self._recommendation_values: dict[str, float] = {}
+        self._recommendation_action_host: QWidget | None = None
         self._last_diffraction_result: str | None = None
         self._calculating_diffraction = False
         self._sections: dict[str, CollapsibleSection] = {}
+        self._section_info_sections: list[CollapsibleSection] = []
+        self._mono_asymmetry_spin: QDoubleSpinBox | None = None
+        self._mono_asymmetry_mode_button: CompactModeButton | None = None
         self._updating_controls = False
         self._restoring_ui_preferences = False
         self._setting_auto_center = False
@@ -361,7 +374,9 @@ class InstrumentKinematicsWindow(QMainWindow):
                     form.addRow("", action_host)
             section.content_layout.addWidget(form_host)
             if title == "ОБРАЗЕЦ":
-                sample_note = QLabel(
+                self._attach_section_info(
+                    section,
+                    "Образец и базис крепления",
                     "Модель держателя: вертикальная пластина с полностью опёртой нижней гранью. "
                     "Правый базис крепления задан явно: кристаллографические +u, +v, +n "
                     "соответствуют локальным +Yₛ, +Zₛ, +Xₛ. Поэтому Xₛ — толщина, "
@@ -369,11 +384,7 @@ class InstrumentKinematicsWindow(QMainWindow):
                     "и поворот столика; подбираются только реальные вращения ψ и ω, а "
                     "поперечный ход s⊥ оценивается отдельно. Наклона держателя вокруг G "
                     "в механике этой установки нет.",
-                    section.body,
                 )
-                sample_note.setWordWrap(True)
-                sample_note.setObjectName("instrumentSampleCrystalMountNote")
-                section.content_layout.addWidget(sample_note)
             layout.addWidget(section)
 
         self._build_diffraction_sidebar(layout, body)
@@ -476,11 +487,28 @@ class InstrumentKinematicsWindow(QMainWindow):
         )
         mono_form.addRow("Метрика ячейки Si", self._mono_cell_source_combo)
 
+        asymmetry_modes = (
+            ("alpha", "α", "Задавать знаковый угол между поверхностью пластины и отражающими плоскостями (hkl)."),
+            ("b", "b₁", "Задавать положительный модуль коэффициента асимметрии для Mo Kα₁. Угол α пересчитывается по θB(Kα₁); b₂ для Kα₂ рассчитывается отдельно."),
+        )
+        self._mono_asymmetry_mode_button = CompactModeButton(
+            asymmetry_modes,
+            self.geometry_model.monochromator_asymmetry_mode,
+            mono_form_host,
+        )
+        self._mono_asymmetry_mode_button.modeChanged.connect(self._on_asymmetry_mode_changed)
+        self._mono_asymmetry_spin = QDoubleSpinBox(mono_form_host)
+        self._mono_asymmetry_spin.setObjectName("instrumentParameter_monochromator_asymmetry")
+        self._mono_asymmetry_spin.setKeyboardTracking(False)
+        self._mono_asymmetry_spin.setAccelerated(True)
+        self._mono_asymmetry_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._mono_asymmetry_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._mono_asymmetry_spin.setFixedWidth(112)
+        self._mono_asymmetry_spin.valueChanged.connect(self._on_asymmetry_editor_changed)
+        mono_form.addRow(self._mono_asymmetry_mode_button, self._mono_asymmetry_spin)
+        self._sync_asymmetry_editor(self.geometry_model)
+
         mono_specs = (
-            ("monochromator_asymmetry_deg", "Асимметрия α", -89.0, 89.0, 0.05, 3, "°",
-             "Знаковый угол между поверхностью пластины и отражающими плоскостями (hkl). "
-             "α=0° означает, что поверхность параллельна плоскостям. Для выбранного рефлекса "
-             "должно выполняться |α| < меньшего из двух углов Брэгга."),
             ("monochromator_roll_deg", "roll · азимут дисперсии Kα", -180.0, 180.0, 0.5, 2, "°",
              "Правосторонний поворот всего узла Si и условного источника вокруг линии выхода Kα₁ "
              "(LAB +X, через точку отражения Kα₁). При +90° дисперсия Kα₂ направлена по +Y, "
@@ -531,7 +559,9 @@ class InstrumentKinematicsWindow(QMainWindow):
             mono_form.addRow(label_widget, spin)
 
         mono_layout.addWidget(mono_form_host)
-        mono_note = QLabel(
+        self._attach_section_info(
+            monochromator,
+            "Модель асимметричного Si-монохроматора",
             "d(Si,hkl) и θB рассчитываются через xraylib (с явно выбранной метрикой ячейки); "
             "лучевые направления и пересечения строятся векторной геометрией. Mo-трубка не задаёт две фиксированные направления: "
             "обе линии испускаются из конечного фокального пятна, а кристалл Брэгга выбирает "
@@ -540,11 +570,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             "оценку входного конуса: они не подставляются автоматически как расходимость после Si, "
             "поскольку её ограничивает углово-спектральная acceptance/кривая качания кристалла. "
             "Динамическая отражательная способность, Darwin-ширина, поглощение и поляризация "
-            "здесь не рассчитываются.", monochromator.body
+            "здесь не рассчитываются.",
         )
-        mono_note.setWordWrap(True)
-        mono_note.setObjectName("instrumentMonochromatorNote")
-        mono_layout.addWidget(mono_note)
         monochromator.content_layout.addLayout(mono_layout)
         layout.addWidget(monochromator)
 
@@ -685,18 +712,16 @@ class InstrumentKinematicsWindow(QMainWindow):
         beam_layout.addWidget(self._beam_observed_dx_checkbox)
         beam_layout.addWidget(beam_form_host)
         self._update_beam_field_labels(self.geometry_model.beam_profile_reference)
-        beam_note = QLabel(
+        self._attach_section_info(
+            beam_section,
+            "Конечная огибающая пучка",
             "Огибающая строится как конечный фазовый объём: прямоугольное поперечное сечение "
             "× ограниченный диапазон направлений. Опорная плоскость сечения и угловой огибающей "
             "задаются явно. Показаны сечения в плоскости образца и, "
             "при включённом детекторе, на его активной плоскости; фактическое пересечение "
             "пучка с образцом выделяется отдельно. Это геометрическая модель, не расчёт "
             "отражательной способности, кривой Дарвина, поглощения или интенсивности.",
-            beam_section.body,
         )
-        beam_note.setWordWrap(True)
-        beam_note.setObjectName("instrumentBeamEnvelopeNote")
-        beam_layout.addWidget(beam_note)
         beam_section.content_layout.addLayout(beam_layout)
         layout.addWidget(beam_section)
 
@@ -790,17 +815,16 @@ class InstrumentKinematicsWindow(QMainWindow):
             detector_form.addRow(label_widget, spin)
 
         detector_layout.addWidget(detector_form_host)
-        detector_note = QLabel(
+        self._attach_section_info(
+            detector,
+            "Механика детектора AdvaPIX TPX3",
             "Выбрана старая механическая ревизия AdvaPIX TPX3: корпус 125×79×30.5 мм. "
             "Фиксированные параметры матрицы: 256×256 пикселей, шаг 55 мкм, активная область "
             "14.08×14.08 мм; конструктивные размеры корпуса и держателя не вынесены в панель. "
             "Регулируются только независимый угол, радиальное плечо, высота вертикального плеча, "
             "посадка нижней шкалы и предварительно оценённое заглубление окна. Кнопка совмещения "
-            "является одноразовой командой и не имеет переключаемого состояния.", detector.body
+            "является одноразовой командой и не имеет переключаемого состояния.",
         )
-        detector_note.setWordWrap(True)
-        detector_note.setObjectName("instrumentDetectorNote")
-        detector_layout.addWidget(detector_note)
         detector.content_layout.addLayout(detector_layout)
         layout.addWidget(detector)
 
@@ -842,6 +866,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             "проверка стороны отражения и замечания по достижимости."
         )
         diffraction_result.content_layout.addWidget(self._diffraction_result_edit)
+        self._build_recommendation_actions(diffraction_result.body)
         layout.addWidget(diffraction_result)
 
         self.diagnostics_label = QLabel("", body)
@@ -1041,16 +1066,15 @@ class InstrumentKinematicsWindow(QMainWindow):
             "Азимут выходного луча в поперечной плоскости YZ: η=0° направляет поперечную "
             "составляющую kf вдоль +Y, η=+90° — вдоль +Z.",
         )
-        crystal_note = QLabel(
+        crystal.content_layout.addWidget(form_host)
+        self._attach_section_info(
+            crystal,
+            "Кристаллографические параметры и отражение",
             "G=(hkl) — выбранный вектор обратной решётки; 2θ рассчитывается из закона Брэгга. "
             "Метрики a,b,c,α,β,γ из этой панели используются напрямую. Для метрической модели "
             "(например, α-кварца без атомной базы) расчёт не проверяет систематические погасания "
-            "и интенсивность рефлекса.", crystal.body
+            "и интенсивность рефлекса.",
         )
-        crystal_note.setWordWrap(True)
-        crystal_note.setObjectName("instrumentDiffractionCrystalNote")
-        crystal.content_layout.addWidget(form_host)
-        crystal.content_layout.addWidget(crystal_note)
         layout.addWidget(crystal)
 
         plate = CollapsibleSection("ПЛАСТИНА / СРЕЗ", expanded=True, parent=parent)
@@ -1138,7 +1162,10 @@ class InstrumentKinematicsWindow(QMainWindow):
             "diffraction_miscut_azimuth_deg", "Азимут miscut ψm", -180.0, 180.0,
             0.1, 2, "Азимут направления наклона miscut в повернутом базисе пластины.",
         )
-        plate_note = QLabel(
+        plate.content_layout.addWidget(plate_form_host)
+        self._attach_section_info(
+            plate,
+            "Пластина, срез и кристаллографический базис",
             "Размеры пластины задаются в блоке «Образец»: Xₛ = толщина, Yₛ = ширина, Zₛ = высота. "
             "[uvw] должно лежать в (hkl)s: h·u+k·v+l·w=0. Конечная толщина уже задана "
             "размером Xₛ и присутствует в геометрии образца. В rocking-симуляторе "
@@ -1146,12 +1173,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             "толщину тела; здесь интенсивность и её объёмный интеграл не рассчитываются. "
             "Поворот mount_roll_about_G намеренно не перенесён: в механике нет соответствующей "
             "оси/держателя, а основание должно сохранять полный контакт со столиком.",
-            plate.body,
         )
-        plate_note.setWordWrap(True)
-        plate_note.setObjectName("instrumentDiffractionPlateNote")
-        plate.content_layout.addWidget(plate_form_host)
-        plate.content_layout.addWidget(plate_note)
         self._diffraction_calculate_button = QPushButton(
             "Рассчитать ориентацию и показать плоскости", plate.body
         )
@@ -1193,6 +1215,251 @@ class InstrumentKinematicsWindow(QMainWindow):
         # as strict integers and must never receive them as 1.0, 2.0, etc.
         self._apply_parameter_change(key, value)
 
+    def _attach_section_info(self, section: CollapsibleSection, title: str, text: str) -> None:
+        """Install the shared 20px Info affordance without consuming body space."""
+        colors = theme_colors(self._theme)
+        icon = svg_icon(
+            ICON_DIR / "info_circle_icon.svg",
+            widget=section,
+            size=13,
+            color=colors["muted"],
+        )
+        section.set_info(title, text, icon=icon)
+        self._section_info_sections.append(section)
+
+    def _sync_asymmetry_editor(self, geometry: InstrumentGeometry) -> None:
+        """Show α or b₁ while retaining α as the serialized canonical variable."""
+        spin = self._mono_asymmetry_spin
+        mode_button = self._mono_asymmetry_mode_button
+        if spin is None:
+            return
+        mode = str(geometry.monochromator_asymmetry_mode)
+        if mode_button is not None and mode_button.mode != mode:
+            mode_button.set_mode(mode, emit=False)
+        spin.blockSignals(True)
+        try:
+            if mode == "alpha":
+                spin.setDecimals(6)
+                spin.setRange(-89.0, 89.0)
+                spin.setSingleStep(0.01)
+                spin.setSuffix("°")
+                spin.setValue(float(geometry.monochromator_asymmetry_deg))
+                spin.setEnabled(True)
+                spin.setToolTip(
+                    "Знаковый угол α между поверхностью среза и плоскостями Si(hkl). "
+                    "Должно выполняться |α| < θB(Kα₁). Эквивалентный b₁ рассчитывается автоматически."
+                )
+            elif mode == "b":
+                theta1_deg, _theta2_deg = silicon_bragg_angles_deg(
+                    geometry.monochromator_hkl,
+                    wavelength_source=geometry.monochromator_line_source,
+                    cell_source=geometry.monochromator_cell_source,
+                )
+                factor = asymmetry_factor_from_angle(
+                    theta1_deg, float(geometry.monochromator_asymmetry_deg)
+                )
+                spin.setDecimals(7)
+                spin.setRange(0.0000001, 1000.0)
+                spin.setSingleStep(0.001)
+                spin.setSuffix("")
+                spin.setValue(float(factor))
+                spin.setEnabled(True)
+                spin.setToolTip(
+                    "Положительный модуль b₁ для Mo Kα₁: "
+                    "b₁=sin(θB₁−α)/sin(θB₁+α). Угол α автоматически восстанавливается "
+                    "из текущего θB(Kα₁); b₂ для Kα₂ не приравнивается к b₁, а вычисляется отдельно."
+                )
+            else:
+                raise ValueError(f"Неизвестный режим асимметрии: {mode}")
+        except Exception as exc:
+            # Keep the application usable without xraylib when the monochromator
+            # is disabled. A saved b-mode cannot be edited until Bragg data load.
+            spin.setEnabled(False)
+            spin.setToolTip(f"Невозможно вычислить текущий b₁: {exc}")
+            if mode_button is not None:
+                mode_button.setToolTip(f"Режим b₁ недоступен: {exc}")
+        finally:
+            spin.blockSignals(False)
+
+    def _on_asymmetry_mode_changed(self, mode: str) -> None:
+        if self._updating_controls:
+            return
+        if mode == "b":
+            try:
+                theta1_deg, _ = silicon_bragg_angles_deg(
+                    self.geometry_model.monochromator_hkl,
+                    wavelength_source=self.geometry_model.monochromator_line_source,
+                    cell_source=self.geometry_model.monochromator_cell_source,
+                )
+                asymmetry_factor_from_angle(
+                    theta1_deg, self.geometry_model.monochromator_asymmetry_deg
+                )
+            except Exception as exc:
+                if self._mono_asymmetry_mode_button is not None:
+                    self._mono_asymmetry_mode_button.set_mode(
+                        self.geometry_model.monochromator_asymmetry_mode, emit=False
+                    )
+                self.status_label.setText("Режим b₁ недоступен")
+                self.status_label.setToolTip(str(exc))
+                return
+        self._apply_parameter_change("monochromator_asymmetry_mode", mode)
+        self._sync_asymmetry_editor(self.geometry_model)
+
+    def _on_asymmetry_editor_changed(self, value: float) -> None:
+        if self._updating_controls or self._mono_asymmetry_spin is None:
+            return
+        mode = self.geometry_model.monochromator_asymmetry_mode
+        try:
+            if mode == "alpha":
+                alpha_deg = float(value)
+            else:
+                theta1_deg, _ = silicon_bragg_angles_deg(
+                    self.geometry_model.monochromator_hkl,
+                    wavelength_source=self.geometry_model.monochromator_line_source,
+                    cell_source=self.geometry_model.monochromator_cell_source,
+                )
+                alpha_deg = asymmetry_angle_from_factor(theta1_deg, float(value))
+            if not self._apply_parameter_change("monochromator_asymmetry_deg", alpha_deg):
+                self._sync_asymmetry_editor(self.geometry_model)
+        except Exception as exc:
+            self._sync_asymmetry_editor(self.geometry_model)
+            self.status_label.setText("Значение асимметрии отклонено")
+            self.status_label.setToolTip(str(exc))
+
+    def _build_recommendation_actions(self, parent: QWidget) -> None:
+        """Create compact, individually applicable controls for computed targets."""
+        host = QWidget(parent)
+        host.setObjectName("instrumentRecommendationActions")
+        row = QHBoxLayout(host)
+        row.setContentsMargins(2, 0, 2, 0)
+        row.setSpacing(2)
+        label = QLabel("Применить:", host)
+        label.setObjectName("instrumentRecommendationActionsLabel")
+        row.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
+        definitions = (
+            ("psi_deg", "ψ", "Применить рекомендованный моторный угол ψ", "Применить целевой поворот вокруг оси ψ."),
+            ("omega_deg", "ω", "Применить рекомендованный моторный угол ω", "Применить целевой поворот внешней ступени ω."),
+            ("carrier_transverse_offset_mm", "s⊥", "Применить рекомендованный поперечный ход s⊥", "Применить рассчитанное поперечное положение носителя образца."),
+            ("detector_angle_deg", "γD", "Применить рекомендованный угол детектора γD", "Применить рассчитанный независимый поворот детекторной ступени."),
+            ("detector_vertical_offset_mm", "ΔZ", "Применить рекомендованную высоту матрицы ΔZ", "Применить рассчитанное вертикальное смещение центра активной матрицы."),
+        )
+        for key, symbol, accessible, tooltip in definitions:
+            button = QToolButton(host)
+            button.setObjectName(f"instrumentApplyRecommendation_{key}")
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            button.setAutoRaise(True)
+            button.setFixedHeight(23)
+            button.setIconSize(QSize(12, 12))
+            button.setText(symbol)
+            button.setToolTip(f"{accessible}. {tooltip}")
+            button.setAccessibleName(accessible)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            button.clicked.connect(
+                lambda checked=False, parameter=key: self._apply_recommended_parameter(parameter)
+            )
+            button.setEnabled(False)
+            self._recommendation_actions[key] = button
+            row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addStretch(1)
+        self._recommendation_action_host = host
+        host.setVisible(False)
+        parent.layout().addWidget(host)
+
+    def _clear_recommendation_actions(self) -> None:
+        self._recommendation_values.clear()
+        for button in self._recommendation_actions.values():
+            button.setEnabled(False)
+            button.setToolTip(button.accessibleName() + ". Рекомендация отсутствует или устарела.")
+        if self._recommendation_action_host is not None:
+            self._recommendation_action_host.setVisible(False)
+
+    def _sync_recommendation_actions(self, result) -> None:
+        """Publish only reachable recommendations that fit the actual editors."""
+        self._clear_recommendation_actions()
+        values: dict[str, float] = {}
+
+        def add_if_editable(key: str, candidate_value) -> None:
+            """Expose only finite targets that the actual editor can represent."""
+            control = self._controls.get(key)
+            if control is None or candidate_value is None:
+                return
+            try:
+                value = float(candidate_value)
+            except (TypeError, ValueError, OverflowError):
+                return
+            if math.isfinite(value) and control.minimum() <= value <= control.maximum():
+                values[key] = value
+
+        orientation_ok = bool(
+            result.motor_solution.orientation_reachable and result.surface_path.compatible
+        )
+        if orientation_ok:
+            add_if_editable("psi_deg", result.target_psi_deg)
+            add_if_editable("omega_deg", result.target_omega_deg)
+        if result.target_transverse_offset_mm is not None and result.centering.success:
+            add_if_editable("carrier_transverse_offset_mm", result.target_transverse_offset_mm)
+
+        beam = result.diffracted_beam
+        if beam is not None and self.geometry_model.detector_enabled:
+            target = beam.detector_target
+            if (
+                target.reachable
+                and target.within_vertical_editor_range
+                and target.detector_angle_deg is not None
+                and target.detector_vertical_offset_mm is not None
+            ):
+                angle = float(target.detector_angle_deg)
+                vertical = float(target.detector_vertical_offset_mm)
+                add_if_editable("detector_angle_deg", angle)
+                add_if_editable("detector_vertical_offset_mm", vertical)
+
+        self._recommendation_values = values
+        any_available = False
+        for key, button in self._recommendation_actions.items():
+            value = values.get(key)
+            available = value is not None and key in self._controls
+            button.setEnabled(bool(available))
+            if available:
+                control = self._controls[key]
+                any_available = True
+                button.setToolTip(
+                    f"Применить {button.text()} = {value:+.6f}. "
+                    f"Текущее поле отобразит значение с точностью {control.decimals()} знаков. "
+                    "После применения новый расчёт потребуется выполнить повторно."
+                )
+            else:
+                button.setToolTip(
+                    f"{button.accessibleName()}: недостижимо, вне диапазона редактора "
+                    "или недоступно для текущей конфигурации."
+                )
+        if self._recommendation_action_host is not None:
+            self._recommendation_action_host.setVisible(any_available)
+
+    def _apply_recommended_parameter(self, key: str) -> None:
+        recommendation = self._recommendation_values.get(key)
+        control = self._controls.get(key)
+        if recommendation is None or control is None:
+            return
+        value = float(recommendation)
+        if not math.isfinite(value) or value < control.minimum() or value > control.maximum():
+            self.status_label.setText("Рекомендация не применена: значение вне диапазона поля")
+            self.status_label.setToolTip(f"{key}={value!r} не входит в диапазон редактора")
+            return
+        previous_block_state = control.blockSignals(True)
+        try:
+            control.setValue(value)
+            rounded_value = float(control.value())
+        finally:
+            control.blockSignals(previous_block_state)
+        if not self._apply_parameter_change(key, rounded_value):
+            self._sync_parameter_controls(self.geometry_model)
+            return
+        self.status_label.setText(f"Рекомендация {key} применена: {rounded_value:.{control.decimals()}f}")
+        self.status_label.setToolTip(
+            "Применено только выбранное поле. Другие моторы не изменены; "
+            "расчёт рекомендаций помечен устаревшим и требует повторного запуска."
+        )
+
     def _on_monochromator_parameter_changed(self, key: str, value) -> None:
         self._apply_parameter_change(key, value)
 
@@ -1223,6 +1490,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             self.status_label.setToolTip(str(exc))
 
     def _mark_diffraction_result_stale(self, reason: str) -> None:
+        self._clear_recommendation_actions()
         if self._last_diffraction_result is None or self._diffraction_result_edit is None:
             return
         self._diffraction_result_edit.setPlainText(
@@ -1353,6 +1621,7 @@ class InstrumentKinematicsWindow(QMainWindow):
                 )
             self._last_diffraction_result = text
             result_edit.setPlainText(text)
+            self._sync_recommendation_actions(result)
             if result.motor_solution.orientation_reachable and result.surface_path.compatible:
                 self.status_label.setText("Решение по геометрии рефлекса найдено; моторы не перемещались")
                 self.status_label.setToolTip(result.note or "Целевые значения показаны как рекомендация.")
@@ -1360,6 +1629,8 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self.status_label.setText("Расчёт выполнен с предупреждением; проверьте блок результата")
                 self.status_label.setToolTip(result.note or result.surface_path.message)
         except Exception as exc:
+            self._clear_recommendation_actions()
+            self._last_diffraction_result = None
             result_edit.setPlainText(
                 "РАСЧЁТ НЕ ВЫПОЛНЕН — параметры и геометрия не изменены.\n" + str(exc)
             )
@@ -1412,6 +1683,11 @@ class InstrumentKinematicsWindow(QMainWindow):
             return False
 
         self.geometry_model = candidate
+        if key in {
+            "monochromator_hkl", "monochromator_line_source", "monochromator_cell_source",
+            "monochromator_asymmetry_deg", "monochromator_asymmetry_mode",
+        }:
+            self._sync_asymmetry_editor(candidate)
         if not self._calculating_diffraction:
             self._mark_diffraction_result_stale(f"изменён параметр {key}")
         self.status_label.setText("Обновление четырёх видов…")
@@ -1634,6 +1910,7 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._detector_enabled_checkbox.blockSignals(True)
                 self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
                 self._detector_enabled_checkbox.blockSignals(False)
+            self._sync_asymmetry_editor(geometry)
         finally:
             self._updating_controls = False
 
@@ -2044,6 +2321,21 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._apply_styles()
 
             colors = theme_colors(requested)
+            for section in self._section_info_sections:
+                section.set_info_icon(svg_icon(
+                    ICON_DIR / "info_circle_icon.svg",
+                    widget=section.info_button,
+                    size=13,
+                    color=colors["muted"],
+                ))
+            apply_icon_path = ICON_DIR / "apply_recommendation.svg"
+            for action_button in self._recommendation_actions.values():
+                action_button.setIcon(svg_icon(
+                    apply_icon_path,
+                    widget=action_button,
+                    size=12,
+                    color=colors["muted"],
+                ))
             icon_name = "theme_moon.svg" if requested == "light" else "theme_sun.svg"
             self.theme_button.setIcon(
                 svg_icon(ICON_DIR / icon_name, color=colors["text"], widget=self.theme_button)
@@ -2124,6 +2416,31 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"border-radius:3px;padding:2px;}}"
             f"QToolButton#instrumentKinematicsThemeToggle:hover{{"
             f"background:{colors['hover']};border-color:{colors['highlight']};}}"
+            f"QToolButton#collapsibleSectionInfoButton{{background:transparent;"
+            f"border:1px solid transparent;border-radius:3px;padding:0;}}"
+            f"QToolButton#collapsibleSectionInfoButton:hover{{background:{colors['hover']};"
+            f"border-color:{colors['border']};}}"
+            f"QToolButton#compactScientificModeButton{{color:{colors['muted']};"
+            f"background:{colors['base']};border:1px solid {colors['border']};"
+            f"border-radius:3px;padding:1px 4px;font-size:10px;font-weight:600;}}"
+            f"QToolButton#compactScientificModeButton:hover{{color:{colors['text']};"
+            f"border-color:{colors['highlight']};background:{colors['hover']};}}"
+            f"QToolButton#compactScientificModeButton:focus{{border-color:{colors['highlight']};}}"
+            f"QMenu#compactScientificModeMenu{{background:{colors['base']};"
+            f"color:{colors['text']};border:1px solid {colors['border']};}}"
+            f"QWidget#instrumentRecommendationActions{{background:transparent;}}"
+            f"QLabel#instrumentRecommendationActionsLabel{{color:{colors['muted']};"
+            f"font-size:9px;padding-right:2px;}}"
+            f"QToolButton[instrumentApplyRecommendation='true']{{color:{colors['text']};"
+            f"background:transparent;border:1px solid {colors['border']};border-radius:3px;"
+            f"padding:0 3px;font-size:9px;}}"
+            f"QWidget#instrumentRecommendationActions QToolButton{{color:{colors['text']};"
+            f"background:transparent;border:1px solid {colors['border']};border-radius:3px;"
+            f"padding:0 3px;font-size:9px;}}"
+            f"QWidget#instrumentRecommendationActions QToolButton:enabled:hover{{"
+            f"background:{colors['hover']};border-color:{colors['highlight']};}}"
+            f"QWidget#instrumentRecommendationActions QToolButton:disabled{{"
+            f"color:{colors['muted']};border-color:transparent;}}"
             f"QSplitter::handle{{background:{colors['border']};}}"
             f"QSplitter::handle:hover{{background:{colors['highlight']};}}"
         )

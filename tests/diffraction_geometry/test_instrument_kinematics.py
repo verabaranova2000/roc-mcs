@@ -341,6 +341,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "beam_profile_reference", "beam_divergence_reference",
         "monochromator_focus_short_mm", "monochromator_focus_long_mm",
         "monochromator_focus_azimuth_deg", "beam_observed_detector_dx_enabled",
+        "monochromator_asymmetry_mode",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
@@ -381,3 +382,17 @@ def test_finite_beam_parameters_reject_out_of_domain_values(parameters):
     geometry = InstrumentGeometry(**parameters)
     with pytest.raises(ValueError):
         geometry.validate()
+
+
+def test_asymmetry_edit_mode_is_backward_compatible_and_validated():
+    from dataclasses import asdict
+
+    legacy = asdict(InstrumentGeometry())
+    legacy.pop("monochromator_asymmetry_mode")
+    loaded = InstrumentGeometry(**legacy)
+    assert loaded.monochromator_asymmetry_mode == "alpha"
+    loaded.monochromator_asymmetry_mode = "b"
+    loaded.validate()
+    loaded.monochromator_asymmetry_mode = "unknown"
+    with pytest.raises(ValueError, match="monochromator_asymmetry_mode"):
+        loaded.validate()

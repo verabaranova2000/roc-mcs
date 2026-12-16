@@ -210,6 +210,10 @@ class InstrumentGeometry:
     monochromator_focus_azimuth_deg: float = 0.0
     # Observed Kα line separation is optional validation data, never a fit input.
     beam_observed_detector_dx_enabled: bool = False
+    # UI edit mode for the equivalent Si monochromator asymmetry variables.
+    # α remains the canonical serialized physical parameter; b₁ is derived from
+    # α and current Kα₁ Bragg angle. Default keeps legacy configs unchanged.
+    monochromator_asymmetry_mode: str = "alpha"
 
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
@@ -269,6 +273,8 @@ class InstrumentGeometry:
             raise ValueError("diffraction_enabled должен быть логическим значением")
         if not isinstance(self.beam_observed_detector_dx_enabled, bool):
             raise ValueError("beam_observed_detector_dx_enabled должен быть логическим значением")
+        if self.monochromator_asymmetry_mode not in {"alpha", "b"}:
+            raise ValueError("monochromator_asymmetry_mode должен быть 'alpha' или 'b'")
         if self.beam_profile_reference not in {"before_si", "sample_plane"}:
             raise ValueError("beam_profile_reference должен быть 'before_si' или 'sample_plane'")
         if self.beam_divergence_reference not in {"before_si", "after_si"}:

@@ -71,9 +71,12 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     MO_K_ALPHA2_ANGSTROM,
     SI_LATTICE_PARAMETER_ANGSTROM,
     SILICON_ALLOWED_REFLECTIONS,
+    asymmetry_angle_from_factor,
+    asymmetry_factor_from_angle,
     bragg_angle_rad,
     format_silicon_hkl,
     parse_silicon_hkl,
+    silicon_bragg_angles_deg,
     silicon_d_spacing_angstrom,
     trace_silicon_bragg_monochromator,
 )
@@ -703,3 +706,52 @@ def test_sample_plane_phase_space_sampler_uses_the_same_common_incident_profile_
     assert first.half_width_mm == pytest.approx(second.half_width_mm)
     assert first.half_height_mm == pytest.approx(second.half_height_mm)
     assert first.origins.shape == second.origins.shape
+
+
+def test_configured_si440_geometry_predicts_full_kalpha_split_including_reflection_origin_shift():
+    # These are the nominal values from instrument_kinematics_nominal_11_30.json.
+    # The source-to-crystal distance and asymmetric cut cause the two lines to
+    # reflect at different points; a common-origin angle-only projection is
+    # not the configured instrument geometry.
+    trace = _trace(
+        beam_point=(0.0, 0.0, 5.0),
+        hkl="440",
+        asymmetry_deg=20.713,
+        roll_deg=90.0,
+        source_to_crystal_mm=80.0,
+        crystal_to_sample_mm=250.0,
+        crystal_length_mm=36.0,
+        crystal_thickness_mm=3.0,
+        crystal_width_mm=21.0,
+    )
+    assert trace.theta_kalpha1_deg == pytest.approx(21.6789725261, abs=1e-8)
+    assert trace.theta_kalpha2_deg == pytest.approx(21.8164366847, abs=1e-8)
+    assert trace.exit_separation_arcsec == pytest.approx(-494.8709712, abs=1e-6)
+    assert trace.asymmetry_factor_magnitude == pytest.approx(0.0250053833, abs=1e-10)
+    assert trace.asymmetry_factor_kalpha2_magnitude == pytest.approx(0.0284886073, abs=1e-10)
+    assert trace.surface_offset_kalpha2_mm == pytest.approx(-9.9668627282, abs=1e-8)
+    assert trace.sample_plane_separation_mm == pytest.approx((0.0, 7.33711039, 0.0), abs=1e-7)
+
+
+def test_asymmetry_alpha_and_b1_conversion_is_exactly_reversible_for_si440():
+    theta1, theta2 = silicon_bragg_angles_deg("440")
+    assert theta1 == pytest.approx(21.6789725261, abs=1e-8)
+    assert theta2 == pytest.approx(21.8164366847, abs=1e-8)
+    b1 = asymmetry_factor_from_angle(theta1, 20.7130)
+    assert b1 == pytest.approx(0.0250053833, abs=2e-10)
+    recovered = asymmetry_angle_from_factor(theta1, b1)
+    assert recovered == pytest.approx(20.7130, abs=1e-11)
+    assert asymmetry_angle_from_factor(theta1, 1.0) == pytest.approx(0.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("theta,alpha", [(15.14, 0.0), (21.68, 20.71), (37.5, -12.4), (63.0, 40.0)])
+def test_asymmetry_conversion_round_trip_for_positive_and_negative_alpha(theta, alpha):
+    b = asymmetry_factor_from_angle(theta, alpha)
+    assert asymmetry_angle_from_factor(theta, b) == pytest.approx(alpha, abs=1e-11)
+
+
+def test_asymmetry_conversion_rejects_nonphysical_inputs():
+    with pytest.raises(ValueError):
+        asymmetry_factor_from_angle(20.0, 20.0)
+    with pytest.raises(ValueError):
+        asymmetry_angle_from_factor(20.0, 0.0)
