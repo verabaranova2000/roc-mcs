@@ -190,6 +190,9 @@ class InstrumentGeometry:
     diffraction_in_plane_rotation_deg: float = 0.0
     diffraction_miscut_angle_deg: float = 0.0
     diffraction_miscut_azimuth_deg: float = 0.0
+    # Laue transmission is the experiment mode documented for the current
+    # quartz plate.  Appended for backward-compatible JSON/positional loading.
+    diffraction_geometry_mode: str = "laue_transmission"
 
     def __post_init__(self) -> None:
         """Normalize legacy detector-construction fields to the confirmed TPX3 model.
@@ -249,6 +252,10 @@ class InstrumentGeometry:
             raise ValueError("diffraction_enabled должен быть логическим значением")
         if not isinstance(self.diffraction_material_id, str) or not self.diffraction_material_id.strip():
             raise ValueError("diffraction_material_id должен быть непустым идентификатором модели")
+        if self.diffraction_geometry_mode not in {"laue_transmission", "bragg_reflection"}:
+            raise ValueError(
+                "diffraction_geometry_mode должен быть 'laue_transmission' или 'bragg_reflection'"
+            )
         diffraction_indices = (
             "diffraction_h", "diffraction_k", "diffraction_l",
             "diffraction_surface_h", "diffraction_surface_k", "diffraction_surface_l",
@@ -369,8 +376,27 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
 
     if not isinstance(data, dict):
         raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
-    geometry = InstrumentGeometry(**data)
+    payload = dict(data)
     notices: list[str] = []
+    # Before the explicit Laue/Bragg selector existed, the diffraction-path
+    # check was hard-wired to same-side Bragg reflection.  Preserve that
+    # behaviour when loading a saved diffraction configuration which has no
+    # mode key; fresh InstrumentGeometry instances use the new Laue default.
+    legacy_diffraction_config = (
+        "diffraction_geometry_mode" not in payload
+        and any(key in payload for key in (
+            "diffraction_h", "diffraction_k", "diffraction_l",
+            "diffraction_surface_h", "diffraction_uvw_u",
+        ))
+    )
+    if legacy_diffraction_config:
+        payload["diffraction_geometry_mode"] = "bragg_reflection"
+        notices.append(
+            "Для старой конфигурации дифракции сохранён прежний режим Брэгга: "
+            "раньше выбор Лауэ/Брэгга отсутствовал. Для проходного эксперимента "
+            "переключите «Геометрия эксперимента» на «Лауэ · прохождение»."
+        )
+    geometry = InstrumentGeometry(**payload)
     minimum = recommended_omega_stage_top_clearance_mm(geometry)
     if geometry.omega_stage_top_clearance_mm < minimum - 1.0e-9:
         old_value = float(geometry.omega_stage_top_clearance_mm)

@@ -19,7 +19,13 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
 from roc_mcs.diffraction_geometry.beam_envelope import BeamEnvelope, build_beam_envelope
-from roc_mcs.diffraction_geometry.instrument_diffraction import reflection_plane_sections
+from roc_mcs.diffraction_geometry.instrument_diffraction import (
+    current_reflection_exit_direction, reflection_plane_sections,
+)
+from roc_mcs.diffraction_geometry.diffracted_beam import (
+    build_diffracted_beam_geometry, configured_incident_bundle,
+    configured_incident_rays,
+)
 
 # Geometry semantics use per-theme colors in _PLOT_THEMES below.
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
@@ -40,6 +46,8 @@ _PLOT_THEMES = {
         "detector_window": "#12465a", "detector_glass": "#79bfd0",
         "detector_metal": "#7d8a93", "detector_scale": "#8c9aa3",
         "diffraction_plane": "#d97706",
+        "diffracted_beam": "#0f9f92", "diffracted_volume": "#e58a2b",
+        "diffracted_detector": "#0f9f92",
     },
     "dark": {
         "canvas": "#11151b", "text": "#d8e0ec", "muted": "#9eafc3",
@@ -53,6 +61,8 @@ _PLOT_THEMES = {
         "detector_window": "#081d29", "detector_glass": "#58a9c4",
         "detector_metal": "#a5b5c2", "detector_scale": "#63788b",
         "diffraction_plane": "#f5c15d",
+        "diffracted_beam": "#54d4c2", "diffracted_volume": "#f0a04b",
+        "diffracted_detector": "#54d4c2",
     },
 }
 
@@ -112,6 +122,55 @@ def _current_diffraction_sections(g: InstrumentGeometry):
         return None
     try:
         return reflection_plane_sections(g)
+    except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
+        return None
+
+
+def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
+                              beam_envelope: BeamEnvelope | None = None):
+    """Best-effort current-pose Ewald beam; never draw a target-pose fiction."""
+    if not bool(getattr(g, "diffraction_enabled", False)):
+        return None
+    try:
+        exit_direction = current_reflection_exit_direction(g)
+        if exit_direction is None:
+            return None
+        profile = None
+        if monochromator_trace is not None:
+            branch_index = 0 if abs(
+                float(monochromator_trace.wavelength_kalpha1_angstrom)
+                - float(g.diffraction_wavelength_A)
+            ) <= abs(
+                float(monochromator_trace.wavelength_kalpha2_angstrom)
+                - float(g.diffraction_wavelength_A)
+            ) else 1
+            if beam_envelope is not None:
+                selected = beam_envelope.branches[branch_index]
+                profile = (selected.sample_plane_polygon
+                           if len(selected.sample_plane_polygon) >= 3 else None)
+            if branch_index == 0:
+                incident_direction = monochromator_trace.exit_direction_kalpha1
+                incident_origin = monochromator_trace.reflection_point_kalpha1
+            else:
+                incident_direction = monochromator_trace.exit_direction_kalpha2
+                incident_origin = monochromator_trace.reflection_point_kalpha2
+        else:
+            profile, incident_direction, incident_origin = configured_incident_bundle(
+                g, float(g.diffraction_wavelength_A)
+            )
+        incident_rays = configured_incident_rays(g, float(g.diffraction_wavelength_A))
+        detector_pose = (
+            (float(g.detector_angle_deg), float(g.detector_vertical_offset_mm))
+            if g.detector_enabled else None
+        )
+        return build_diffracted_beam_geometry(
+            g, exit_direction,
+            incident_profile_polygon_lab_mm=profile,
+            incident_direction_lab=incident_direction,
+            incident_ray_origin_lab_mm=incident_origin,
+            incident_rays=incident_rays,
+            detector_pose_deg=detector_pose,
+        )
     except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
         return None
 
@@ -1050,7 +1109,7 @@ def _draw_detector_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 def _draw_mechanical_solid_mesh_3d(
     ax, g: InstrumentGeometry, table: np.ndarray, specimen: np.ndarray, *,
     detector=None, envelope: BeamEnvelope | None = None,
-    diffraction_planes=(), style=None,
+    diffraction_planes=(), diffracted_beam=None, style=None,
 ) -> None:
     """Render all principal opaque instrument solids in one depth-sorted mesh.
 
@@ -1177,6 +1236,18 @@ def _draw_mechanical_solid_mesh_3d(
             for sy in (-1, 1) for sz in (-1, 1)
         ], dtype=float)
 
+    if diffracted_beam is not None:
+        for face in diffracted_beam.illuminated_faces_lab_mm:
+            add_face(face, style["diffracted_volume"], 0.34, 0.35,
+                     style["diffracted_volume"])
+        for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
+            add_face(face, style["diffracted_beam"], 0.13, 0.30,
+                     style["diffracted_beam"])
+        if len(diffracted_beam.detector_active_intersection_lab_mm) >= 3:
+            add_face(diffracted_beam.detector_active_intersection_lab_mm,
+                     style["diffracted_detector"], 0.42, 0.8,
+                     style["diffracted_detector"])
+
     # The incidence patch is a surface decal. A 0.05 mm graphics-only normal
     # offset prevents z-fighting with the specimen face; model coordinates and
     # ray intersections remain unchanged. All faces are sorted in this mesh.
@@ -1194,6 +1265,21 @@ def _draw_mechanical_solid_mesh_3d(
         )
         collection.set_zorder(4.0)
         ax.add_collection3d(collection)
+    if diffracted_beam is not None:
+        for polygon in (diffracted_beam.outgoing_source_polygon_lab_mm,
+                        diffracted_beam.outgoing_detector_polygon_lab_mm,
+                        diffracted_beam.detector_active_intersection_lab_mm):
+            if len(polygon) >= 3:
+                closed = np.vstack((polygon, polygon[:1]))
+                ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
+                        color=style["diffracted_beam"], linewidth=1.05,
+                        alpha=0.96, zorder=20)
+        for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
+            closed = np.vstack((face, face[:1]))
+            ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
+                    color=style["diffracted_beam"], linewidth=0.65,
+                    alpha=0.70, zorder=18)
+
     if len(screw_points):
         ax.scatter(screw_points[:, 0], screw_points[:, 1], screw_points[:, 2],
                    s=8, c=style["detector_metal"], edgecolors=style["text"],
@@ -1492,9 +1578,11 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     diffraction_polygons = (
         diffraction_sections.polygons_lab_mm if diffraction_sections is not None else ()
     )
+    diffracted_beam = _current_diffracted_beam(g, monochromator_trace, beam_envelope)
     _draw_mechanical_solid_mesh_3d(
         ax, g, table, specimen, detector=detector_data,
-        envelope=beam_envelope, diffraction_planes=diffraction_polygons, style=style,
+        envelope=beam_envelope, diffraction_planes=diffraction_polygons,
+        diffracted_beam=diffracted_beam, style=style,
     )
     # Draw lattice cuts as a dedicated overlay after the mechanical depth mesh.
     # This avoids mplot3d hiding internal planes while sorting the full assembly.
@@ -1514,9 +1602,17 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     detector_data = _detector_geometry(g)
     detector_points = (detector_data.extent_points if detector_data is not None
                        else np.empty((0, 3), dtype=float))
+    diffraction_beam_points = (
+        np.vstack((diffracted_beam.illuminated_vertices_lab_mm,
+                   diffracted_beam.outgoing_source_polygon_lab_mm,
+                   diffracted_beam.outgoing_detector_polygon_lab_mm,
+                   diffracted_beam.detector_active_intersection_lab_mm))
+        if diffracted_beam is not None else np.empty((0, 3), dtype=float)
+    )
     all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus,
                          transverse_axis, transverse_zero.reshape(1, 3),
-                         beam_points, beam_point, optical_points, detector_points))
+                         beam_points, beam_point, optical_points, detector_points,
+                         diffraction_beam_points))
     lo = all_pts.min(axis=0)
     hi = all_pts.max(axis=0)
     # Include the housing and a restrained viewing margin.

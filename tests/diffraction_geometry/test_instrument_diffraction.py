@@ -173,3 +173,34 @@ def test_legacy_config_without_diffraction_keys_migrates_to_disabled_defaults():
     assert (migrated.diffraction_h, migrated.diffraction_k, migrated.diffraction_l) == (1, 0, 1)
     assert migrated.diffraction_material_id == "alpha_quartz_metric"
     assert isinstance(notices, tuple)
+
+
+def test_quartz_110_cut_laues_003_recovers_experimental_psi_offset():
+    """The sketch is represented directly by c=[001] and a +17.56° in-plane twist."""
+    geometry = InstrumentGeometry(
+        diffraction_h=0, diffraction_k=0, diffraction_l=3,
+        diffraction_surface_h=1, diffraction_surface_k=1, diffraction_surface_l=0,
+        diffraction_uvw_u=0, diffraction_uvw_v=0, diffraction_uvw_w=1,
+        diffraction_in_plane_rotation_deg=17.56,
+        diffraction_wavelength_A=0.7093,
+        diffraction_geometry_mode="laue_transmission",
+    )
+    result = calculate_instrument_reflection(geometry)
+
+    assert result.geometry.d_A == pytest.approx(1.8015666667, abs=1.0e-9)
+    assert result.geometry.theta_bragg_deg == pytest.approx(11.3531920839, abs=1.0e-8)
+    assert result.target_psi_deg == pytest.approx(17.56, abs=1.0e-8)
+    assert result.target_omega_deg == pytest.approx(11.3531920839, abs=1.0e-8)
+    assert result.surface_path.mode == "transmission"
+    assert result.surface_path.compatible
+    assert result.surface_path.incident_normal_cosine < 0.0
+    assert result.surface_path.exit_normal_cosine < 0.0
+
+
+def test_legacy_diffraction_configuration_without_mode_keeps_bragg_semantics():
+    legacy = asdict(InstrumentGeometry())
+    legacy.pop("diffraction_geometry_mode")
+    migrated, notices = geometry_from_mapping(legacy)
+
+    assert migrated.diffraction_geometry_mode == "bragg_reflection"
+    assert any("старой конфигурации дифракции" in item for item in notices)

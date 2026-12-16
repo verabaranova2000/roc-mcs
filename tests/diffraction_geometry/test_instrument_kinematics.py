@@ -337,6 +337,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "diffraction_surface_l", "diffraction_uvw_u", "diffraction_uvw_v",
         "diffraction_uvw_w", "diffraction_in_plane_rotation_deg",
         "diffraction_miscut_angle_deg", "diffraction_miscut_azimuth_deg",
+        "diffraction_geometry_mode",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

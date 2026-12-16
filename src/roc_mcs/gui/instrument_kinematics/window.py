@@ -152,6 +152,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._controls: dict[str, QDoubleSpinBox] = {}
         self._diffraction_controls: dict[str, QDoubleSpinBox | QSpinBox] = {}
         self._diffraction_material_combo: QComboBox | None = None
+        self._diffraction_mode_combo: QComboBox | None = None
         self._diffraction_result_edit: QPlainTextEdit | None = None
         self._diffraction_calculate_button: QPushButton | None = None
         self._last_diffraction_result: str | None = None
@@ -799,6 +800,26 @@ class InstrumentKinematicsWindow(QMainWindow):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
+        self._diffraction_mode_combo = QComboBox(form_host)
+        self._diffraction_mode_combo.setObjectName("instrumentDiffractionGeometryMode")
+        self._diffraction_mode_combo.addItem("Лауэ · прохождение через пластину", "laue_transmission")
+        self._diffraction_mode_combo.addItem("Брэгг · отражение от входной стороны", "bragg_reflection")
+        mode_index = self._diffraction_mode_combo.findData(
+            self.geometry_model.diffraction_geometry_mode
+        )
+        self._diffraction_mode_combo.setCurrentIndex(max(mode_index, 0))
+        self._diffraction_mode_combo.setToolTip(
+            "Лауэ: падающий и дифрагированный лучи проходят через противоположные стороны "
+            "пластины. Брэгг: выход через ту же сторону, с которой вошёл луч. Это меняет "
+            "проверку физического пути, но не закон Брэгга и не моторные оси."
+        )
+        self._diffraction_mode_combo.currentIndexChanged.connect(
+            lambda _index: self._apply_parameter_change(
+                "diffraction_geometry_mode", self._diffraction_mode_combo.currentData()
+            )
+        )
+        form.addRow("Геометрия эксперимента", self._diffraction_mode_combo)
+
         self._diffraction_material_combo = QComboBox(form_host)
         self._diffraction_material_combo.setObjectName("instrumentDiffractionMaterial")
         self._diffraction_material_combo.setMinimumWidth(185)
@@ -1056,8 +1077,9 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._diffraction_calculate_button.setObjectName("instrumentCalculateDiffractionButton")
         self._diffraction_calculate_button.setToolTip(
             "Рассчитать Брэгговский вектор, подобрать только реальные оси ψ и ω, затем независимо "
-            "оценить поперечный ход s⊥ существующим геометрическим автоцентрированием. Ничего "
-            "автоматически не перемещается. Плоскости на графиках показываются для текущих "
+            "оценить поперечный ход s⊥ существующим геометрическим автоцентрированием, "
+            "рассчитать целевую азимутальную/вертикальную установку детектора и огибающую "
+            "дифрагированного пучка. Ничего автоматически не перемещается. Плоскости на графиках показываются для текущих "
             "моторных углов; после ручного ввода рекомендуемых значений они обновятся.",
         )
         self._diffraction_calculate_button.clicked.connect(self._calculate_diffraction)
@@ -1158,10 +1180,19 @@ class InstrumentKinematicsWindow(QMainWindow):
             )
         else:
             lines.append("Поперечный ход: допустимое центрирование не найдено; текущий s⊥ не менять автоматически.")
+        mode_label = (
+            "Лауэ / прохождение" if result.diffraction_mode == "laue_transmission"
+            else "Брэгг / отражение"
+        )
+        expected_side = (
+            "противоположная сторона" if result.surface_path.mode == "transmission"
+            else "входная сторона"
+        )
         lines.append(
-            f"Путь через срез: n·ki={result.surface_path.incident_normal_cosine:+.4f}, "
+            f"Режим: {mode_label}. Путь через срез: n·ki="
+            f"{result.surface_path.incident_normal_cosine:+.4f}, "
             f"n·kf={result.surface_path.exit_normal_cosine:+.4f}; "
-            f"{'отражательная сторона согласована' if result.surface_path.compatible else 'отражательная сторона НЕ подтверждена'}."
+            f"{'выход через ' + expected_side + ' подтверждён' if result.surface_path.compatible else 'ожидаемый выход через ' + expected_side + ' НЕ подтверждён'}."
         )
         if result.centering.success:
             lines.append(
@@ -1171,7 +1202,40 @@ class InstrumentKinematicsWindow(QMainWindow):
             )
         else:
             lines.append("Центрирование: " + result.centering.details)
+        beam = result.diffracted_beam
+        if beam is not None:
+            if beam.illuminated_volume_mm3 > 0.0:
+                lines.append(
+                    f"Обрезанный освещённый объём образца: "
+                    f"V≈{beam.illuminated_volume_mm3:.3f} мм³; "
+                    f"геометрическая огибающая конечного пучка учтена."
+                )
+            elif len(beam.illuminated_vertices_lab_mm):
+                lines.append(
+                    "Обрезанный освещённый участок: центральная хорда; "
+                    "конечная площадь пучка не моделировалась."
+                )
+            else:
+                lines.append("Дифрагирующий участок: " + beam.note)
+            detector_target = beam.detector_target
+            if detector_target.reachable:
+                delta_gamma = (
+                    (float(detector_target.detector_angle_deg) - float(result.current_detector_angle_deg)
+                     + 180.0) % 360.0 - 180.0
+                )
+                lines.append(
+                    f"ДЕТЕКТОР: целевой поворот γD={detector_target.detector_angle_deg:+.4f}° "
+                    f"(ΔγD={delta_gamma:+.4f}° от текущего); "
+                    f"вертикальный ход центра матрицы ΔZ={detector_target.detector_vertical_offset_mm:+.3f} мм; "
+                    f"расстояние вдоль луча={detector_target.ray_distance_mm:.3f} мм."
+                )
+                if not detector_target.within_vertical_editor_range:
+                    lines.append("ВНИМАНИЕ: требуемый ΔZ выходит за диапазон редактора ±100 мм; это не исполнимая рекомендация текущего интерфейса.")
+            else:
+                lines.append("ДЕТЕКТОР: " + detector_target.message)
+            lines.append(beam.note)
         lines.append("Плоскости на графиках относятся к текущим введённым ω/ψ, не к целевой позе.")
+        lines.append("Огибающая дифрагированного пучка появится в 3D после ручной установки моторных углов в расчётное положение; при невыполнении условия Эвальда или проверки стороны выхода программа не рисует фиктивный луч.")
         lines.append("Ни один мотор и ни одно положение столика автоматически не изменены.")
         if result.note:
             lines.append("ПРЕДУПРЕЖДЕНИЕ: " + result.note)
@@ -1199,7 +1263,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             self._last_diffraction_result = text
             result_edit.setPlainText(text)
             if result.motor_solution.orientation_reachable and result.surface_path.compatible:
-                self.status_label.setText("Решение по геометрии отражения найдено; моторы не перемещались")
+                self.status_label.setText("Решение по геометрии рефлекса найдено; моторы не перемещались")
                 self.status_label.setToolTip(result.note or "Целевые значения показаны как рекомендация.")
             else:
                 self.status_label.setText("Расчёт выполнен с предупреждением; проверьте блок результата")
@@ -1208,7 +1272,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             result_edit.setPlainText(
                 "РАСЧЁТ НЕ ВЫПОЛНЕН — параметры и геометрия не изменены.\n" + str(exc)
             )
-            self.status_label.setText("Расчёт отражения не выполнен; прежняя геометрия сохранена")
+            self.status_label.setText("Расчёт дифракции не выполнен; прежняя геометрия сохранена")
             self.status_label.setToolTip(str(exc))
         finally:
             button.setEnabled(True)
@@ -1389,6 +1453,13 @@ class InstrumentKinematicsWindow(QMainWindow):
                 control.blockSignals(True)
                 control.setValue(getattr(geometry, key))
                 control.blockSignals(False)
+            if self._diffraction_mode_combo is not None:
+                self._diffraction_mode_combo.blockSignals(True)
+                mode_index = self._diffraction_mode_combo.findData(
+                    geometry.diffraction_geometry_mode
+                )
+                self._diffraction_mode_combo.setCurrentIndex(max(mode_index, 0))
+                self._diffraction_mode_combo.blockSignals(False)
             if self._diffraction_material_combo is not None:
                 self._diffraction_material_combo.blockSignals(True)
                 model_index = self._diffraction_material_combo.findData(

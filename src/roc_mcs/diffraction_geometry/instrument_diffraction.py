@@ -34,6 +34,7 @@ from .kinematics import (
 )
 from .plane_intersections import plane_box_intersection
 from .sample_alignment import SampleCenteringResult, auto_center_transverse_offset
+from .diffracted_beam import DiffractedBeamGeometry
 
 _EPS = 1.0e-12
 _ANGULAR_TOLERANCE_DEG = 0.01
@@ -148,6 +149,9 @@ class InstrumentDiffractionResult:
     surface_path: SurfacePathResult
     current_orientation_error_deg: float
     mechanical_composition_error_deg: float
+    current_detector_angle_deg: float
+    diffraction_mode: str
+    diffracted_beam: DiffractedBeamGeometry | None
     note: str
 
 
@@ -274,11 +278,15 @@ def calculate_instrument_reflection(
     )
     if float(np.dot(surface_normal_lab, reflection.incident_lab)) > 0.0:
         surface_normal_lab = -surface_normal_lab
+    propagation_mode = (
+        "transmission" if geometry.diffraction_geometry_mode == "laue_transmission"
+        else "reflection"
+    )
     surface_path = assess_surface_path(
         reflection.incident_lab,
         reflection.exit_lab,
         surface_normal_lab,
-        mode="reflection",
+        mode=propagation_mode,
     )
 
     # This is the existing, independently validated optimizer for s⊥.  It is
@@ -291,6 +299,40 @@ def calculate_instrument_reflection(
         float(target_slide) - current_slide if target_slide is not None else None
     )
 
+    # Build the finite outgoing-beam envelope at the proposed motor pose and,
+    # when centring succeeded, at the proposed transverse coordinate.  This is
+    # a read-only geometric preview; it never alters the caller's geometry.
+    diffracted_beam = None
+    try:
+        from .diffracted_beam import (
+            build_diffracted_beam_geometry,
+            configured_incident_bundle,
+            configured_incident_rays,
+        )
+
+        beam_geometry = InstrumentGeometry(**asdict(target_geometry))
+        if target_slide is not None:
+            beam_geometry.carrier_transverse_offset_mm = float(target_slide)
+            beam_geometry.validate()
+        profile, incident_direction, incident_origin = configured_incident_bundle(
+            beam_geometry, reflection.wavelength_A
+        )
+        incident_rays = configured_incident_rays(beam_geometry, reflection.wavelength_A)
+        diffracted_beam = build_diffracted_beam_geometry(
+            beam_geometry,
+            reflection.exit_lab,
+            incident_profile_polygon_lab_mm=profile,
+            incident_direction_lab=incident_direction,
+            incident_ray_origin_lab_mm=incident_origin,
+            incident_rays=incident_rays,
+        )
+    except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError) as exc:
+        # Detector guidance is supplementary: a failure here must not discard
+        # a valid Bragg motor solution or the existing s⊥ recommendation.
+        note_beam_error = f"Геометрическая огибающая дифрагированного пучка не рассчитана: {exc}"
+    else:
+        note_beam_error = ""
+
     note_parts = []
     if not motor_solution.orientation_reachable:
         note_parts.append(
@@ -298,14 +340,22 @@ def calculate_instrument_reflection(
             "показано ближайшее найденное положение, не точное попадание."
         )
     if not surface_path.compatible:
+        expected = (
+            "проходную геометрию Лауэ" if propagation_mode == "transmission"
+            else "отражательную геометрию Брэгга"
+        )
         note_parts.append(
-            "Проверка входа/выхода через выбранную грань не подтвердила отражательную "
-            "геометрию: проверьте знак/индексы среза и физическую сторону установки."
+            f"Проверка входа/выхода через выбранную грань не подтвердила {expected}: "
+            "проверьте нормаль физической поверхности, знак и индексы среза."
         )
     if not centering.success:
         note_parts.append(
             "Для найденной угловой позы автоцентрирование s⊥ не нашло допустимого решения."
         )
+    if note_beam_error:
+        note_parts.append(note_beam_error)
+    elif diffracted_beam is not None and not diffracted_beam.detector_target.reachable:
+        note_parts.append(diffracted_beam.detector_target.message)
     if reflection.ewald_satisfied:
         note_parts.append(
             "Условие по модулю вектора рассеяния выполнено расчётной конструкцией 2θ=2θB; "
@@ -325,6 +375,9 @@ def calculate_instrument_reflection(
         surface_path=surface_path,
         current_orientation_error_deg=float(current_error),
         mechanical_composition_error_deg=float(composition_error),
+        current_detector_angle_deg=float(geometry.detector_angle_deg),
+        diffraction_mode=str(geometry.diffraction_geometry_mode),
+        diffracted_beam=diffracted_beam,
         note=" ".join(note_parts),
     )
 
@@ -406,3 +459,54 @@ __all__ = [
     "calculate_instrument_reflection",
     "reflection_plane_sections",
 ]
+
+
+def current_reflection_exit_direction(
+    geometry: InstrumentGeometry,
+    *,
+    ewald_norm_tolerance: float = 2.0e-3,
+) -> np.ndarray | None:
+    """Return the elastic exit direction only when the *current* pose is on Ewald.
+
+    This is used by renderers.  It prevents the application from drawing a
+    fictitious diffracted beam merely because a target orientation was
+    calculated while the motors are still at their previous settings.
+    The returned direction follows ``k_f = k_i + G_lab / k`` and is rejected
+    unless ``|k_f|`` is sufficiently close to one.
+    """
+    geometry.validate()
+    tolerance = float(ewald_norm_tolerance)
+    if not math.isfinite(tolerance) or tolerance <= 0.0 or tolerance >= 0.1:
+        raise ValueError("ewald_norm_tolerance должен быть в диапазоне (0, 0.1)")
+    cell = _cell_from_geometry(geometry)
+    orientation = _sample_orientation_from_geometry(geometry)
+    g_crystal = cell.reciprocal_vector((
+        geometry.diffraction_h, geometry.diffraction_k, geometry.diffraction_l
+    ))
+    crystal_to_lab = _crystal_to_lab_at_pose(geometry, orientation)
+    g_lab = crystal_to_lab @ g_crystal
+    ki = np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
+    wave_number = 2.0 * math.pi / float(geometry.diffraction_wavelength_A)
+    kf = ki + g_lab / wave_number
+    magnitude = float(np.linalg.norm(kf))
+    if not math.isfinite(magnitude) or abs(magnitude - 1.0) > tolerance:
+        return None
+    if magnitude <= _EPS:
+        return None
+    exit_direction = kf / magnitude
+    surface_normal_lab = _unit(
+        crystal_to_lab @ orientation.surface_normal_crystal,
+        "нормаль текущего среза в LAB",
+    )
+    if float(np.dot(surface_normal_lab, ki)) > 0.0:
+        surface_normal_lab = -surface_normal_lab
+    propagation_mode = (
+        "transmission" if geometry.diffraction_geometry_mode == "laue_transmission"
+        else "reflection"
+    )
+    surface_path = assess_surface_path(
+        ki, exit_direction, surface_normal_lab, mode=propagation_mode
+    )
+    if not surface_path.compatible:
+        return None
+    return exit_direction
