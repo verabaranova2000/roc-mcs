@@ -1,0 +1,27 @@
+{
+  "geometry": {
+    "dimensions_mm": [1.5, 9.0, 15.0],
+    "mesh_shape": [7, 19, 31]
+  },
+  "loading": {
+    "face": "z+",
+    "pressure_MPa": 10.0
+  },
+  "material": {
+    "model": "alpha_quartz_AIP2006_30C",
+    "name": "alpha_quartz_30C_AIP2006"
+  },
+  "orientation": {
+    "body_to_crystal": [
+      [1.0, 0.0, 0.0],
+      [0.0, 1.0, 0.0],
+      [0.0, 0.0, 1.0]
+    ],
+    "note": "IDENTITY IS A PLACEHOLDER: replace with the validated specimen/body-to-crystal orientation from the diffraction geometry module. Columns are body axes expressed in crystal-Cartesian coordinates."
+  },
+  "notes": [
+    "Demonstration case, not yet calibrated to the press drawing.",
+    "dimensions_mm are lengths along local body x,y,z; z+ is the loaded face.",
+    "mesh_shape counts nodes, not elements; increase gradually and perform convergence study."
+  ]
+}

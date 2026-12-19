@@ -16,6 +16,7 @@ import numpy as np
 
 from .detector_assembly import detector_assembly_geometry
 from .instrument_kinematics import InstrumentGeometry, state
+from .xray_tube_source import effective_focal_spot_dimensions_mm
 
 _EPS = 1.0e-10
 _TPX3_PIXELS = 256
@@ -288,12 +289,17 @@ def tube_focus_geometric_half_divergences_mrad(g: InstrumentGeometry) -> tuple[f
     This is only the cone subtended by the rectangular tube focal spot. It is
     deliberately NOT applied to the outgoing beam: the Si rocking-curve
     acceptance (dynamical diffraction) must clip the source phase space first.
-    The focus dimensions are full sizes; azimuth zero places the short axis in
-    the meridional plane, and 90 degrees places the long axis in that plane.
+    The projected focus dimensions are full sizes. They are calculated from
+    the installed OD 2275/20 Long Fine Focus preset and take-off angle φ.
+    Azimuth zero places the projected short axis in the meridional plane (the
+    long focal line is sagittal); 90 degrees swaps those roles. This cone is
+    diagnostic only and is not the accepted post-Si divergence.
     """
     distance = float(g.monochromator_source_distance_mm)
-    short = float(g.monochromator_focus_short_mm)
-    long = float(g.monochromator_focus_long_mm)
+    # The legacy focus_short/long fields describe the anode focal spot and are
+    # no longer used as effective source dimensions.  The installed tube preset
+    # and take-off angle determine the line-focus projection.
+    short, long = effective_focal_spot_dimensions_mm(g.tube_takeoff_angle_deg)
     angle = math.radians(float(g.monochromator_focus_azimuth_deg))
     if not all(math.isfinite(value) and value > 0.0 for value in (distance, short, long)):
         raise ValueError("Расстояние и размеры фокального пятна должны быть положительными")

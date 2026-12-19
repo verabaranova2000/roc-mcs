@@ -79,9 +79,10 @@ class InstrumentGeometry:
     # Right-handed roll of the complete Si/source construction about the
     # outgoing Kα1 line (+LAB X). +90° moves the Kα2 split from −Z towards +Y.
     monochromator_roll_deg: float = 0.0
-    # Compatibility default preserves the quartz-notebook wavelengths. The
-    # explicit xraylib option obtains Mo Kα energies from LineEnergy().
-    monochromator_line_source: str = "project_calibrated"
+    # Oxford Xcalibur is the canonical Mo wavelength table. The legacy
+    # project_calibrated token is migrated to it; xraylib remains an explicit
+    # alternative using its NIST-derived transition-energy table.
+    monochromator_line_source: str = "oxford_xcalibur"
     # NIST metric preserves the project's previous Si(400) calibration; the
     # xraylib database option uses the lattice metric bundled with xraylib.
     monochromator_cell_source: str = "nist_codata_2018"
@@ -179,7 +180,7 @@ class InstrumentGeometry:
     diffraction_h: int = 1
     diffraction_k: int = 0
     diffraction_l: int = 1
-    diffraction_wavelength_A: float = 0.7093
+    diffraction_wavelength_A: float = 0.7093187
     diffraction_azimuth_deg: float = 0.0
     diffraction_surface_h: int = 0
     diffraction_surface_k: int = 0
@@ -205,8 +206,15 @@ class InstrumentGeometry:
     # are stored separately and are diagnostic only: a Darwin/rocking-curve
     # acceptance model is required before they can define the accepted exit fan.
     beam_divergence_reference: str = "before_si"
+    # Legacy serialized source-focus fields.  They are normalized to the
+    # installed tube's fixed anode focal-spot dimensions for old JSON/API
+    # compatibility; projected dimensions are derived from tube_takeoff_angle_deg.
     monochromator_focus_short_mm: float = 0.4
     monochromator_focus_long_mm: float = 12.0
+    # Fixed mounting convention: azimuth of the projected short axis relative
+    # to the meridional plane. 0° => short axis meridional, long focal line
+    # sagittal. Kept in the model/config for reproducibility, not exposed as an
+    # operator control until the actual tube mounting azimuth is measured.
     monochromator_focus_azimuth_deg: float = 0.0
     # Observed Kα line separation is optional validation data, never a fit input.
     beam_observed_detector_dx_enabled: bool = False
@@ -214,15 +222,20 @@ class InstrumentGeometry:
     # α remains the canonical serialized physical parameter; b₁ is derived from
     # α and current Kα₁ Bragg angle. Default keeps legacy configs unchanged.
     monochromator_asymmetry_mode: str = "alpha"
+    # Take-off angle between the primary X-ray beam and the anode surface.
+    # Appended last to preserve every earlier positional constructor slot.
+    # The installed tube is fixed to Line focus; the effective spot is derived.
+    tube_takeoff_angle_deg: float = 3.0
 
     def __post_init__(self) -> None:
-        """Normalize legacy detector-construction fields to the confirmed TPX3 model.
+        """Normalize fixed installation presets while preserving legacy config keys.
 
-        These fields remain in the dataclass only so configurations saved by
-        intermediate previews continue to load. They are not user-adjustable
-        installation parameters. The detector version is the legacy TPX3
-        covered enclosure; stale values from the abandoned MAGIC/custom-size
-        selector are intentionally migrated to this single supported model.
+        The detector construction values are fixed to the installed TPX3
+        assembly; stale values from abandoned detector selectors are migrated
+        to that supported model. The two legacy focus-size fields are also
+        retained only for JSON/API compatibility and normalized to the
+        installed tube's physical anode spot (0.4 x 12 mm). The effective
+        source projection is always derived from ``tube_takeoff_angle_deg``.
         """
         fixed_tpx3 = {
             "detector_hub_radius_mm": 12.0,
@@ -248,6 +261,19 @@ class InstrumentGeometry:
         }
         for name, value in fixed_tpx3.items():
             setattr(self, name, value)
+
+        # Source dimensions are hardware-preset data, not free parameters.
+        # Normalize legacy JSON values so old files cannot silently override
+        # the OD 2275/20 Long Fine Focus anode dimensions.
+        from .xray_tube_source import INSTALLED_XRAY_TUBE
+        self.monochromator_focus_short_mm = INSTALLED_XRAY_TUBE.physical_focus_short_mm
+        self.monochromator_focus_long_mm = INSTALLED_XRAY_TUBE.physical_focus_long_mm
+
+        # ``project_calibrated`` was the previous serialized name for the
+        # provisional project values. It now migrates to the Oxford Xcalibur
+        # manual table; the old token remains accepted at the file boundary.
+        if self.monochromator_line_source in {"project", "project_calibrated", "calibrated"}:
+            self.monochromator_line_source = "oxford_xcalibur"
 
     def validate(self) -> None:
         for name, value in asdict(self).items():
@@ -308,9 +334,9 @@ class InstrumentGeometry:
             raise ValueError("Угол miscut должен лежать в диапазоне [0°, 90°)")
         from .silicon_monochromator import parse_silicon_hkl
         parse_silicon_hkl(self.monochromator_hkl)
-        if self.monochromator_line_source not in {"project_calibrated", "xraylib"}:
+        if self.monochromator_line_source not in {"oxford_xcalibur", "xraylib"}:
             raise ValueError(
-                "monochromator_line_source должен быть 'project_calibrated' или 'xraylib'"
+                "monochromator_line_source должен быть 'oxford_xcalibur' или 'xraylib'"
             )
         if self.monochromator_cell_source not in {"nist_codata_2018", "xraylib_database"}:
             raise ValueError(
@@ -336,7 +362,10 @@ class InstrumentGeometry:
         for name in ("monochromator_focus_short_mm", "monochromator_focus_long_mm"):
             value = float(getattr(self, name))
             if value <= 0.0:
-                raise ValueError(f"{name}: размер фокального пятна должен быть положительным")
+                raise ValueError(f"{name}: размер физического фокуса должен быть положительным")
+        takeoff = float(self.tube_takeoff_angle_deg)
+        if not 0.0 < takeoff < 90.0:
+            raise ValueError("tube_takeoff_angle_deg должен лежать строго между 0° и 90°")
         if abs(float(self.monochromator_focus_azimuth_deg)) > 90.0:
             raise ValueError("monochromator_focus_azimuth_deg должен лежать в диапазоне ±90°")
         if abs(float(self.beam_profile_azimuth_deg)) > 90.0:
@@ -413,6 +442,13 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
         raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
     payload = dict(data)
     notices: list[str] = []
+    if "tube_takeoff_angle_deg" not in payload:
+        payload["tube_takeoff_angle_deg"] = 3.0
+        notices.append(
+            "Для установленной трубки OD 2275/20 добавлен take-off angle φ=3.0° "
+            "(текущее рабочее значение; уточните по паспорту трубки). "
+            "Размер фокуса на аноде нормализован к Long Fine Focus 0.4×12 мм."
+        )
     # Before the explicit Laue/Bragg selector existed, the diffraction-path
     # check was hard-wired to same-side Bragg reflection.  Preserve that
     # behaviour when loading a saved diffraction configuration which has no

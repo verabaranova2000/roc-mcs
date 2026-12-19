@@ -49,7 +49,7 @@ class _XraylibStub(types.ModuleType):
         self.calls.append(("LineEnergy", atomic_number, line))
         if atomic_number != 42:
             raise ValueError(atomic_number)
-        return {self.KA1_LINE: 17.47910, self.KA2_LINE: 17.37418}[line]
+        return {self.KA1_LINE: 17.4793, self.KA2_LINE: 17.3744}[line]
 
 
 @pytest.fixture(autouse=True)
@@ -102,9 +102,29 @@ def test_si400_spacing_and_mo_kalpha_bragg_angles_match_reference_values():
     assert d400 == pytest.approx(1.35775512775, abs=1e-11)
     theta1 = math.degrees(bragg_angle_rad(MO_K_ALPHA1_ANGSTROM, d400))
     theta2 = math.degrees(bragg_angle_rad(MO_K_ALPHA2_ANGSTROM, d400))
-    assert theta1 == pytest.approx(15.1418301318, abs=1e-9)
-    assert theta2 == pytest.approx(15.2353814360, abs=1e-9)
-    assert (theta2 - theta1) * 3600.0 == pytest.approx(336.784695, abs=1e-5)
+    assert theta1 == pytest.approx(15.14187719273665, abs=1e-10)
+    assert theta2 == pytest.approx(15.235676807486094, abs=1e-10)
+    assert (theta2 - theta1) * 3600.0 == pytest.approx(337.67861309799514, abs=1e-7)
+
+
+def test_oxford_xcalibur_manual_is_the_default_wavelength_source():
+    from roc_mcs.diffraction_geometry.silicon_monochromator import (
+        MO_K_ALPHA1_ANGSTROM, MO_K_ALPHA1_UNCERTAINTY_ANGSTROM,
+        MO_K_ALPHA2_ANGSTROM, MO_K_ALPHA2_UNCERTAINTY_ANGSTROM,
+        MO_K_BETA1_ANGSTROM, MO_K_BETA1_UNCERTAINTY_ANGSTROM,
+        molybdenum_kalpha_wavelengths_angstrom,
+    )
+
+    assert molybdenum_kalpha_wavelengths_angstrom() == pytest.approx((0.7093187, 0.713609))
+    assert molybdenum_kalpha_wavelengths_angstrom("project_calibrated") == pytest.approx(
+        (0.7093187, 0.713609)
+    )
+    assert MO_K_ALPHA1_UNCERTAINTY_ANGSTROM == pytest.approx(0.0000004)
+    assert MO_K_ALPHA2_UNCERTAINTY_ANGSTROM == pytest.approx(0.000006)
+    assert MO_K_BETA1_ANGSTROM == pytest.approx(0.632305)
+    assert MO_K_BETA1_UNCERTAINTY_ANGSTROM == pytest.approx(0.000009)
+    assert MO_K_ALPHA1_ANGSTROM == pytest.approx(0.7093187)
+    assert MO_K_ALPHA2_ANGSTROM == pytest.approx(0.713609)
 
 
 def test_both_incident_and_exit_rays_obey_the_vector_bragg_condition():
@@ -141,7 +161,7 @@ def test_two_spectral_rays_share_a_focal_point_and_hit_the_same_cut_surface():
     assert np.allclose(np.cross(trace.reflection_point_kalpha2-trace.reflection_point_kalpha1,
                                 trace.surface_tangent), 0.0, atol=2e-8)
     assert np.linalg.norm(trace.reflection_point_kalpha2-trace.reflection_point_kalpha1) > 0.0
-    assert trace.surface_offset_kalpha2_mm == pytest.approx(-1.5533394734, abs=1e-8)
+    assert trace.surface_offset_kalpha2_mm == pytest.approx(-1.5574329747, abs=1e-8)
 
 
 def test_asymmetry_rotates_the_cut_surface_not_the_reflecting_planes_or_bragg_rays():
@@ -178,7 +198,7 @@ def test_crystal_vertices_follow_surface_length_lab_width_and_surface_normal_thi
 
 def test_kalpha2_exit_is_dispersion_shifted_and_direction_sign_is_explicit():
     trace = _trace(hkl="400")
-    assert trace.exit_separation_arcsec == pytest.approx(-336.78469518, abs=1e-6)
+    assert trace.exit_separation_arcsec == pytest.approx(-337.67861310, abs=1e-6)
     assert trace.exit_endpoint_kalpha2[2] < trace.exit_endpoint_kalpha1[2]
     assert trace.exit_endpoint_kalpha2[0] == pytest.approx(0.0, abs=1e-12)
 
@@ -208,7 +228,7 @@ def test_noninteger_reflection_indices_are_not_silently_truncated():
 
 def test_reflection_inaccessible_at_project_wavelengths_is_rejected():
     with pytest.raises(ValueError, match="Отражение недоступно"):
-        bragg_angle_rad(0.709316547, 0.2)
+        bragg_angle_rad(MO_K_ALPHA1_ANGSTROM, 0.2)
 
 
 def test_invalid_asymmetry_and_crystal_dimensions_are_rejected():
@@ -283,12 +303,12 @@ def test_xraylib_spectral_source_uses_molybdenum_line_energies(_install_xraylib_
     from roc_mcs.diffraction_geometry.silicon_monochromator import molybdenum_kalpha_wavelengths_angstrom
 
     wavelength1, wavelength2 = molybdenum_kalpha_wavelengths_angstrom("xraylib")
-    assert wavelength1 == pytest.approx(12.39841930 / 17.47910)
-    assert wavelength2 == pytest.approx(12.39841930 / 17.37418)
+    assert wavelength1 == pytest.approx(12.39841930 / 17.4793)
+    assert wavelength2 == pytest.approx(12.39841930 / 17.3744)
     trace = _trace(hkl="400", wavelength_source="xraylib")
     assert trace.spectral_source == "xraylib"
-    assert trace.energy_kalpha1_kev == pytest.approx(17.47910)
-    assert trace.energy_kalpha2_kev == pytest.approx(17.37418)
+    assert trace.energy_kalpha1_kev == pytest.approx(17.4793)
+    assert trace.energy_kalpha2_kev == pytest.approx(17.3744)
 
 
 def test_positive_90_degree_roll_moves_kalpha2_dispersion_into_horizontal_y(_install_xraylib_stub):
@@ -354,7 +374,11 @@ def test_old_and_new_monochromator_settings_are_validated_only_when_enabled(_ins
     old = InstrumentGeometry(monochromator_enabled=False)
     old.validate()
     assert old.monochromator_roll_deg == 0.0
-    assert old.monochromator_line_source == "project_calibrated"
+    assert old.monochromator_line_source == "oxford_xcalibur"
+    legacy_source = InstrumentGeometry(
+        monochromator_enabled=False, monochromator_line_source="project_calibrated"
+    )
+    assert legacy_source.monochromator_line_source == "oxford_xcalibur"
     enabled = InstrumentGeometry(monochromator_enabled=True, monochromator_roll_deg=90.0)
     enabled.validate()
     with pytest.raises(ValueError, match="monochromator_line_source"):
@@ -508,7 +532,7 @@ def test_finite_beam_envelope_renders_without_artist_errors_in_all_panels():
     plt.close(overview)
 
 
-def test_si440_asymmetry_20_7132_degrees_corresponds_to_b_0025_for_project_kalpha1():
+def test_si440_asymmetry_angle_is_evaluated_against_oxford_xcalibur_kalpha1():
     trace = _trace(
         hkl="440",
         asymmetry_deg=20.7132,
@@ -516,8 +540,8 @@ def test_si440_asymmetry_20_7132_degrees_corresponds_to_b_0025_for_project_kalph
         crystal_to_sample_mm=250.0,
     )
     assert trace.d_spacing_angstrom == pytest.approx(0.9600778580228, abs=1e-10)
-    assert trace.theta_kalpha1_deg == pytest.approx(21.6789725261, abs=1e-8)
-    assert trace.asymmetry_factor_magnitude == pytest.approx(0.02500011, abs=2e-7)
+    assert trace.theta_kalpha1_deg == pytest.approx(21.6790416597, abs=1e-8)
+    assert trace.asymmetry_factor_magnitude == pytest.approx(0.0250018673, abs=2e-10)
     assert 1.0 / trace.asymmetry_factor_magnitude == pytest.approx(40.0, abs=0.01)
     # Kα2 is at a different Bragg angle, so its b and magnification are not
     # identical to Kα1 even though both lines share the same crystal cut.
@@ -631,7 +655,7 @@ def test_after_si_divergence_reference_does_not_apply_the_asymmetry_factor_again
     assert branch.half_divergence_sagittal_mrad == pytest.approx(0.10)
 
 
-def test_tube_focus_geometric_cone_is_diagnostic_and_orientation_swaps_projected_axes():
+def test_tube_focus_geometric_cone_uses_takeoff_projection_and_orientation_swaps_axes():
     from dataclasses import replace
     from roc_mcs.diffraction_geometry.beam_envelope import (
         tube_focus_geometric_half_divergences_mrad,
@@ -639,13 +663,25 @@ def test_tube_focus_geometric_cone_is_diagnostic_and_orientation_swaps_projected
 
     geometry = InstrumentGeometry(
         monochromator_source_distance_mm=80.0,
+        tube_takeoff_angle_deg=3.0,
         monochromator_focus_short_mm=0.4,
         monochromator_focus_long_mm=12.0,
         monochromator_focus_azimuth_deg=0.0,
     )
     meridional, sagittal = tube_focus_geometric_half_divergences_mrad(geometry)
-    assert meridional == pytest.approx(2.5, abs=0.02)
-    assert sagittal == pytest.approx(74.86, abs=0.1)
+    expected_short = 0.4 * math.sin(math.radians(3.0))
+    assert meridional == pytest.approx(math.atan2(expected_short / 2.0, 80.0) * 1000.0)
+    assert sagittal == pytest.approx(math.atan2(6.0, 80.0) * 1000.0)
+
+    # Changing φ changes only the projected source size and its geometric cone.
+    six_degree = tube_focus_geometric_half_divergences_mrad(
+        replace(geometry, tube_takeoff_angle_deg=6.0)
+    )
+    assert six_degree[0] > meridional
+    assert six_degree[1] == pytest.approx(sagittal, abs=1e-12)
+
+    # The hidden fixed mounting azimuth swaps which source dimension contributes
+    # to the meridional and sagittal geometric supports.
     swapped = tube_focus_geometric_half_divergences_mrad(
         replace(geometry, monochromator_focus_azimuth_deg=90.0)
     )
@@ -716,7 +752,7 @@ def test_configured_si440_geometry_predicts_full_kalpha_split_including_reflecti
     trace = _trace(
         beam_point=(0.0, 0.0, 5.0),
         hkl="440",
-        asymmetry_deg=20.713,
+        asymmetry_deg=20.713270835304993,
         roll_deg=90.0,
         source_to_crystal_mm=80.0,
         crystal_to_sample_mm=250.0,
@@ -724,21 +760,21 @@ def test_configured_si440_geometry_predicts_full_kalpha_split_including_reflecti
         crystal_thickness_mm=3.0,
         crystal_width_mm=21.0,
     )
-    assert trace.theta_kalpha1_deg == pytest.approx(21.6789725261, abs=1e-8)
-    assert trace.theta_kalpha2_deg == pytest.approx(21.8164366847, abs=1e-8)
-    assert trace.exit_separation_arcsec == pytest.approx(-494.8709712, abs=1e-6)
-    assert trace.asymmetry_factor_magnitude == pytest.approx(0.0250053833, abs=1e-10)
-    assert trace.asymmetry_factor_kalpha2_magnitude == pytest.approx(0.0284886073, abs=1e-10)
-    assert trace.surface_offset_kalpha2_mm == pytest.approx(-9.9668627282, abs=1e-8)
-    assert trace.sample_plane_separation_mm == pytest.approx((0.0, 7.33711039, 0.0), abs=1e-7)
+    assert trace.theta_kalpha1_deg == pytest.approx(21.6790416597, abs=1e-8)
+    assert trace.theta_kalpha2_deg == pytest.approx(21.8168708152, abs=1e-8)
+    assert trace.exit_separation_arcsec == pytest.approx(-496.1849600, abs=1e-6)
+    assert trace.asymmetry_factor_magnitude == pytest.approx(0.0250000000, abs=1e-10)
+    assert trace.asymmetry_factor_kalpha2_magnitude == pytest.approx(0.0284924406, abs=1e-10)
+    assert trace.surface_offset_kalpha2_mm == pytest.approx(-9.9918483522, abs=1e-8)
+    assert trace.sample_plane_separation_mm == pytest.approx((0.0, 7.35568325, 0.0), abs=1e-7)
 
 
 def test_asymmetry_alpha_and_b1_conversion_is_exactly_reversible_for_si440():
     theta1, theta2 = silicon_bragg_angles_deg("440")
-    assert theta1 == pytest.approx(21.6789725261, abs=1e-8)
-    assert theta2 == pytest.approx(21.8164366847, abs=1e-8)
+    assert theta1 == pytest.approx(21.6790416597, abs=1e-8)
+    assert theta2 == pytest.approx(21.8168708152, abs=1e-8)
     b1 = asymmetry_factor_from_angle(theta1, 20.7130)
-    assert b1 == pytest.approx(0.0250053833, abs=2e-10)
+    assert b1 == pytest.approx(0.0250071397, abs=2e-10)
     recovered = asymmetry_angle_from_factor(theta1, b1)
     assert recovered == pytest.approx(20.7130, abs=1e-11)
     assert asymmetry_angle_from_factor(theta1, 1.0) == pytest.approx(0.0, abs=1e-12)

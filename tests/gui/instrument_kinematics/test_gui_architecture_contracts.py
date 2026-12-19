@@ -420,3 +420,38 @@ def test_autocenter_button_stays_disabled_until_transactional_render_finishes():
     )
     applied_branch = auto.split("if applied:", 1)[1].split("else:", 1)[0]
     assert "button.setEnabled(True)" not in applied_branch
+
+
+def test_installed_mo_tube_has_separate_compact_section_and_derived_line_focus_projection():
+    source_model = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "xray_tube_source.py").read_text(encoding="utf-8")
+    domain = DOMAIN.read_text(encoding="utf-8")
+    window = (GUI / "window.py").read_text(encoding="utf-8")
+    beam = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "beam_envelope.py").read_text(encoding="utf-8")
+
+    assert "OD 2275/20" in source_model
+    assert "physical_focus_short_mm=0.4" in source_model
+    assert "physical_focus_long_mm=12.0" in source_model
+    assert 'installed_projection="line"' in source_model
+    assert "tube_takeoff_angle_deg: float = 3.0" in domain
+    assert "РЕНТГЕНОВСКАЯ ТРУБКА · Mo" in window
+    assert "Фокус на аноде" in window
+    assert "Проекция Line focus" in window
+    assert "instrumentParameter_tube_takeoff_angle_deg" in window
+    assert "instrumentTubeOrientationNote" not in window
+    assert "_update_tube_projection_display(self.geometry_model)" in window
+    assert "effective_focal_spot_dimensions_mm" in window
+    # Tube geometry is no longer mixed into the editable monochromator form.
+    mono_form = window.split("mono_specs = (", 1)[1].split("for key, label", 1)[0]
+    assert "monochromator_focus_short_mm" not in mono_form
+    assert "monochromator_focus_long_mm" not in mono_form
+    assert "monochromator_focus_azimuth_deg" not in mono_form
+    # The UI does not offer a fake Line/Point switch for a fixed installed port.
+    assert "ProjectionModeCombo" not in window
+    assert "tube_takeoff_angle_deg" in beam
+
+
+def test_mo_spectrum_selector_names_oxford_table_and_xraylib_separately():
+    source = (GUI / "window.py").read_text(encoding="utf-8")
+    assert '"Oxford Xcalibur · табличные λ", "oxford_xcalibur"' in source
+    assert '"Энергии линий Mo из xraylib", "xraylib"' in source
+    assert "project_calibrated" in source  # documented legacy JSON alias

@@ -340,8 +340,8 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "diffraction_geometry_mode",
         "beam_profile_reference", "beam_divergence_reference",
         "monochromator_focus_short_mm", "monochromator_focus_long_mm",
-        "monochromator_focus_azimuth_deg", "beam_observed_detector_dx_enabled",
-        "monochromator_asymmetry_mode",
+        "monochromator_focus_azimuth_deg", "tube_takeoff_angle_deg",
+        "beam_observed_detector_dx_enabled", "monochromator_asymmetry_mode",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
@@ -349,6 +349,12 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
     assert geometry.incident_beam_height_offset_mm == 0.0
     assert geometry.monochromator_enabled is False
     assert geometry.monochromator_hkl == "400"
+
+
+def test_instrument_geometry_defaults_to_oxford_spectrum_and_mo_alpha1_sample_lambda():
+    geometry = InstrumentGeometry()
+    assert geometry.monochromator_line_source == "oxford_xcalibur"
+    assert geometry.diffraction_wavelength_A == pytest.approx(0.7093187)
 
 
 def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
@@ -362,6 +368,9 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
         legacy_data = json.load(stream)
 
     geometry = InstrumentGeometry(**legacy_data)
+    # This configuration enables the optional xraylib monochromator. The
+    # source-parameter migration itself is independent of that runtime library.
+    geometry.monochromator_enabled = False
     geometry.validate()
     assert geometry.beam_envelope_enabled is True
     assert geometry.beam_input_width_mm == pytest.approx(8.25)
@@ -396,3 +405,40 @@ def test_asymmetry_edit_mode_is_backward_compatible_and_validated():
     loaded.monochromator_asymmetry_mode = "unknown"
     with pytest.raises(ValueError, match="monochromator_asymmetry_mode"):
         loaded.validate()
+
+
+def test_tube_takeoff_angle_is_validated_and_legacy_focus_dimensions_are_normalized():
+    from roc_mcs.diffraction_geometry.instrument_kinematics import InstrumentGeometry
+
+    geometry = InstrumentGeometry(
+        tube_takeoff_angle_deg=3.0,
+        monochromator_focus_short_mm=9.0,
+        monochromator_focus_long_mm=17.0,
+    )
+    assert geometry.monochromator_focus_short_mm == pytest.approx(0.4)
+    assert geometry.monochromator_focus_long_mm == pytest.approx(12.0)
+    geometry.validate()
+    for value in (0.0, -0.1, 90.0, 100.0):
+        geometry.tube_takeoff_angle_deg = value
+        with pytest.raises(ValueError, match="tube_takeoff_angle_deg"):
+            geometry.validate()
+
+
+def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geometry():
+    from dataclasses import asdict
+    from roc_mcs.diffraction_geometry.instrument_kinematics import (
+        InstrumentGeometry, geometry_from_mapping,
+    )
+
+    payload = asdict(InstrumentGeometry())
+    payload.pop("tube_takeoff_angle_deg")
+    before = {key: value for key, value in payload.items() if key != "monochromator_focus_short_mm"}
+    geometry, notices = geometry_from_mapping(payload)
+    assert geometry.tube_takeoff_angle_deg == pytest.approx(3.0)
+    assert geometry.monochromator_focus_short_mm == pytest.approx(0.4)
+    assert geometry.monochromator_focus_long_mm == pytest.approx(12.0)
+    assert notices and "take-off angle" in notices[0]
+    after = asdict(geometry)
+    for key, value in before.items():
+        if key in after:
+            assert after[key] == value

@@ -26,11 +26,15 @@ from typing import Iterable
 
 import numpy as np
 
-# Existing project-calibrated spectral values are retained as the compatibility
-# default. An explicit xraylib option obtains Mo Kα1/Kα2 line energies through
-# LineEnergy(42, KA1_LINE/KA2_LINE), then converts them using xraylib.KEV2ANGST.
-MO_K_ALPHA1_ANGSTROM = 0.709316547
-MO_K_ALPHA2_ANGSTROM = 0.713595493
+# Primary source: Agilent/Oxford Diffraction Xcalibur & Gemini User Manual,
+# Version 2.4 (September 2011), Appendix 1, Mo row. Parenthetical values are
+# the tabulated wavelength uncertainties in the final quoted digits.
+MO_K_ALPHA1_ANGSTROM = 0.7093187
+MO_K_ALPHA1_UNCERTAINTY_ANGSTROM = 0.0000004
+MO_K_ALPHA2_ANGSTROM = 0.713609
+MO_K_ALPHA2_UNCERTAINTY_ANGSTROM = 0.000006
+MO_K_BETA1_ANGSTROM = 0.632305
+MO_K_BETA1_UNCERTAINTY_ANGSTROM = 0.000009
 MO_ATOMIC_NUMBER = 42
 SI_LATTICE_PARAMETER_ANGSTROM = 5.431020511  # NIST CODATA, natural Si at 22.5 °C
 
@@ -208,18 +212,36 @@ def bragg_angle_rad(wavelength_angstrom: float, d_spacing_angstrom: float) -> fl
     return math.asin(ratio)
 
 
-def molybdenum_kalpha_wavelengths_angstrom(source: str = "project_calibrated") -> tuple[float, float]:
-    """Return Mo Kα wavelengths from project calibration or xraylib line energies.
+def normalize_molybdenum_wavelength_source(source: str) -> str:
+    """Return the canonical identifier for the selected Mo wavelength table.
 
-    ``project_calibrated`` preserves values used in the quartz analysis notebooks.
-    ``xraylib`` uses the library's Mo KL3/KL2 transition energies; those energies
-    determine wavelength only, never the ray direction.
+    ``project_calibrated`` is accepted as a legacy JSON/API alias for the
+    Oxford Xcalibur table. It no longer selects the former provisional values.
     """
     key = str(source).strip().lower()
-    if key in {"project", "project_calibrated", "calibrated"}:
+    oxford_aliases = {
+        "oxford_xcalibur", "oxford", "oxford_manual",
+        "project", "project_calibrated", "calibrated",
+    }
+    if key in oxford_aliases:
+        return "oxford_xcalibur"
+    if key == "xraylib":
+        return "xraylib"
+    raise ValueError("Источник спектральных данных должен быть 'oxford_xcalibur' или 'xraylib'")
+
+
+def molybdenum_kalpha_wavelengths_angstrom(source: str = "oxford_xcalibur") -> tuple[float, float]:
+    """Return Mo Kα wavelengths from Oxford Xcalibur or xraylib.
+
+    Oxford values are tabulated wavelengths from the Xcalibur/Gemini manual.
+    xraylib uses Mo KL3/KL2 transition energies from its NIST-derived
+    ``fluor_lines.dat`` table and converts them using ``KEV2ANGST``. The two
+    scientific data sources are intentionally distinct and are not forced to
+    coincide.
+    """
+    key = normalize_molybdenum_wavelength_source(source)
+    if key == "oxford_xcalibur":
         return MO_K_ALPHA1_ANGSTROM, MO_K_ALPHA2_ANGSTROM
-    if key != "xraylib":
-        raise ValueError("Источник спектральных данных должен быть 'project_calibrated' или 'xraylib'")
     xraylib = _load_xraylib()
     e1 = float(xraylib.LineEnergy(MO_ATOMIC_NUMBER, int(xraylib.KA1_LINE)))
     e2 = float(xraylib.LineEnergy(MO_ATOMIC_NUMBER, int(xraylib.KA2_LINE)))
@@ -270,7 +292,7 @@ def _xraylib_bragg_data(
 def silicon_bragg_angles_deg(
     hkl: str | Iterable[int] = "440",
     *,
-    wavelength_source: str = "project_calibrated",
+    wavelength_source: str = "oxford_xcalibur",
     cell_source: str = "nist_codata_2018",
     lattice_parameter_angstrom: float | None = None,
 ) -> tuple[float, float]:
@@ -405,7 +427,7 @@ def trace_silicon_bragg_monochromator(
     crystal_width_mm: float = 20.0,
     wavelength_kalpha1_angstrom: float | None = None,
     wavelength_kalpha2_angstrom: float | None = None,
-    wavelength_source: str = "project_calibrated",
+    wavelength_source: str = "oxford_xcalibur",
     cell_source: str = "nist_codata_2018",
     lattice_parameter_angstrom: float | None = None,
 ) -> SiliconBraggRayTrace:
@@ -571,7 +593,7 @@ def trace_silicon_bragg_monochromator(
         energy_kalpha2_kev=float(energy2),
         wavelength_kalpha1_angstrom=float(wavelength1),
         wavelength_kalpha2_angstrom=float(wavelength2),
-        spectral_source=str(wavelength_source),
+        spectral_source=normalize_molybdenum_wavelength_source(wavelength_source),
         cell_source=str(cell_source),
         lattice_parameter_angstrom=float(lattice_parameter),
         asymmetry_deg=alpha_deg,
