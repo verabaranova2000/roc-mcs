@@ -12,6 +12,7 @@
   "pressure_MPa": 10.0,
   "load_face": "z+",
   "support_face": "z-",
+  "support_mode": "frictionless",
   "loaded_area_mm2": 13.5,
   "resultant_force_body_N": [
     0.0,
@@ -90,11 +91,33 @@
       58140.0
     ]
   ],
-  "material_name": "alpha_quartz_30C_AIP2006",
+  "material_name": "alpha_quartz_AIP2006_30C",
   "units": {
     "length": "mm",
     "stress": "MPa = N/mm²",
     "force": "N",
     "strain": "dimensionless"
-  }
+  },
+  "provenance": {
+    "orientation_source": "crystal",
+    "outward_normal_crystal": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "in_plane_reference_crystal": [
+      1.0,
+      0.0,
+      0.0
+    ]
+  },
+  "boundary_conditions": {
+    "loaded_face": "body z+",
+    "support_face": "z-",
+    "support_mode": "frictionless"
+  },
+  "solver": {
+    "linear": "ls.scipy_superlu"
+  },
+  "configuration_file": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\gui_model_config.json"
 }

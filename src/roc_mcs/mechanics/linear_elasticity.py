@@ -106,6 +106,54 @@ def body_to_crystal_from_load_normal(
     return validate_rotation_matrix(np.column_stack((x_axis, y_axis, z_axis)), "body_to_crystal")
 
 
+def body_to_crystal_from_load_face_normal(
+    outward_normal_crystal: Iterable[float],
+    in_plane_reference_crystal: Iterable[float],
+    load_face: str = "z+",
+) -> np.ndarray:
+    """Build a right-handed Body frame for any of the six loaded faces.
+
+    ``outward_normal_crystal`` is the outward normal of the selected local
+    face (e.g. ``x-``). The in-plane reference fixes the otherwise free roll
+    about that normal. The returned matrix maps Body components to crystal
+    Cartesian components.
+    """
+    axis, sign, _ = _face_info(load_face)
+    normal = _unit_vector(outward_normal_crystal, "outward_normal_crystal")
+    reference = _unit_vector(in_plane_reference_crystal, "in_plane_reference_crystal")
+    projected = reference - normal * float(np.dot(reference, normal))
+    norm = float(np.linalg.norm(projected))
+    if norm <= 1e-10:
+        raise ValueError("in_plane_reference_crystal must not be parallel to load normal")
+    in_plane = projected / norm
+    result = np.zeros((3, 3), dtype=np.float64)
+    result[:, axis] = sign * normal
+    if axis == 0:
+        result[:, 1] = in_plane
+        result[:, 2] = np.cross(result[:, 0], result[:, 1])
+    elif axis == 1:
+        result[:, 0] = in_plane
+        result[:, 2] = np.cross(result[:, 0], result[:, 1])
+    else:
+        result[:, 0] = in_plane
+        result[:, 1] = np.cross(result[:, 2], result[:, 0])
+    return validate_rotation_matrix(result, "body_to_crystal")
+
+
+def body_to_crystal_from_lab_load_face_normal(
+    crystal_to_lab,
+    outward_normal_lab: Iterable[float],
+    in_plane_reference_lab: Iterable[float],
+    load_face: str = "z+",
+) -> np.ndarray:
+    """Build Body→crystal using an outward face normal/reference in LAB."""
+    c2l = validate_rotation_matrix(crystal_to_lab, "crystal_to_lab")
+    body_to_lab = body_to_crystal_from_load_face_normal(
+        outward_normal_lab, in_plane_reference_lab, load_face
+    )
+    return body_to_crystal_from_lab(c2l, body_to_lab)
+
+
 def body_to_crystal_from_lab_load_normal(
     crystal_to_lab,
     outward_normal_lab: Iterable[float],
@@ -265,6 +313,7 @@ class BlockCompressionConfig:
     mesh_shape: tuple[int, int, int] = (7, 19, 31)
     pressure_MPa: float = 10.0
     load_face: str = "z+"
+    support_mode: str = "frictionless"
     body_to_crystal: np.ndarray = field(default_factory=lambda: np.eye(3))
     stiffness_crystal_MPa: np.ndarray = field(default_factory=alpha_quartz_stiffness_aip2006_MPa)
     material_name: str = "alpha_quartz_AIP2006_30C"
@@ -284,6 +333,9 @@ class BlockCompressionConfig:
         if not math.isfinite(pressure) or pressure <= 0.0:
             raise ValueError("pressure_MPa must be finite and > 0 (compressive magnitude)")
         _, _, face = _face_info(self.load_face)
+        support_mode = str(self.support_mode).strip().lower()
+        if support_mode not in {"frictionless", "clamped"}:
+            raise ValueError("support_mode must be 'frictionless' or 'clamped'")
         U = validate_rotation_matrix(self.body_to_crystal, "body_to_crystal")
         D = validate_stiffness_matrix(self.stiffness_crystal_MPa, "stiffness_crystal_MPa").copy()
         D.setflags(write=False)
@@ -291,6 +343,7 @@ class BlockCompressionConfig:
         object.__setattr__(self, "mesh_shape", shape)
         object.__setattr__(self, "pressure_MPa", pressure)
         object.__setattr__(self, "load_face", face)
+        object.__setattr__(self, "support_mode", support_mode)
         object.__setattr__(self, "body_to_crystal", U)
         object.__setattr__(self, "stiffness_crystal_MPa", D)
         object.__setattr__(self, "material_name", str(self.material_name))
@@ -335,6 +388,7 @@ class BlockCompressionConfig:
             "pressure_MPa": self.pressure_MPa,
             "load_face": self.load_face,
             "support_face": self.support_face,
+            "support_mode": self.support_mode,
             "loaded_area_mm2": self.loaded_area_mm2,
             "resultant_force_body_N": self.resultant_force_body_N.tolist(),
             "resultant_force_crystal_N": self.resultant_force_crystal_N.tolist(),
@@ -367,6 +421,7 @@ def config_from_dict(data: dict) -> BlockCompressionConfig:
         mesh_shape=tuple(geometry.get("mesh_shape", (7, 19, 31))),
         pressure_MPa=loading.get("pressure_MPa", 10.0),
         load_face=loading.get("face", "z+"),
+        support_mode=data.get("boundary_conditions", {}).get("support_mode", "frictionless"),
         body_to_crystal=np.asarray(orientation.get("body_to_crystal", np.eye(3)), dtype=np.float64),
         stiffness_crystal_MPa=stiffness,
         material_name=str(material.get("name", material_id)),
@@ -389,6 +444,7 @@ __all__ = [
     "BlockCompressionConfig", "alpha_quartz_stiffness_aip2006_MPa",
     "alpha_quartz_stiffness_legacy_notebook_MPa",
     "body_to_crystal_from_lab", "body_to_crystal_from_lab_load_normal",
+    "body_to_crystal_from_lab_load_face_normal", "body_to_crystal_from_load_face_normal",
     "body_to_crystal_from_load_normal",
     "body_to_crystal_from_sample_orientation", "config_from_dict",
     "load_config_json", "rotate_stiffness_to_body", "sfepy_voigt_to_tensor4",

@@ -54,14 +54,25 @@ def build_region_and_bc_definitions(config: BlockCompressionConfig) -> tuple[dic
         "Anchor0": (_coordinate_query(anchor0, eps), "vertex"),
         "Anchor1": (_coordinate_query(anchor1, eps), "vertex"),
     }
-    ebcs = {
-        "support_normal_only": ("SupportFace", {f"u.{axis}": 0.0}),
-        "remove_body_translation": (
-            "Anchor0",
-            {f"u.{free_axes[0]}": 0.0, f"u.{free_axes[1]}": 0.0},
-        ),
-        "remove_body_spin": ("Anchor1", {f"u.{free_axes[1]}": 0.0}),
-    }
+    if config.support_mode == "clamped":
+        # Fully clamped support face: all three displacement components vanish.
+        ebcs = {
+            "clamped_support": (
+                "SupportFace", {"u.0": 0.0, "u.1": 0.0, "u.2": 0.0},
+            ),
+        }
+    else:
+        # Frictionless platen idealization: only normal displacement is fixed
+        # across the support face; three point constraints remove the remaining
+        # rigid translation/rotation modes without locking lateral expansion.
+        ebcs = {
+            "support_normal_only": ("SupportFace", {f"u.{axis}": 0.0}),
+            "remove_body_translation": (
+                "Anchor0",
+                {f"u.{free_axes[0]}": 0.0, f"u.{free_axes[1]}": 0.0},
+            ),
+            "remove_body_spin": ("Anchor1", {f"u.{free_axes[1]}": 0.0}),
+        }
     return regions, ebcs
 
 
@@ -78,11 +89,72 @@ def _make_sfepy_function_module():
     return sfepy_runtime_anchor
 
 
+_LINEAR_SOLVERS = {
+    "ls.scipy_superlu",
+    "ls.auto_direct",
+    "ls.scipy_umfpack",
+    "ls.mumps",
+}
+
+
+def validate_linear_solver(name: str) -> str:
+    """Validate the explicit SfePy direct-solver identifier."""
+    value = str(name).strip()
+    if value not in _LINEAR_SOLVERS:
+        raise ValueError(
+            f"Unsupported SfePy linear solver {value!r}; choose one of "
+            f"{', '.join(sorted(_LINEAR_SOLVERS))}."
+        )
+    return value
+
+
+
+
+def element_average_strain_energy_density(stress_qp, strain_qp, n_cells: int) -> np.ndarray:
+    """Compute per-element mean strain-energy density from SfePy QP fields.
+
+    SfePy stores stress and its energetically conjugate engineering-strain
+    vector in [11, 22, 33, 12, 13, 23] order. Their six-vector dot product
+    equals the tensor contraction sigma:epsilon (no extra shear factor).
+    The structured block mesh is affine per hex and uses the order-2 tensor
+    product Gauss rule, whose quadrature weights are equal; averaging the QP
+    energy values therefore gives the exact volume average for these cells.
+    """
+    n_cells = int(n_cells)
+    if n_cells <= 0:
+        raise ValueError("n_cells must be positive")
+
+    def reshape(values, name):
+        array = np.asarray(values, dtype=np.float64)
+        if array.size == 0 or array.size % (n_cells * 6):
+            raise ValueError(
+                f"{name} quadrature data must contain n_cells × n_qp × 6 values; "
+                f"received shape {array.shape}."
+            )
+        result = array.reshape(n_cells, -1, 6)
+        if result.shape[1] == 0 or not np.isfinite(result).all():
+            raise ValueError(f"{name} quadrature data are empty or non-finite")
+        return result
+
+    stress = reshape(stress_qp, "stress")
+    strain = reshape(strain_qp, "strain")
+    if stress.shape != strain.shape:
+        raise ValueError(
+            f"Stress and strain quadrature shapes differ: {stress.shape} vs {strain.shape}."
+        )
+    energy_qp = 0.5 * np.einsum("eqi,eqi->eq", stress, strain)
+    energy_average = np.mean(energy_qp, axis=1)
+    if not np.isfinite(energy_average).all():
+        raise ValueError("Non-finite element strain-energy density was computed")
+    return energy_average
+
+
 def solve_block_compression(
     config: BlockCompressionConfig,
     output_dir,
     *,
     verbose: bool = True,
+    linear_solver: str = "ls.scipy_superlu",
 ) -> Path:
     """Assemble, solve and write a SfePy VTK result; return the newest VTK path."""
     try:
@@ -97,6 +169,7 @@ def solve_block_compression(
             "where SfePy is installed (the same environment used for your previous FEM run)."
         ) from exc
 
+    linear_solver = validate_linear_solver(linear_solver)
     output_path = Path(output_dir).expanduser().resolve()
     output_path.mkdir(parents=True, exist_ok=True)
     regions, ebcs = build_region_and_bc_definitions(config)
@@ -124,6 +197,23 @@ def solve_block_compression(
         stress = problem.evaluate(
             "ev_cauchy_stress.i.Omega(quartz.D, u)",
             mode="el_avg", verbose=False, copy_materials=False,
+        )
+        # Compute strain energy at integration points before averaging. The
+        # product of element-averaged stress and strain is not, in general,
+        # the same as the volume-average of the local energy density.
+        strain_qp = problem.evaluate(
+            "ev_cauchy_strain.i.Omega(u)", mode="qp", verbose=False,
+        )
+        stress_qp = problem.evaluate(
+            "ev_cauchy_stress.i.Omega(quartz.D, u)", mode="qp",
+            verbose=False, copy_materials=False,
+        )
+        energy_density = element_average_strain_energy_density(
+            stress_qp, strain_qp, problem.domain.mesh.n_el,
+        )
+        out["strain_energy_density"] = Struct(
+            name="output_data", mode="cell",
+            data=energy_density.reshape(-1, 1, 1, 1, 1), dofs=None,
         )
         out["cauchy_strain"] = Struct(
             name="output_data", mode="cell", data=strain, dofs=None,
@@ -160,7 +250,7 @@ def solve_block_compression(
             ),
         },
         "solvers": {
-            "ls": ("ls.auto_direct", {}),
+            "ls": (linear_solver, {}),
             "newton": ("nls.newton", {"i_max": 1, "eps_a": 1e-10, "eps_r": 1.0}),
         },
         "options": {
@@ -192,4 +282,4 @@ def solve_block_compression(
     return vtk_files[-1]
 
 
-__all__ = ["build_region_and_bc_definitions", "solve_block_compression"]
+__all__ = ["build_region_and_bc_definitions", "element_average_strain_energy_density", "solve_block_compression", "validate_linear_solver"]

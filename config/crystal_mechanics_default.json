@@ -1,0 +1,32 @@
+{
+  "geometry": {
+    "dimensions_mm": [1.5, 9.0, 15.0],
+    "mesh_shape": [7, 19, 31]
+  },
+  "loading": {
+    "pressure_MPa": 10.0,
+    "face": "z+"
+  },
+  "orientation": {
+    "body_to_crystal": [
+      [1.0, 0.0, 0.0],
+      [0.0, 1.0, 0.0],
+      [0.0, 0.0, 1.0]
+    ]
+  },
+  "material": {
+    "model": "alpha_quartz_AIP2006_30C",
+    "name": "alpha_quartz_AIP2006_30C"
+  },
+  "provenance": {
+    "orientation_source": "crystal",
+    "outward_normal_crystal": [0.0, 0.0, 1.0],
+    "in_plane_reference_crystal": [1.0, 0.0, 0.0]
+  },
+  "boundary_conditions": {
+    "support_mode": "frictionless"
+  },
+  "solver": {
+    "linear": "ls.scipy_superlu"
+  }
+}

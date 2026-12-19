@@ -21,7 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--config", type=Path,
-        default=ROOT / "examples" / "crystal_mechanics" / "quartz_block_config.json",
+        default=ROOT / "config" / "crystal_mechanics_default.json",
         help="Path to model JSON configuration.",
     )
     parser.add_argument(
@@ -29,19 +29,35 @@ def main(argv: list[str] | None = None) -> int:
         default=ROOT / "results" / "crystal_mechanics",
         help="Directory for VTK and metadata outputs.",
     )
+    parser.add_argument(
+        "--linear-solver",
+        choices=("ls.scipy_superlu", "ls.auto_direct", "ls.scipy_umfpack", "ls.mumps"),
+        default=None,
+        help="SfePy linear solver backend (overrides the solver stored in the JSON configuration).",
+    )
     parser.add_argument("--open", action="store_true", help="Open the result in ParaView after solving.")
     parser.add_argument("--paraview", type=Path, default=None, help="Explicit path to paraview.exe / paraview executable.")
     args = parser.parse_args(argv)
 
     try:
+        config_payload = json.loads(args.config.read_text(encoding="utf-8-sig"))
         config = load_config_json(args.config)
+        configured_solver = config_payload.get("solver", {}).get("linear", "ls.scipy_superlu")
+        linear_solver = args.linear_solver or configured_solver
+        if linear_solver not in {"ls.scipy_superlu", "ls.auto_direct", "ls.scipy_umfpack", "ls.mumps"}:
+            raise ValueError(f"Unsupported linear solver in configuration: {linear_solver!r}")
         output_dir = args.output.resolve()
         print("Validated FEM configuration:")
         print(json.dumps(config.to_metadata(), ensure_ascii=False, indent=2))
-        vtk_path = solve_block_compression(config, output_dir, verbose=True)
+        vtk_path = solve_block_compression(config, output_dir, verbose=True, linear_solver=linear_solver)
         metadata_path = output_dir / "model_metadata.json"
+        metadata = config.to_metadata()
+        metadata["provenance"] = config_payload.get("provenance", {})
+        metadata["boundary_conditions"] = config_payload.get("boundary_conditions", {})
+        metadata["solver"] = {"linear": linear_solver}
+        metadata["configuration_file"] = str(args.config.resolve())
         metadata_path.write_text(
-            json.dumps(config.to_metadata(), ensure_ascii=False, indent=2),
+            json.dumps(metadata, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         print(f"\nFEM result: {vtk_path}")
