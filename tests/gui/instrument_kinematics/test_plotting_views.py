@@ -497,14 +497,16 @@ def test_vtk_scene_primitives_reuse_the_validated_domain_geometry():
     expected_table = transform_points(table_vertices(geometry), geometry)
     expected_sample = transform_points(sample_vertices(geometry), geometry)
     expected_ring = np.vstack([transform_points(path, geometry) for path in ring_paths(geometry)])
-    scene_table_points = np.vstack(scene.solids["table"])
+    # The mechanical reconstruction names the physical tabletop explicitly;
+    # the legacy schematic "table" collection remains empty for compatibility.
+    scene_table_points = np.vstack(scene.solids["support_upper_plate"])
     scene_sample_points = np.vstack(scene.solids["sample"])
     scene_ring_points = np.vstack(scene.solids["ring_face"])
 
     assert np.all(np.isfinite(scene_table_points))
     assert np.all(np.isfinite(scene_sample_points))
     assert np.all(np.isfinite(scene_ring_points))
-    assert scene.solids["table"]
+    assert scene.solids["support_upper_plate"]
     assert scene.solids["sample"]  # five faces: tabletop-contacting underside is omitted
     assert len(scene.solids["ring_face"]) == 384
     assert np.allclose(np.min(scene_table_points, axis=0), np.min(expected_table, axis=0))

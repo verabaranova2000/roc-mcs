@@ -1,13 +1,17 @@
-"""Shared geometric reconstruction of the sample-carrier support stack.
+"""Measured mechanical support reconstruction shared by geometry and VTK.
 
-The dimensions in this module are *visual reconstruction parameters*, not
-manufacturer dimensions.  They are intentionally shared by the VTK scene and
-the collision-clearance calculation so that the displayed stack and the
-clearance constraint cannot silently drift apart.
+The 100 x 95 mm tabletop, 100 x 100 mm lower plate, 72 mm press-column
+pitch, 20 mm lower-plate thickness, 33.5 mm ring axial thickness and 260 mm
+omega-housing diameter are taken from the supplied assembly drawing / user
+measurement. The rectangular web width is a separate editable reconstruction estimate. The full 491 mm displayed tie-column span is reconstructed from
+the vertical dimension chain in section A-A, not from the 194 mm segment alone. The individual column diameter, washer dimensions and web width are
+explicit editable visual estimates because the assembly drawing does not
+provide their part-detail dimensions.
 
-All coordinates are in mm.  The collision envelope is analytical for a full
-360 degree sweep about the horizontal psi axis and a fixed vertical omega
-cylinder.  No Qt, Matplotlib or VTK dependencies are used here.
+This module is renderer-independent. It also provides a conservative
+analytical lower-envelope check for the complete psi sweep so the visual
+support geometry and omega-housing clearance cannot drift apart.
+All coordinates are in mm.
 """
 from __future__ import annotations
 
@@ -22,7 +26,7 @@ RECOMMENDED_CLEARANCE_RESERVE_MM = 2.5
 
 @dataclass(frozen=True)
 class SupportAssemblyDimensions:
-    """Renderer reconstruction dimensions derived from existing table sizes."""
+    """Physical support dimensions consumed by the renderer and clearance model."""
 
     base_platform_length_mm: float
     base_platform_width_mm: float
@@ -36,42 +40,68 @@ class SupportAssemblyDimensions:
     platform_chamfer_mm: float
     disk_edge_recess_mm: float
     disk_depth_bias_mm: float
+    ring_web_length_mm: float
+    ring_web_width_mm: float
+    ring_web_thickness_mm: float
+    press_column_pitch_mm: float
+    press_column_height_mm: float
+    press_column_diameter_mm: float
+    washer_lower_outer_diameter_mm: float
+    washer_upper_outer_diameter_mm: float
+    washer_bore_diameter_mm: float
+    washer_lower_thickness_mm: float
+    washer_upper_thickness_mm: float
 
 
 def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
-    """Return the common display-only support dimensions for geometry ``g``.
+    """Return the one authoritative physical support reconstruction.
 
-    Length/width proportions are a constrained reconstruction from the
-    three-view annotated sketch.  Plate thickness reuses the existing table
-    thickness as the only available installation scale; it is not a claim
-    that the physical plates were measured to that thickness.
+    The lower plate is the 100 x 100 mm support plate. The upper platform is
+    the 100 x 95 mm tabletop. Both are centred on the sample-seat datum, so
+    the vertical omega axis passes through their common planform centre at
+    zero eccentricity. A single rectangular web joins the ring's lower
+    attachment to the table edge; the former pair of schematic triangular
+    gussets is not part of this reconstruction.
     """
-    r = float(g.ring_radius_mm)
+    table_l = float(g.table_length_mm)
     table_w = float(g.table_width_mm)
-    t = float(g.table_thickness_mm)
-    base_length = max(0.88 * r, 3.0 * table_w)
-    base_width = max(0.72 * r, 3.0 * table_w)
-    upper_length = 0.88 * base_length
-    upper_width = 0.84 * base_width
-    disk_radius = max(0.20 * r, 1.35 * 0.5 * math.hypot(
-        float(g.specimen_x_mm), float(g.specimen_y_mm)
-    ))
+    plate_l = float(g.support_plate_length_mm)
+    plate_w = float(g.support_plate_width_mm)
+    plate_t = float(g.support_plate_thickness_mm)
+    table_t = float(g.table_thickness_mm)
+    ring_web_length = max(0.0, float(g.ring_to_sample_mm) - 0.5 * table_l)
     return SupportAssemblyDimensions(
-        base_platform_length_mm=base_length,
-        base_platform_width_mm=base_width,
-        upper_platform_length_mm=upper_length,
-        upper_platform_width_mm=upper_width,
-        plate_thickness_mm=t,
-        # Existing table slab + green upper plate + red lower plate.
-        stack_depth_below_seat_mm=3.0 * t,
-        sample_carrier_radius_mm=disk_radius,
-        bracket_thickness_mm=max(1.0, 0.45 * t),
+        base_platform_length_mm=plate_l,
+        base_platform_width_mm=plate_w,
+        upper_platform_length_mm=table_l,
+        upper_platform_width_mm=table_w,
+        plate_thickness_mm=plate_t,
+        # Sample seat is on top of the washer stack; table and lower support
+        # plate are therefore below it by the washer total plus both plate
+        # thicknesses.
+        stack_depth_below_seat_mm=(
+            float(g.washer_lower_thickness_mm) + float(g.washer_upper_thickness_mm)
+            + table_t + plate_t
+        ),
+        sample_carrier_radius_mm=0.5 * float(g.washer_lower_outer_diameter_mm),
+        # Legacy bracket properties remain present for API compatibility;
+        # no pair of triangular brackets is generated by the current scene.
+        bracket_thickness_mm=plate_t,
         bracket_ring_angle_deg=140.0,
-        platform_chamfer_mm=max(1.2, 0.075 * min(upper_length, upper_width)),
-        # The carrier disk is a shallow insert in the rendered tabletop.
-        disk_edge_recess_mm=0.35,
-        # Small renderer-only bias prevents coincident sample/disk faces.
+        platform_chamfer_mm=max(2.0, 0.05 * min(table_l, table_w)),
+        disk_edge_recess_mm=float(g.washer_lower_thickness_mm),
         disk_depth_bias_mm=0.02,
+        ring_web_length_mm=ring_web_length,
+        ring_web_width_mm=float(g.ring_web_width_mm),
+        ring_web_thickness_mm=plate_t,
+        press_column_pitch_mm=float(g.press_column_pitch_mm),
+        press_column_height_mm=float(g.press_column_height_mm),
+        press_column_diameter_mm=float(g.press_column_diameter_mm),
+        washer_lower_outer_diameter_mm=float(g.washer_lower_outer_diameter_mm),
+        washer_upper_outer_diameter_mm=float(g.washer_upper_outer_diameter_mm),
+        washer_bore_diameter_mm=float(g.washer_bore_diameter_mm),
+        washer_lower_thickness_mm=float(g.washer_lower_thickness_mm),
+        washer_upper_thickness_mm=float(g.washer_upper_thickness_mm),
     )
 
 
@@ -80,14 +110,13 @@ def _rectangle_swept_lower_z(
 ) -> float | None:
     """Lowest z reached by a rectangular surface during a full psi sweep.
 
-    A point's coordinate along the horizontal psi axis is invariant.  Its
-    perpendicular (v,z) coordinates describe a circle about the psi axis.
-    The fixed vertical omega cylinder admits only the part of that circle
-    whose horizontal distance to its axis is <= omega_stage_radius_mm.
+    The local u coordinate along the horizontal psi axis is invariant. The
+    perpendicular (v,z) coordinates describe a circle around psi. Only the
+    portion of the orbit that lies inside the fixed omega cylinder contributes
+    to the support/collision envelope.
     """
     beta = math.radians(float(g.psi_bearing_deg))
     c, s = math.cos(beta), math.sin(beta)
-    # Resolve the physical omega-axis eccentricity in the psi-frame basis.
     e_u = float(g.omega_eccentricity_x_mm) * c + float(g.omega_eccentricity_y_mm) * s
     e_v = (
         -float(g.omega_eccentricity_x_mm) * s
@@ -95,8 +124,6 @@ def _rectangle_swept_lower_z(
         - float(g.carrier_transverse_offset_mm)
     )
 
-    # u is invariant under rotation about psi. Use the point of the plate
-    # nearest the omega axis; it maximizes the allowed v interval.
     u_closest = min(max(e_u, float(x_min)), float(x_max))
     du = abs(u_closest - e_u)
     radius = float(g.omega_stage_radius_mm)
@@ -116,52 +143,52 @@ def _rectangle_swept_lower_z(
         float(half_width),
     )
     if abs(v_nearest) >= orbit_radius:
-        # The point's circular orbit never enters the cylinder's radial
-        # footprint; this rectangle contributes no collision constraint.
         return None
-    z_axis = float(g.psi_axis_height_mm)
-    return z_axis - math.sqrt(max(0.0, orbit_radius * orbit_radius - v_nearest * v_nearest))
+    return float(g.psi_axis_height_mm) - math.sqrt(
+        max(0.0, orbit_radius * orbit_radius - v_nearest * v_nearest)
+    )
 
 
 def exact_minimum_omega_stage_top_clearance_mm(g) -> float:
-    """Unrounded minimum stage-top clearance for a complete 360° psi sweep.
+    """Unrounded minimum clearance for a complete 360° psi sweep.
 
-    The envelope includes the lower red platform's outer corners and the
-    existing table bridge.  The platform corners dominate for the nominal
-    proportions, but the bridge term keeps the result valid if the user
-    edits the table width or the derived support dimensions later.
+    The checked envelope includes the lower square support plate, tabletop
+    and the single rectangular ring-support web. The press columns extend
+    above the table and therefore do not contribute to the lower omega-stage
+    collision envelope.
     """
     dims = support_assembly_dimensions(g)
     seat_z = float(g.psi_axis_height_mm) - float(g.ring_radius_mm)
-    bracket_half = 0.5 * dims.bracket_thickness_mm
-    surfaces = (
+    half_table = 0.5 * dims.upper_platform_length_mm
+    half_plate = 0.5 * dims.base_platform_length_mm
+    half_width = 0.5 * max(dims.base_platform_width_mm, dims.upper_platform_width_mm)
+    surfaces = [
         _rectangle_swept_lower_z(
             g,
-            x_min=-0.5 * dims.base_platform_length_mm,
-            x_max=+0.5 * dims.base_platform_length_mm,
-            half_width=0.5 * dims.base_platform_width_mm,
+            x_min=-half_plate,
+            x_max=+half_plate,
+            half_width=half_width,
             depth_below_seat=dims.stack_depth_below_seat_mm,
         ),
-        # Conservative bounding prism for the two gusset plates around their
-        # lower attachment.  The ring-side endpoint lies on the ring radius;
-        # the intermediate triangle is a convex interpolation between it and
-        # the platform attachment. Expanding by half-thickness bounds the
-        # renderer's symmetric extrusion as well.
         _rectangle_swept_lower_z(
             g,
-            x_min=-0.5 * dims.base_platform_length_mm - bracket_half,
-            x_max=+0.5 * dims.base_platform_length_mm + bracket_half,
-            half_width=0.5 * dims.base_platform_width_mm + bracket_half,
-            depth_below_seat=dims.stack_depth_below_seat_mm + bracket_half,
+            x_min=-half_table,
+            x_max=+half_table,
+            half_width=0.5 * dims.upper_platform_width_mm,
+            depth_below_seat=(
+                float(g.washer_lower_thickness_mm) + float(g.washer_upper_thickness_mm)
+                + float(g.table_thickness_mm)
+            ),
         ),
-        _rectangle_swept_lower_z(
+    ]
+    if dims.ring_web_length_mm > 1.0e-12:
+        surfaces.append(_rectangle_swept_lower_z(
             g,
-            x_min=-0.5 * float(g.specimen_x_mm),
-            x_max=float(g.ring_to_sample_mm),
-            half_width=0.5 * float(g.table_width_mm),
-            depth_below_seat=float(g.table_thickness_mm),
-        ),
-    )
+            x_min=half_table,
+            x_max=half_table + dims.ring_web_length_mm,
+            half_width=0.5 * dims.ring_web_width_mm,
+            depth_below_seat=dims.stack_depth_below_seat_mm,
+        ))
     swept_minima = [z for z in surfaces if z is not None]
     if not swept_minima:
         return CLEARANCE_SAFETY_MARGIN_MM
@@ -172,27 +199,25 @@ def exact_minimum_omega_stage_top_clearance_mm(g) -> float:
 
 
 def minimum_omega_stage_top_clearance_mm(g) -> float:
-    """Conservative allowed minimum rounded upward to the GUI's 0.5 mm step."""
+    """Conservative allowed minimum rounded upward to 0.5 mm."""
     exact = exact_minimum_omega_stage_top_clearance_mm(g)
-    step = CLEARANCE_ROUNDING_STEP_MM
-    return math.ceil((exact - 1.0e-12) / step) * step
+    return math.ceil((exact - 1.0e-12) / CLEARANCE_ROUNDING_STEP_MM) * CLEARANCE_ROUNDING_STEP_MM
 
 
 def recommended_omega_stage_top_clearance_mm(g) -> float:
-    """Default/migration value with a visible reserve above the hard minimum."""
+    """Default/migration clearance with the documented 2.5 mm reserve."""
     minimum = minimum_omega_stage_top_clearance_mm(g)
-    step = CLEARANCE_ROUNDING_STEP_MM
     target = minimum + RECOMMENDED_CLEARANCE_RESERVE_MM
-    return math.ceil((target - 1.0e-12) / step) * step
+    return math.ceil((target - 1.0e-12) / CLEARANCE_ROUNDING_STEP_MM) * CLEARANCE_ROUNDING_STEP_MM
 
 
 def omega_stage_top_z(g) -> float:
-    """LAB Z coordinate of the fixed omega-housing top, below the support stack."""
+    """LAB Z of the fixed omega-housing top, below the complete support stack."""
     seat_z = float(g.psi_axis_height_mm) - float(g.ring_radius_mm)
     depth = support_assembly_dimensions(g).stack_depth_below_seat_mm
     return seat_z - depth - float(g.omega_stage_top_clearance_mm)
 
 
 def omega_stage_bottom_z(g) -> float:
-    """LAB Z coordinate of the fixed omega-housing bottom."""
+    """LAB Z of the fixed omega-housing bottom."""
     return omega_stage_top_z(g) - float(g.omega_stage_height_mm)

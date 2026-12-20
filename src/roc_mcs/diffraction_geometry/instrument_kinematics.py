@@ -6,8 +6,9 @@ attachment point.  In the nominal reconstruction this line is parallel to
 the horizontal azimuth axis; it therefore remains horizontal under the
 specified psi rotation and the outer vertical omega rotation.
 
-All lengths are mm; all angles are degrees.  Numeric dimensions are editable
-illustrative values, not measurements inferred from the concept sketch.
+All lengths are in millimetres and all angles are in degrees. The model keeps
+drawing dimensions, user measurements and reconstruction estimates explicitly
+distinguished.
 """
 from __future__ import annotations
 
@@ -25,10 +26,13 @@ _Z = np.array((0.0, 0.0, 1.0), dtype=float)
 
 @dataclass
 class InstrumentGeometry:
-    # Kinematic dimensions. D1 is sample-seat to ring-side attachment.
-    ring_to_sample_mm: float = 120.0
-    psi_axis_height_mm: float = 75.0
-    ring_radius_mm: float = 75.0
+    # D1 is the sample-seat to receiving-ring axis distance. 67 mm is an
+    # image-scaled top-view reconstruction: 50 mm half-table + 16.75 mm half
+    # ring axial width gives an almost flush ring/table plan relationship.
+    # The assembly drawing does not dimension D1 directly; keep it editable.
+    ring_to_sample_mm: float = 67.0
+    psi_axis_height_mm: float = 60.0
+    ring_radius_mm: float = 60.0
     psi_bearing_deg: float = 0.0
 
     # Position of the vertical omega axis relative to the nominal sample-seat
@@ -36,10 +40,11 @@ class InstrumentGeometry:
     omega_eccentricity_x_mm: float = 0.0
     omega_eccentricity_y_mm: float = 0.0
 
-    # Schematic envelope of the omega-stage housing; dimensions are not known.
-    omega_stage_radius_mm: float = 96.0
+    # Measured outer cylinder diameter is 260 mm; radius is shared by the
+    # omega housing and detector-scale reference envelope.
+    omega_stage_radius_mm: float = 130.0
     omega_stage_height_mm: float = 42.0
-    omega_stage_top_clearance_mm: float = 9.0
+    omega_stage_top_clearance_mm: float = 16.5
 
     # Motor pose.
     omega_deg: float = 0.0
@@ -47,11 +52,12 @@ class InstrumentGeometry:
 
     # Drawing dimensions of the receiving ring.
     ring_radial_width_mm: float = 4.0
-    ring_axial_thickness_mm: float = 5.0
+    ring_axial_thickness_mm: float = 33.5
 
-    # Table dimensions. The table top is the sample-seat plane.
-    table_width_mm: float = 18.0
-    table_thickness_mm: float = 3.0
+    # Physical table footprint. +u follows the sample-to-ring direction and
+    # +v is transverse to it. The upper washer face is the sample-seat plane; washers sit on the tabletop.
+    table_width_mm: float = 95.0
+    table_thickness_mm: float = 10.0
 
     # Intrinsic specimen dimensions. In its local frame x/y span the base and
     # z is the height; the local frame is yawed in the tabletop plane by chi.
@@ -60,7 +66,8 @@ class InstrumentGeometry:
     specimen_y_mm: float = 8.0
     specimen_z_mm: float = 20.0
 
-    # Fixed LAB beam height is an offset from the nominal table-top plane at psi=0.
+    # Fixed LAB beam height is an offset from the nominal sample-seat plane
+    # (upper face of the washer stack) at psi=0.
     # Keep this field in its historical positional slot for API compatibility.
     incident_beam_height_offset_mm: float = 0.0
 
@@ -227,6 +234,35 @@ class InstrumentGeometry:
     # The installed tube is fixed to Line focus; the effective spot is derived.
     tube_takeoff_angle_deg: float = 3.0
 
+    # Source-grounded mechanical reconstruction (all lengths in mm).  These
+    # fields are appended to preserve the positional API of older callers.
+    table_length_mm: float = 100.0
+    support_plate_length_mm: float = 100.0
+    support_plate_width_mm: float = 100.0
+    support_plate_thickness_mm: float = 20.0
+    press_column_pitch_mm: float = 72.0
+    # Full visible tie-column span is reconstructed from the vertical chain in
+    # section A-A: 20 + 65 + 194 + 208 + 4 = 491 mm (from lower plate
+    # underside to the upper press cap). The 194 mm segment alone is not the
+    # full column length. Keep this chain editable pending part drawings.
+    press_column_height_mm: float = 491.0
+    # The assembly drawing does not dimension the individual стойка diameter;
+    # 10 mm is a renderable reconstruction estimate, deliberately editable.
+    press_column_diameter_mm: float = 10.0
+    show_press_columns: bool = True
+    # Two washers are visible in the installation photo and section, but their
+    # diameters are not numerically dimensioned on the assembly drawing. Keep
+    # these estimates explicit/editable rather than implying measured values.
+    washer_lower_outer_diameter_mm: float = 50.0
+    washer_upper_outer_diameter_mm: float = 40.0
+    washer_bore_diameter_mm: float = 18.0
+    washer_lower_thickness_mm: float = 6.0
+    washer_upper_thickness_mm: float = 4.0
+    # Width of the single rectangular ring-to-platform web across the ring
+    # plane. It is a visual reconstruction estimate, independent of the
+    # 33.5 mm ring axial thickness dimension.
+    ring_web_width_mm: float = 33.5
+
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
 
@@ -299,6 +335,8 @@ class InstrumentGeometry:
             raise ValueError("diffraction_enabled должен быть логическим значением")
         if not isinstance(self.beam_observed_detector_dx_enabled, bool):
             raise ValueError("beam_observed_detector_dx_enabled должен быть логическим значением")
+        if not isinstance(self.show_press_columns, bool):
+            raise ValueError("show_press_columns должен быть логическим значением")
         if self.monochromator_asymmetry_mode not in {"alpha", "b"}:
             raise ValueError("monochromator_asymmetry_mode должен быть 'alpha' или 'b'")
         if self.beam_profile_reference not in {"before_si", "sample_plane"}:
@@ -346,7 +384,12 @@ class InstrumentGeometry:
             "ring_to_sample_mm", "psi_axis_height_mm", "ring_radius_mm",
             "omega_stage_radius_mm", "omega_stage_height_mm",
             "ring_radial_width_mm", "ring_axial_thickness_mm",
-            "table_width_mm", "table_thickness_mm",
+            "table_width_mm", "table_thickness_mm", "table_length_mm",
+            "support_plate_length_mm", "support_plate_width_mm", "support_plate_thickness_mm",
+            "press_column_pitch_mm", "press_column_height_mm", "press_column_diameter_mm",
+            "washer_lower_outer_diameter_mm", "washer_upper_outer_diameter_mm",
+            "washer_bore_diameter_mm", "washer_lower_thickness_mm", "washer_upper_thickness_mm",
+            "ring_web_width_mm",
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
@@ -380,15 +423,35 @@ class InstrumentGeometry:
             )
         if self.ring_radial_width_mm >= self.ring_radius_mm:
             raise ValueError("Радиальная ширина кольца должна быть меньше его радиуса")
+        if self.press_column_pitch_mm + self.press_column_diameter_mm >= min(
+            self.table_length_mm, self.table_width_mm, self.support_plate_length_mm,
+            self.support_plate_width_mm,
+        ):
+            raise ValueError("Квадрат стоек пресса не помещается на опорной платформе")
+        # Only the lower washer has a central bore. The upper washer is a
+        # solid seating disk, so its diameter is intentionally independent of
+        # the lower washer's bore diameter.
+        if self.washer_bore_diameter_mm >= self.washer_lower_outer_diameter_mm:
+            raise ValueError(
+                "Диаметр отверстия нижней шайбы должен быть меньше её наружного диаметра"
+            )
+        table_min_span = min(self.table_length_mm, self.table_width_mm)
+        for washer_name, washer_diameter in (
+            ("нижняя", self.washer_lower_outer_diameter_mm),
+            ("верхняя", self.washer_upper_outer_diameter_mm),
+        ):
+            if washer_diameter >= table_min_span:
+                raise ValueError(
+                    f"Наружный диаметр {washer_name} шайбы не помещается на поверхности столика"
+                )
         if self.specimen_position_radius_mm < 0.0:
             raise ValueError("Радиус-вектор положения образца должен быть неотрицательным")
         footprint_xy = _sample_footprint_table_xy(self)
-        # Preserve the existing tabletop outline: its rear edge is one half
-        # of the nominal specimen length behind s0.  A yaw/translation is
-        # accepted only when the complete rectangular footprint stays inside
-        # this finite support area; no unmeasured apron is invented.
-        table_x_min = -0.5 * float(self.specimen_x_mm)
-        table_x_max = float(self.ring_to_sample_mm)
+        # The physical tabletop is a finite 100 × 95 mm rectangle centred on
+        # the nominal sample-seat/omega-axis datum. Validate the complete
+        # specimen footprint against that measured planform.
+        table_x_min = -0.5 * float(self.table_length_mm)
+        table_x_max = +0.5 * float(self.table_length_mm)
         table_y_min = -0.5 * float(self.table_width_mm)
         table_y_max = +0.5 * float(self.table_width_mm)
         tol = 1.0e-9
@@ -396,7 +459,7 @@ class InstrumentGeometry:
                 or np.any(footprint_xy[:, 0] > table_x_max + tol)):
             raise ValueError(
                 "Полное основание образца не помещается на длине столика. "
-                "Уменьшите ρ, измените φ/χ или увеличьте D1. "
+                "Уменьшите ρ, измените φ/χ или используйте столик большего размера. "
                 f"Допустимый интервал X столика: [{table_x_min:.3f}, {table_x_max:.3f}] мм."
             )
         if (np.any(footprint_xy[:, 1] < table_y_min - tol)
@@ -432,8 +495,9 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
     """Construct geometry from JSON data and migrate an obsolete clearance.
 
     Older workbench configurations used the clearance only below the narrow
-    tabletop and commonly stored zero.  The current model includes two
-    reconstructed support plates; old values are migrated to a safe default
+    tabletop and commonly stored zero. The current model includes the physical
+    tabletop, lower support plate and washer stand-off; old values are migrated
+    to a safe default
     here, while direct interactive edits below the new minimum are rejected.
     """
     from .instrument_support_geometry import recommended_omega_stage_top_clearance_mm
@@ -466,6 +530,40 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
             "Для старой конфигурации дифракции сохранён прежний режим Брэгга: "
             "раньше выбор Лауэ/Брэгга отсутствовал. Для проходного эксперимента "
             "переключите «Геометрия эксперимента» на «Лауэ · прохождение»."
+        )
+    # Upgrade only the known schematic defaults shipped by the previous
+    # instrument-kinematics configuration. Custom/non-default user dimensions
+    # remain untouched. Motor angles, offsets, monochromator and detector data
+    # are never changed by this migration.
+    migrated_dimensions: list[str] = []
+    legacy_to_physical = {
+        "ring_to_sample_mm": (120.0, 67.0),
+        "ring_axial_thickness_mm": (5.0, 33.5),
+        "table_width_mm": (18.0, 95.0),
+        "table_thickness_mm": (3.0, 10.0),
+        "omega_stage_radius_mm": (96.0, 130.0),
+    }
+    def is_legacy_value(key: str, expected: float) -> bool:
+        try:
+            return key in payload and math.isclose(
+                float(payload[key]), expected, rel_tol=0.0, abs_tol=1.0e-9,
+            )
+        except (TypeError, ValueError):
+            return False
+
+    for key, (old_value, new_value) in legacy_to_physical.items():
+        if is_legacy_value(key, old_value):
+            payload[key] = new_value
+            migrated_dimensions.append(f"{key}: {old_value:g}→{new_value:g} мм")
+    if is_legacy_value("psi_axis_height_mm", 75.0) and is_legacy_value("ring_radius_mm", 75.0):
+        payload["psi_axis_height_mm"] = 60.0
+        payload["ring_radius_mm"] = 60.0
+        migrated_dimensions.append("кольцо: R 75→60 мм (Ø120 мм по сборочному чертежу)")
+    if migrated_dimensions:
+        notices.append(
+            "Схематические размеры прежней модели заменены реконструкцией по чертежу: "
+            + "; ".join(migrated_dimensions)
+            + ". Проверьте оценочную привязку D1 по месту."
         )
     geometry = InstrumentGeometry(**payload)
     minimum = recommended_omega_stage_top_clearance_mm(geometry)
@@ -612,15 +710,15 @@ def _rotate_about_line(points: np.ndarray, axis_point: np.ndarray,
 def incident_beam_point(g: InstrumentGeometry) -> np.ndarray:
     """Return a reference point on the fixed incident beam in LAB coordinates.
 
-    ``incident_beam_height_offset_mm`` is measured from the nominal upper
-    table surface (the sample-seat plane) at the reference pose ``psi = 0``.
+    ``incident_beam_height_offset_mm`` is measured from the sample-seat plane
+    (the upper face of the washer stack) at the reference pose ``psi = 0``.
     The beam is parallel to +X and remains fixed in LAB while the table and
     specimen move under the instrument's psi/omega kinematics.
     """
     g.validate()
-    nominal_table_top_z = float(g.psi_axis_height_mm - g.ring_radius_mm)
+    nominal_sample_seat_z = float(g.psi_axis_height_mm - g.ring_radius_mm)
     return np.array(
-        (0.0, 0.0, nominal_table_top_z + float(g.incident_beam_height_offset_mm)),
+        (0.0, 0.0, nominal_sample_seat_z + float(g.incident_beam_height_offset_mm)),
         dtype=float,
     )
 
@@ -630,7 +728,7 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
 
     LAB: +X is the incident-beam propagation direction; +Z is vertical.
     The table-arm reference line is parallel to the nominal horizontal psi axis.
-    The sample-seat point lies on the upper surface of the table.
+    The sample-seat point lies on the upper face of the washer stack.
     """
     g.validate()
     L, H, R = g.ring_to_sample_mm, g.psi_axis_height_mm, g.ring_radius_mm
@@ -772,28 +870,25 @@ def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
 
 
 def table_vertices(g: InstrumentGeometry) -> np.ndarray:
-    """Eight table corners; upper face coincides with the sample-seat plane.
+    """Eight corners of the measured 100 × 95 mm tabletop.
 
-    The rear edge preserves the original nominal support boundary: half the
-    specimen length behind the reference seat. A translated/yawed specimen
-    is validated against this finite surface; no unmeasured extension is added.
+    The two carrier washers sit on the tabletop and support the specimen.
+    Consequently the physical tabletop is below the sample-seat datum by the
+    washer-stack height; the planform centre remains on the vertical omega
+    axis at the zero pose.  No motor transform or diffraction equation changes.
     """
     q = nominal_points(g)
     u, v, n = q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
     seat = q["sample_seat"]
-    # Preserve the original tabletop outline instead of inventing a wider
-    # rear apron. If a yawed base would overhang this edge, the pose validator
-    # rejects it until the sample centre is translated into the support area.
-    x0 = -0.5 * g.specimen_x_mm
-    x1 = g.ring_to_sample_mm
-    half_w = 0.5 * g.table_width_mm
+    half_l = 0.5 * float(g.table_length_mm)
+    half_w = 0.5 * float(g.table_width_mm)
+    washer_stack = float(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm)
+    table_top_z = -washer_stack
     points = []
-    # Standard prism ordering: four corners on lower face, then upper face.
-    for x in (x0, x1):
+    for x in (-half_l, half_l):
         for y in (-half_w, half_w):
-            for z in (-g.table_thickness_mm, 0.0):
+            for z in (table_top_z - float(g.table_thickness_mm), table_top_z):
                 points.append(seat + x * u + y * v + z * n)
-    # Reorder to match the shared box edge/face topology.
     return np.asarray(points, dtype=float)[[0, 2, 6, 4, 1, 3, 7, 5]]
 
 
@@ -801,11 +896,11 @@ def sample_vertices(g: InstrumentGeometry) -> np.ndarray:
     """Return the upright specimen prism with a fully supported base.
 
     Vertices are expressed in the nominal reference geometry.  The base is
-    generated by the constrained homogeneous table-to-specimen transform:
-    polar in-plane translation + yaw about the tabletop normal.  No pitch or
+    generated by the constrained homogeneous sample-seat-to-specimen transform:
+    polar in-plane translation + yaw about the sample-seat normal. No pitch or
     roll is permitted, so all four lower corners remain coplanar with the
-    tabletop and validation guarantees that the complete footprint is inside
-    the support surface.
+    upper washer face; validation guarantees that the complete footprint is
+    inside the tabletop footprint.
     """
     q = nominal_points(g)
     table_basis = np.column_stack((
@@ -863,15 +958,17 @@ def self_test() -> None:
                 assert np.allclose(st.rotation.T @ st.rotation, np.eye(3), atol=1e-10)
                 assert math.isclose(float(np.linalg.det(st.rotation)), 1.0, abs_tol=1e-10)
 
-                # The specimen bottom and table top are the same geometric plane.
+                # The sample rests on the upper washer; the tabletop is one
+                # washer-stack height below the sample-seat datum.
                 specimen = transform_points(sample_vertices(g), g)
                 table = transform_points(table_vertices(g), g)
                 n = st.table_normal
                 seat = st.sample_seat
+                washer_stack = float(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm)
                 bottom_residual = (specimen[:4] - seat) @ n
                 table_top_residual = (table[[4, 5, 6, 7]] - seat) @ n
                 assert np.allclose(bottom_residual, 0.0, atol=tol)
-                assert np.allclose(table_top_residual, 0.0, atol=tol)
+                assert np.allclose(table_top_residual, -washer_stack, atol=tol)
 
                 # All distances within the ring/table/specimen rigid body are invariant.
                 refs = np.vstack((
@@ -956,8 +1053,8 @@ def self_test() -> None:
         ref_xy = (sample_vertices(g)[:4] - q["sample_seat"]) @ np.column_stack((
             q["table_arm_direction"], q["table_width_axis"]
         ))
-        assert np.all(ref_xy[:, 0] >= -0.5*g.specimen_x_mm-tol)
-        assert np.all(ref_xy[:, 0] <= g.ring_to_sample_mm+tol)
+        assert np.all(ref_xy[:, 0] >= -0.5*g.table_length_mm-tol)
+        assert np.all(ref_xy[:, 0] <= +0.5*g.table_length_mm+tol)
         assert np.all(np.abs(ref_xy[:, 1]) <= 0.5*g.table_width_mm+tol)
         assert np.allclose(st.sample_rotation[:, 2], st.table_normal, atol=tol)
 

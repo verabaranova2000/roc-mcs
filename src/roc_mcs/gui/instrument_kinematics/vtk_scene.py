@@ -235,7 +235,10 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "detector_metal": [], "detector_body": [],
         "detector_face": [], "detector_glass": [], "monochromator": [],
         "support_base_plate": [], "support_upper_plate": [],
-        "support_bracket": [], "sample_carrier_disk": [],
+        "support_bracket": [], "support_ring_web": [],
+        "press_column": [],
+        "sample_carrier_disk": [],
+        "sample_carrier_washer_lower": [], "sample_carrier_washer_upper": [],
     }
     translucent: dict[str, list[np.ndarray]] = {
         "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
@@ -323,14 +326,13 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             ))
             add_solid("ring_face", transform_points(face, geometry))
 
-    # Main support surfaces.  The specimen underside is coincident with the
+    # Main support surfaces. The specimen is seated on the washer stack, not
     # tabletop and is intentionally omitted to prevent z-fighting.  The two
     # broad plates are a renderer-only reconstruction of the annotated slide:
     # upper platform (green outline in the sketch) rests on the lower platform
     # attached to the receiving ring (red outline).  Their vertical faces are
     # exactly contiguous with the existing table slab: no geometry overlaps
     # and no new kinematic degree of freedom is introduced.
-    add_box("table", table)
     support_dims = support_assembly_dimensions(geometry)
     seat = q["sample_seat"]
     support_u = q["table_arm_direction"]
@@ -368,80 +370,202 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         add_line("support_plate_edges", np.vstack((lower, lower[0])))
         support_extent_points.extend((lower, upper))
 
-    # The existing table slab occupies [-table_thickness, 0].  Thus the green
-    # upper plate occupies [-2t,-t], and the red lower plate [-3t,-2t].
-    # Their broad footprints are reconstructed from the ring/table proportions.
+    def local_box_vertices(x0: float, x1: float, y0: float, y1: float,
+                           z0: float, z1: float) -> np.ndarray:
+        corners = np.asarray([
+            seat + x * support_u + y * support_v + z * support_n
+            for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)
+        ], dtype=float)
+        return transform_points(corners[[0, 2, 6, 4, 1, 3, 7, 5]], geometry)
+
+    def add_tabletop(material: str, length: float, width: float,
+                     z_bottom: float, z_top: float) -> None:
+        """Create the full rectangular tabletop; carrier washers sit on top."""
+        half_l, half_w = 0.5 * float(length), 0.5 * float(width)
+        corners = np.asarray((
+            (-half_l, -half_w), (half_l, -half_w),
+            (half_l, half_w), (-half_l, half_w),
+        ), dtype=float)
+        bottom = np.asarray([
+            seat + x * support_u + y * support_v + z_bottom * support_n
+            for x, y in corners
+        ])
+        top = np.asarray([
+            seat + x * support_u + y * support_v + z_top * support_n
+            for x, y in corners
+        ])
+        bottom = transform_points(bottom, geometry)
+        top = transform_points(top, geometry)
+        add_solid(material, bottom[::-1])
+        add_solid(material, top)
+        for i in range(4):
+            j = (i + 1) % 4
+            side = np.asarray((
+                seat + corners[i, 0] * support_u + corners[i, 1] * support_v + z_bottom * support_n,
+                seat + corners[j, 0] * support_u + corners[j, 1] * support_v + z_bottom * support_n,
+                seat + corners[j, 0] * support_u + corners[j, 1] * support_v + z_top * support_n,
+                seat + corners[i, 0] * support_u + corners[i, 1] * support_v + z_top * support_n,
+            ))
+            add_solid(material, transform_points(side, geometry))
+        add_line("support_plate_edges", np.vstack((top, top[0])))
+        add_line("support_plate_edges", np.vstack((bottom, bottom[0])))
+        support_extent_points.extend((bottom, top))
+
+    def add_washer(material: str, outer_diameter: float, inner_diameter: float,
+                   z_bottom: float, z_top: float) -> None:
+        """Build either an annular lower washer or a solid seating disk.
+
+        ``inner_diameter == 0`` is intentional for the upper seating washer:
+        it creates triangulated, fully covered top/bottom faces with no central
+        bore. Positive inner diameters retain the closed annular construction.
+        All vertices are generated in the same moving tabletop frame.
+        """
+        count = 96
+        angles = np.linspace(0.0, 2.0 * math.pi, count, endpoint=False)
+        ro, ri = 0.5 * float(outer_diameter), 0.5 * float(inner_diameter)
+        outer_low, outer_high = [], []
+        inner_low, inner_high = [], []
+        for angle in angles:
+            radial = math.cos(float(angle)) * support_u + math.sin(float(angle)) * support_v
+            outer_low.append(seat + ro * radial + z_bottom * support_n)
+            outer_high.append(seat + ro * radial + z_top * support_n)
+            if ri > 1.0e-12:
+                inner_low.append(seat + ri * radial + z_bottom * support_n)
+                inner_high.append(seat + ri * radial + z_top * support_n)
+        outer_low = transform_points(np.asarray(outer_low), geometry)
+        outer_high = transform_points(np.asarray(outer_high), geometry)
+
+        if ri <= 1.0e-12:
+            centre_low = transform_points(
+                (seat + z_bottom * support_n).reshape(1, 3), geometry
+            )[0]
+            centre_high = transform_points(
+                (seat + z_top * support_n).reshape(1, 3), geometry
+            )[0]
+            for i in range(count):
+                j = (i + 1) % count
+                # Outer cylindrical wall plus two closed radial-fan end faces.
+                add_solid(material, (outer_low[i], outer_low[j], outer_high[j], outer_high[i]))
+                add_solid(material, (centre_high, outer_high[i], outer_high[j]))
+                add_solid(material, (centre_low, outer_low[j], outer_low[i]))
+            support_extent_points.extend((outer_low, outer_high, centre_low.reshape(1, 3),
+                                          centre_high.reshape(1, 3)))
+            return
+
+        inner_low = transform_points(np.asarray(inner_low), geometry)
+        inner_high = transform_points(np.asarray(inner_high), geometry)
+        for i in range(count):
+            j = (i + 1) % count
+            add_solid(material, (outer_low[i], outer_low[j], outer_high[j], outer_high[i]))
+            add_solid(material, (inner_low[j], inner_low[i], inner_high[i], inner_high[j]))
+            add_solid(material, (outer_high[i], outer_high[j], inner_high[j], inner_high[i]))
+            add_solid(material, (inner_low[i], inner_low[j], outer_low[j], outer_low[i]))
+        support_extent_points.extend((outer_low, outer_high, inner_low, inner_high))
+
+    def add_press_column(x_offset: float, y_offset: float) -> None:
+        """Create one vertical tie column along the local tabletop normal."""
+        count = 32
+        radius = 0.5 * support_dims.press_column_diameter_mm
+        height = support_dims.press_column_height_mm
+        angles = np.linspace(0.0, 2.0 * math.pi, count, endpoint=False)
+        centre = seat + x_offset * support_u + y_offset * support_v + base_bottom_z * support_n
+        low, high = [], []
+        for angle in angles:
+            radial = radius * (math.cos(float(angle)) * support_u
+                               + math.sin(float(angle)) * support_v)
+            low.append(centre + radial)
+            high.append(centre + radial + height * support_n)
+        low = transform_points(np.asarray(low), geometry)
+        high = transform_points(np.asarray(high), geometry)
+        centre_low = transform_points(centre.reshape(1, 3), geometry)[0]
+        centre_high = transform_points((centre + height * support_n).reshape(1, 3), geometry)[0]
+        for i in range(count):
+            j = (i + 1) % count
+            add_solid("press_column", (low[i], low[j], high[j], high[i]))
+            add_solid("press_column", (centre_low, low[j], low[i]))
+            add_solid("press_column", (centre_high, high[i], high[j]))
+        support_extent_points.extend((low, high))
+
+    # The measured 20 mm lower support plate and the 10 mm reconstructed
+    # tabletop are separate stacked parts. The sample-seat/omega datum is the
+    # common planform centre; their faces meet without overlap or z-fighting.
+    washer_stack = float(
+        support_dims.washer_lower_thickness_mm + support_dims.washer_upper_thickness_mm
+    )
+    table_top_z = -washer_stack
+    table_bottom_z = table_top_z - float(geometry.table_thickness_mm)
+    base_top_z = table_bottom_z
+    base_bottom_z = base_top_z - plate_t
     add_chamfered_platform(
         "support_base_plate", support_dims.base_platform_length_mm,
         support_dims.base_platform_width_mm, support_dims.platform_chamfer_mm,
-        -stack_depth, -2.0 * plate_t,
+        base_bottom_z, base_top_z,
     )
-    add_chamfered_platform(
+    add_tabletop(
         "support_upper_plate", support_dims.upper_platform_length_mm,
-        support_dims.upper_platform_width_mm, 0.82 * support_dims.platform_chamfer_mm,
-        -2.0 * plate_t, -plate_t,
+        support_dims.upper_platform_width_mm, table_bottom_z, table_top_z,
     )
 
-    # Two triangular side gussets connect the receiving ring to the lower
-    # platform.  The 3-view sketch explicitly distinguishes these two orange
-    # holders from the press/support rods; only the ring-to-platform gussets
-    # are represented here.
-    bracket_angle = math.radians(support_dims.bracket_ring_angle_deg)
-    for side in (-1.0, 1.0):
-        ring_radial = (
-            math.cos(bracket_angle) * np.asarray((0.0, 0.0, 1.0))
-            + side * math.sin(bracket_angle) * support_v
+    # The ring's lower rectangular web is represented as one broad plate
+    # aligned to the ring axis, not as the former pair of triangular gussets.
+    # Its width is the drawing's 33.5 mm dimension along psi. A short upright
+    # end flange closes the joint against the ring's lower tangent.
+    if support_dims.ring_web_length_mm > 1.0e-9:
+        web_x0 = 0.5 * support_dims.upper_platform_length_mm
+        web_x1 = web_x0 + support_dims.ring_web_length_mm
+        web_half_w = 0.5 * support_dims.ring_web_width_mm
+        web = local_box_vertices(
+            web_x0, web_x1, -web_half_w, web_half_w,
+            base_bottom_z, base_top_z,
         )
-        ring_anchor = q["ring_center"] + float(geometry.ring_radius_mm) * ring_radial
-        base_xy = (
-            0.5 * support_dims.base_platform_length_mm - 1.5,
-            side * (0.5 * support_dims.base_platform_width_mm - 1.5),
+        add_box("support_ring_web", web)
+        support_extent_points.append(web)
+        flange_half_depth = max(2.5, 0.5 * support_dims.ring_web_thickness_mm)
+        flange = local_box_vertices(
+            float(geometry.ring_to_sample_mm) - flange_half_depth,
+            float(geometry.ring_to_sample_mm) + flange_half_depth,
+            -web_half_w, web_half_w, base_top_z, 0.0,
         )
-        base_top = seat + base_xy[0] * support_u + base_xy[1] * support_v - 2.0 * plate_t * support_n
-        base_bottom = base_top - plate_t * support_n
-        tri = np.asarray((base_top, base_bottom, ring_anchor), dtype=float)
-        normal = np.cross(tri[1] - tri[0], tri[2] - tri[0])
-        normal_norm = float(np.linalg.norm(normal))
-        if normal_norm > 1.0e-10:
-            normal /= normal_norm
-            half = 0.5 * support_dims.bracket_thickness_mm * normal
-            front = transform_points(tri + half, geometry)
-            back = transform_points(tri - half, geometry)
-            add_solid("support_bracket", front)
-            add_solid("support_bracket", back[::-1])
-            for i in range(3):
-                j = (i + 1) % 3
-                add_solid("support_bracket", (front[i], front[j], back[j], back[i]))
-            add_line("support_bracket_edges", np.vstack((front, front[0])))
-            add_line("support_bracket_edges", np.vstack((back, back[0])))
-            support_extent_points.extend((front, back))
-            markers.append((transform_points(base_top, geometry), "support_fastener", 1.25))
-            markers.append((transform_points(ring_anchor, geometry), "support_fastener", 1.25))
+        add_box("support_ring_web", flange)
+        support_extent_points.append(flange)
 
-    # Shallow circular sample-carrier insert on the tabletop.  Its top surface
-    # is biased by only 0.02 mm to avoid z-fighting with the omitted specimen
-    # underside; the insert is not part of the mechanics or clearance model.
-    disk_center = st.sample_base_center
-    disk_u, disk_v, disk_n = st.sample_u_direction, st.sample_v_direction, st.sample_normal
-    disk_radius = support_dims.sample_carrier_radius_mm
-    disk_bottom = -support_dims.disk_edge_recess_mm
-    disk_top = support_dims.disk_depth_bias_mm
-    disk_angles = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
-    disk_low = np.asarray([
-        disk_center + disk_radius * (math.cos(a) * disk_u + math.sin(a) * disk_v)
-        + disk_bottom * disk_n for a in disk_angles
-    ])
-    disk_high = np.asarray([
-        disk_center + disk_radius * (math.cos(a) * disk_u + math.sin(a) * disk_v)
-        + disk_top * disk_n for a in disk_angles
-    ])
-    for i in range(len(disk_angles)):
-        nxt = (i + 1) % len(disk_angles)
-        add_solid("sample_carrier_disk", (disk_low[i], disk_low[nxt], disk_high[nxt], disk_high[i]))
-        add_solid("sample_carrier_disk", (disk_center + disk_top * disk_n,
-                                          disk_high[i], disk_high[nxt]))
-    add_line("sample_carrier_edge", np.vstack((disk_high, disk_high[0])))
-    support_extent_points.extend((disk_low, disk_high))
+    # Four pneumatic-press tie columns. Their centres follow the 72 mm square
+    # pitch from the top view. The complete visible span is reconstructed from
+    # the A-A vertical dimension chain (20 + 65 + 194 + 208 + 4 = 491 mm);
+    # 194 mm is only one segment, not the full column length. The individual
+    # rod diameter is not dimensioned and remains an editable estimate.
+    # The JSON switch affects rendering only.
+    if geometry.show_press_columns:
+        pitch_half = 0.5 * support_dims.press_column_pitch_mm
+        for x_offset in (-pitch_half, pitch_half):
+            for y_offset in (-pitch_half, pitch_half):
+                add_press_column(x_offset, y_offset)
+
+    # Two separate annular washers stand on the tabletop. Their upper face
+    # defines the sample-seat plane (0 mm); the specimen underside is omitted
+    # from the renderer, so the shared contact plane does not z-fight.
+    lower_bottom = table_top_z
+    lower_top = table_top_z + float(support_dims.washer_lower_thickness_mm)
+    upper_top = lower_top + float(support_dims.washer_upper_thickness_mm)
+    add_washer(
+        "sample_carrier_washer_lower",
+        support_dims.washer_lower_outer_diameter_mm,
+        support_dims.washer_bore_diameter_mm,
+        lower_bottom, lower_top,
+    )
+    add_washer(
+        "sample_carrier_washer_upper",
+        support_dims.washer_upper_outer_diameter_mm,
+        0.0,  # solid upper seating disk: deliberately no central hole
+        lower_top, upper_top,
+    )
+    washer_edge_local = np.asarray([
+        seat + 0.5 * support_dims.washer_upper_outer_diameter_mm
+        * (math.cos(float(a)) * support_u + math.sin(float(a)) * support_v)
+        + upper_top * support_n
+        for a in np.linspace(0.0, 2.0 * math.pi, 97)
+    ], dtype=float)
+    add_line("sample_carrier_edge", transform_points(washer_edge_local, geometry))
 
     add_box("sample", specimen, skip_faces=(0,))
 
@@ -1172,9 +1296,12 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_marker": "#ED7A34",
             "detector_body": "#9BA9B0", "detector_face": "#C7D0D4",
             "machine_fastener": "#59676D",
-            "support_base_plate": "#AEB9BE", "support_upper_plate": "#D4DDE1",
-            "support_bracket": "#8D9BA1", "support_fastener": "#59676D",
+            "support_base_plate": "#87969D", "support_upper_plate": "#D4DDE1",
+            "support_bracket": "#8D9BA1", "support_ring_web": "#9AA8AE",
+            "support_fastener": "#59676D", "press_column": "#AAB7BD",
             "sample_carrier_disk": "#A8B6BC",
+            "sample_carrier_washer_lower": "#424B50",
+            "sample_carrier_washer_upper": "#D9E0E3",
         },
         "dark": {
             "omega_housing": "#86949B", "omega_rotor": "#B8C4C9",
@@ -1187,9 +1314,12 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_marker": "#F18A45",
             "detector_body": "#75858E", "detector_face": "#AAB7BE",
             "machine_fastener": "#46545D",
-            "support_base_plate": "#7C8B93", "support_upper_plate": "#AAB8BF",
-            "support_bracket": "#65767F", "support_fastener": "#46545D",
+            "support_base_plate": "#65757D", "support_upper_plate": "#AAB8BF",
+            "support_bracket": "#65767F", "support_ring_web": "#75858D",
+            "support_fastener": "#46545D", "press_column": "#9AA8AE",
             "sample_carrier_disk": "#899AA3",
+            "sample_carrier_washer_lower": "#303A40",
+            "sample_carrier_washer_upper": "#BEC9CE",
         },
     }
     return palettes["dark" if str(theme).lower() == "dark" else "light"].copy()
@@ -1286,9 +1416,13 @@ class InstrumentKinematicsVTKScene:
             "detector_zero_pointer": (0.32, 0.58, 0.12),
             "detector_marker": (0.46, 0.52, 0.20),
             "support_base_plate": (0.30, 0.66, 0.24),
-            "support_upper_plate": (0.30, 0.66, 0.24),
+            "support_upper_plate": (0.32, 0.64, 0.28),
             "support_bracket": (0.30, 0.66, 0.24),
+            "support_ring_web": (0.32, 0.66, 0.26),
+            "press_column": (0.36, 0.58, 0.36),
             "sample_carrier_disk": (0.36, 0.62, 0.22),
+            "sample_carrier_washer_lower": (0.25, 0.72, 0.28),
+            "sample_carrier_washer_upper": (0.38, 0.60, 0.42),
         }
         for material, polygons in data.solids.items():
             if polygons:

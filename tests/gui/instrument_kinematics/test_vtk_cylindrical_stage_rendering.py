@@ -113,33 +113,102 @@ def test_vtk_mechanical_palette_keeps_scale_drums_readable_in_both_themes():
     assert light["detector_zero_pointer"] != light["detector_zero"]
 
 
-def test_support_platforms_gussets_and_sample_carrier_follow_the_existing_rigid_body():
+def test_mechanical_table_web_washers_and_press_columns_follow_the_rigid_body():
     geometry = InstrumentGeometry()
     scene = build_instrument_scene_data(geometry, "light")
 
     assert len(scene.solids["support_base_plate"]) == 10
-    assert len(scene.solids["support_upper_plate"]) == 10
-    assert len(scene.solids["support_bracket"]) == 10
-    assert len(scene.solids["sample_carrier_disk"]) == 96 * 2
+    assert len(scene.solids["support_upper_plate"]) == 6
+    assert len(scene.solids["support_ring_web"]) == 12
+    assert len(scene.solids["support_bracket"]) == 0
+    assert len(scene.solids["press_column"]) == 4 * (32 * 3)
+    column_points = np.concatenate(scene.solids["press_column"], axis=0)
+    assert np.isclose(float(column_points[:, 2].min()), -40.0)
+    assert np.isclose(float(column_points[:, 2].max()), 451.0)
+    assert len(scene.solids["sample_carrier_disk"]) == 0
+    assert len(scene.solids["sample_carrier_washer_lower"]) == 96 * 4
+    assert len(scene.solids["sample_carrier_washer_upper"]) == 96 * 3
     assert len(scene.lines["support_plate_edges"]) == 4
-    assert len(scene.lines["support_bracket_edges"]) == 4
-    for key in ("support_base_plate", "support_upper_plate", "support_bracket", "sample_carrier_disk"):
+    assert len(scene.lines["support_bracket_edges"]) == 0
+    for key in (
+        "support_base_plate", "support_upper_plate", "support_ring_web",
+        "press_column", "sample_carrier_washer_lower", "sample_carrier_washer_upper",
+    ):
         assert _finite_polygons(scene.solids[key])
 
-    # At the nominal pose, the two plates are exactly stacked: red base
-    # [-9,-6] mm, green upper [-6,-3] mm, and the existing table starts at -3.
-    base_upper_face = scene.solids["support_base_plate"][0]
-    upper_upper_face = scene.solids["support_upper_plate"][0]
-    assert np.allclose(base_upper_face[:, 2], -6.0)
-    assert np.allclose(upper_upper_face[:, 2], -3.0)
-    table_bottom = min(float(poly[:, 2].min()) for poly in scene.solids["table"])
-    np.testing.assert_allclose(table_bottom, -3.0, atol=1e-9)
+    # Lower base plate [-40,-20], tabletop [-20,-10], lower washer [-10,-4],
+    # upper washer [-4,0]. The sample-seat datum remains z=0.
+    base_top = scene.solids["support_base_plate"][0]
+    table_bottom = scene.solids["support_upper_plate"][0]
+    table_top = scene.solids["support_upper_plate"][1]
+    assert np.allclose(base_top[:, 2], -20.0)
+    assert np.allclose(table_bottom[:, 2], -20.0)
+    assert np.allclose(table_top[:, 2], -10.0)
+    lower_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_lower"])
+    upper_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_upper"])
+    assert np.isclose(lower_washer_top_z, -4.0)
+    assert np.isclose(upper_washer_top_z, 0.0)
+
+    # The upper washer is a solid seating disk: its top is triangulated to the
+    # centre point rather than built as an annulus around a through-hole.
+    upper_top_faces = [
+        poly for poly in scene.solids["sample_carrier_washer_upper"]
+        if poly.shape == (3, 3) and np.allclose(poly[:, 2], 0.0)
+    ]
+    assert len(upper_top_faces) == 96
+    assert all(
+        np.any(np.linalg.norm(poly[:, :2], axis=1) < 1.0e-10)
+        for poly in upper_top_faces
+    )
+
+    # The washer stack is concentric with the sample-seat datum and omega axis
+    # in the zero pose, not merely close to it in screen coordinates.
+    from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
+    reference = nominal_points(geometry)
+    assert np.allclose(reference["omega_axis_point"], reference["sample_seat"])
+    washer_points = np.concatenate(scene.solids["sample_carrier_washer_lower"], axis=0)
+    assert np.allclose(washer_points[:, :2].mean(axis=0), reference["sample_seat"][:2], atol=1e-10)
 
     moved = build_instrument_scene_data(
         InstrumentGeometry(psi_deg=37.0, omega_deg=-21.0), "light"
     )
     assert not np.allclose(scene.solids["support_base_plate"][0], moved.solids["support_base_plate"][0])
-    assert not np.allclose(scene.solids["sample_carrier_disk"][0], moved.solids["sample_carrier_disk"][0])
+    assert not np.allclose(scene.solids["sample_carrier_washer_lower"][0],
+                           moved.solids["sample_carrier_washer_lower"][0])
+
+
+def test_washer_dimensions_drive_rendered_diameters_and_heights_independently():
+    geometry = InstrumentGeometry(
+        washer_lower_outer_diameter_mm=32.0,
+        washer_lower_thickness_mm=7.0,
+        washer_upper_outer_diameter_mm=44.0,
+        washer_upper_thickness_mm=5.0,
+    )
+    scene = build_instrument_scene_data(geometry, "light")
+    lower = np.concatenate(scene.solids["sample_carrier_washer_lower"], axis=0)
+    upper = np.concatenate(scene.solids["sample_carrier_washer_upper"], axis=0)
+
+    assert np.isclose(np.linalg.norm(lower[:, :2], axis=1).max(), 16.0)
+    assert np.isclose(np.linalg.norm(upper[:, :2], axis=1).max(), 22.0)
+    assert np.isclose(float(lower[:, 2].min()), -12.0)
+    assert np.isclose(float(lower[:, 2].max()), -5.0)
+    assert np.isclose(float(upper[:, 2].min()), -5.0)
+    assert np.isclose(float(upper[:, 2].max()), 0.0)
+
+
+def test_press_columns_are_controlled_by_the_json_geometry_switch_only():
+    enabled = InstrumentGeometry(show_press_columns=True)
+    disabled = InstrumentGeometry(show_press_columns=False)
+    scene_enabled = build_instrument_scene_data(enabled, "light")
+    scene_disabled = build_instrument_scene_data(disabled, "light")
+    assert len(scene_enabled.solids["press_column"]) == 384
+    assert len(scene_disabled.solids["press_column"]) == 0
+    # Rendering switch does not alter any kinematic axis or the support/table geometry.
+    from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
+    for key in ("sample_seat", "ring_center", "omega_axis_point", "psi_axis_point"):
+        assert np.allclose(nominal_points(enabled)[key], nominal_points(disabled)[key])
+    for key in ("support_base_plate", "support_upper_plate", "support_ring_web"):
+        assert len(scene_enabled.solids[key]) == len(scene_disabled.solids[key])
 
 
 def test_omega_scale_collar_height_is_reduced_without_changing_tick_count():

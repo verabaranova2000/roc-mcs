@@ -24,11 +24,14 @@ def test_default_support_reconstruction_is_stack_contiguous_and_minimum_is_analy
     geometry = InstrumentGeometry()
     dims = support_assembly_dimensions(geometry)
 
-    assert dims.stack_depth_below_seat_mm == pytest.approx(3.0 * geometry.table_thickness_mm)
+    assert dims.stack_depth_below_seat_mm == pytest.approx(
+        geometry.washer_lower_thickness_mm + geometry.washer_upper_thickness_mm
+        + geometry.table_thickness_mm + geometry.support_plate_thickness_mm
+    )
     assert dims.base_platform_width_mm > geometry.table_width_mm
     assert dims.upper_platform_width_mm < dims.base_platform_width_mm
-    assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(6.5)
-    assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(9.0)
+    assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(13.0)
+    assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(15.5)
     assert geometry.omega_stage_top_clearance_mm >= minimum_omega_stage_top_clearance_mm(geometry)
     assert omega_stage_top_z(geometry) == pytest.approx(
         geometry.psi_axis_height_mm - geometry.ring_radius_mm
@@ -40,9 +43,39 @@ def test_legacy_zero_clearance_config_is_migrated_explicitly():
     payload = asdict(InstrumentGeometry())
     payload["omega_stage_top_clearance_mm"] = 0.0
     migrated, notices = geometry_from_mapping(payload)
-    assert migrated.omega_stage_top_clearance_mm == pytest.approx(9.0)
+    assert migrated.omega_stage_top_clearance_mm == pytest.approx(15.5)
     assert len(notices) == 1
     assert "полного поворота ψ" in notices[0]
+    migrated.validate()
+
+
+
+
+def test_previous_schematic_geometry_defaults_migrate_without_changing_motor_pose():
+    legacy = asdict(InstrumentGeometry(
+        ring_to_sample_mm=120.0,
+        psi_axis_height_mm=75.0,
+        ring_radius_mm=75.0,
+        omega_stage_radius_mm=96.0,
+        omega_stage_top_clearance_mm=9.0,
+        ring_axial_thickness_mm=5.0,
+        table_width_mm=18.0,
+        table_thickness_mm=3.0,
+        omega_deg=-11.35,
+        psi_deg=-17.65,
+    ))
+    migrated, notices = geometry_from_mapping(legacy)
+    assert migrated.ring_to_sample_mm == pytest.approx(67.0)
+    assert migrated.psi_axis_height_mm == pytest.approx(60.0)
+    assert migrated.ring_radius_mm == pytest.approx(60.0)
+    assert migrated.omega_stage_radius_mm == pytest.approx(130.0)
+    assert migrated.ring_axial_thickness_mm == pytest.approx(33.5)
+    assert migrated.table_width_mm == pytest.approx(95.0)
+    assert migrated.table_thickness_mm == pytest.approx(10.0)
+    assert migrated.omega_stage_top_clearance_mm == pytest.approx(15.5)
+    assert migrated.omega_deg == pytest.approx(-11.35)
+    assert migrated.psi_deg == pytest.approx(-17.65)
+    assert any("Схематические размеры прежней модели" in notice for notice in notices)
     migrated.validate()
 
 
@@ -51,7 +84,7 @@ def test_clearance_envelope_covers_a_full_psi_sweep_with_eccentric_axis():
         psi_bearing_deg=31.0,
         omega_eccentricity_x_mm=4.0,
         omega_eccentricity_y_mm=-2.5,
-        omega_stage_top_clearance_mm=12.0,
+        omega_stage_top_clearance_mm=20.0,
     )
     dims = support_assembly_dimensions(geometry)
     beta = math.radians(geometry.psi_bearing_deg)
@@ -88,12 +121,20 @@ def test_clearance_envelope_covers_a_full_psi_sweep_with_eccentric_axis():
 
 
 def test_clearance_minimum_tracks_support_width_and_omega_radial_reach():
-    narrow = InstrumentGeometry(omega_stage_top_clearance_mm=8.0, table_width_mm=14.0)
-    wide = InstrumentGeometry(omega_stage_top_clearance_mm=12.0, table_width_mm=30.0)
+    narrow = InstrumentGeometry(omega_stage_top_clearance_mm=20.0, support_plate_width_mm=100.0)
+    wide = InstrumentGeometry(omega_stage_top_clearance_mm=20.0, support_plate_width_mm=120.0)
     assert minimum_omega_stage_top_clearance_mm(wide) > minimum_omega_stage_top_clearance_mm(narrow)
 
     small_radius = InstrumentGeometry(
-        omega_stage_radius_mm=18.0, omega_stage_top_clearance_mm=8.0,
+        omega_stage_radius_mm=18.0, omega_stage_top_clearance_mm=14.5,
     )
     assert math.isfinite(exact_minimum_omega_stage_top_clearance_mm(small_radius))
     small_radius.validate()
+
+
+def test_ring_web_width_is_an_independent_editable_dimension():
+    default = InstrumentGeometry()
+    custom = InstrumentGeometry(ring_web_width_mm=42.0)
+    assert support_assembly_dimensions(default).ring_web_width_mm == pytest.approx(33.5)
+    assert support_assembly_dimensions(custom).ring_web_width_mm == pytest.approx(42.0)
+    assert custom.ring_axial_thickness_mm == default.ring_axial_thickness_mm

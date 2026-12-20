@@ -38,14 +38,17 @@ def test_table_arm_stays_horizontal_for_axis_bearings_and_motor_poses(bearing, p
     assert abs(state(g).table_arm_direction[2]) < 2e-9
 
 
-def test_sample_lower_face_coincides_with_table_top_after_motion():
+def test_sample_lower_face_coincides_with_upper_washer_plane_after_motion():
     g = InstrumentGeometry(psi_bearing_deg=24.0, psi_deg=36.0, omega_deg=-52.0)
     st = state(g)
     sample = transform_points(sample_vertices(g), g)
     table = transform_points(table_vertices(g), g)
     normal = st.table_normal
     assert np.allclose((sample[:4] - st.sample_seat) @ normal, 0.0, atol=2e-9)
-    assert np.allclose((table[[4, 5, 6, 7]] - st.sample_seat) @ normal, 0.0, atol=2e-9)
+    assert np.allclose(
+        (table[[4, 5, 6, 7]] - st.sample_seat) @ normal,
+        -(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm), atol=2e-9,
+    )
 
 
 def test_specimen_is_an_upright_block_with_independent_xyz_dimensions():
@@ -82,7 +85,7 @@ def test_rigid_body_geometry_is_preserved_and_rotation_is_proper():
 
 
 def test_specimen_must_fit_table_width():
-    g = InstrumentGeometry(specimen_y_mm=20.0, table_width_mm=18.0)
+    g = InstrumentGeometry(specimen_y_mm=100.0, table_width_mm=95.0)
     with pytest.raises(ValueError, match="превышает ширину столика"):
         g.validate()
 
@@ -93,7 +96,7 @@ def test_full_internal_geometry_regression_matrix():
 
 
 def test_specimen_base_must_fit_table_arm_length():
-    g = InstrumentGeometry(ring_to_sample_mm=3.0, specimen_x_mm=8.0)
+    g = InstrumentGeometry(table_length_mm=100.0, specimen_x_mm=101.0)
     with pytest.raises(ValueError, match="не помещается на длине столика"):
         g.validate()
 
@@ -197,10 +200,10 @@ def test_sample_bottom_face_has_full_planar_contact_after_translation_yaw_and_mo
     st = state(g)
     specimen_lab = transform_points(sample_vertices(g), g)
     table_lab = transform_points(table_vertices(g), g)
-    # All four lower-face corners lie in the current table plane.
+    # All four lower-face corners lie in the current sample-seat plane (upper washer face).
     signed = (specimen_lab[:4] - st.sample_base_center) @ st.table_normal
     assert np.allclose(signed, 0.0, atol=2e-9)
-    # The bottom and table top normals are parallel and the whole base is
+    # The bottom and support-plane normals are parallel and the whole base is
     # contained in the finite support rectangle (validated in table coordinates).
     assert np.allclose(st.sample_normal, st.table_normal, atol=2e-9)
     assert np.allclose(table_lab[[4, 5, 6, 7]] @ st.table_normal,
@@ -242,23 +245,21 @@ def test_lab_sample_transform_matches_state_centre_and_frame_axes():
     assert np.allclose(transform[:3, 2], st.table_normal, atol=1e-12)
 
 def test_sample_cannot_be_placed_with_partial_table_support():
-    g = InstrumentGeometry(specimen_position_radius_mm=10.0,
+    g = InstrumentGeometry(specimen_position_radius_mm=47.0,
                            specimen_position_azimuth_deg=90.0)
     with pytest.raises(ValueError, match="Полное основание образца превышает ширину столика"):
         g.validate()
 
 
 def test_sample_yaw_remains_fully_supported_for_square_base():
-    # The nominal point is flush with the table's rear edge; shift the centre
-    # slightly toward +u before yaw so every corner remains supported.
+    # The specimen remains supported inside the measured 100 × 95 mm tabletop.
     g = InstrumentGeometry(specimen_position_radius_mm=2.0,
                            specimen_position_azimuth_deg=0.0,
                            specimen_yaw_deg=45.0)
     g.validate()
     xy = sample_vertices(g)[:4, :2]
-    rear_edge = -0.5 * g.specimen_x_mm
-    assert np.all(xy[:, 0] >= rear_edge - 1e-12)
-    assert np.all(xy[:, 0] <= g.ring_to_sample_mm + 1e-12)
+    assert np.all(xy[:, 0] >= -0.5*g.table_length_mm - 1e-12)
+    assert np.all(xy[:, 0] <= +0.5*g.table_length_mm + 1e-12)
     assert np.all(np.abs(xy[:, 1]) <= 0.5*g.table_width_mm + 1e-12)
 
 def test_omega_housing_top_is_referenced_to_bottom_of_complete_support_stack():
@@ -266,13 +267,15 @@ def test_omega_housing_top_is_referenced_to_bottom_of_complete_support_stack():
         psi_axis_height_mm=91.0,
         ring_radius_mm=67.0,
         table_thickness_mm=4.0,
-        omega_stage_top_clearance_mm=8.0,
+        omega_stage_top_clearance_mm=20.0,
     )
     _, upper = omega_stage_bounds(g)
     expected_seat_z = g.psi_axis_height_mm - g.ring_radius_mm
-    # Table slab + upper platform + lower platform; all three share the
-    # existing table-thickness scale. Clearance is measured below that stack.
-    assert upper[2] == pytest.approx(expected_seat_z - 3.0 * 4.0 - 8.0)
+    # The washer stand-off, tabletop and lower support plate are below the
+    # sample-seat datum. Clearance is measured below their complete stack.
+    stack_depth = (g.washer_lower_thickness_mm + g.washer_upper_thickness_mm
+                   + g.table_thickness_mm + g.support_plate_thickness_mm)
+    assert upper[2] == pytest.approx(expected_seat_z - stack_depth - 20.0)
 
 
 def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
@@ -281,7 +284,7 @@ def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
         g.validate()
 
 
-def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_table_top():
+def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_sample_seat():
     g = InstrumentGeometry(
         psi_axis_height_mm=91.0,
         ring_radius_mm=67.0,
@@ -296,6 +299,25 @@ def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_table_top():
     g.psi_deg = 38.0
     g.omega_deg = -27.0
     assert np.allclose(incident_beam_point(g), (0.0, 0.0, expected_z))
+
+
+def test_upper_seating_disk_is_not_constrained_by_lower_washer_bore():
+    # The upper washer is solid. Its diameter is independent of the lower
+    # washer diameter and bore as long as both components fit the tabletop.
+    geometry = InstrumentGeometry(
+        washer_lower_outer_diameter_mm=32.0,
+        washer_bore_diameter_mm=18.0,
+        washer_upper_outer_diameter_mm=44.0,
+    )
+    geometry.validate()
+
+    invalid_lower = InstrumentGeometry(
+        washer_lower_outer_diameter_mm=18.0,
+        washer_bore_diameter_mm=18.0,
+        washer_upper_outer_diameter_mm=16.0,
+    )
+    with pytest.raises(ValueError, match="отверстия нижней шайбы"):
+        invalid_lower.validate()
 
 
 def test_incident_beam_height_offset_must_be_finite():
@@ -342,6 +364,11 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "monochromator_focus_short_mm", "monochromator_focus_long_mm",
         "monochromator_focus_azimuth_deg", "tube_takeoff_angle_deg",
         "beam_observed_detector_dx_enabled", "monochromator_asymmetry_mode",
+        "table_length_mm", "support_plate_length_mm", "support_plate_width_mm",
+        "support_plate_thickness_mm", "press_column_pitch_mm", "press_column_height_mm",
+        "press_column_diameter_mm", "show_press_columns", "washer_lower_outer_diameter_mm",
+        "washer_upper_outer_diameter_mm", "washer_bore_diameter_mm",
+        "washer_lower_thickness_mm", "washer_upper_thickness_mm", "ring_web_width_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

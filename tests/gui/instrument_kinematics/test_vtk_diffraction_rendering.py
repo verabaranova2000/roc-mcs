@@ -99,15 +99,23 @@ def test_vtk_actor_preparation_fades_sample_and_builds_detail_actors():
     enabled = scene.prepare(InstrumentGeometry(diffraction_enabled=True), "light")
     assert enabled["detail_active"] is True
     assert len(enabled["detail_actors"]) == 6
-    # The sample is the third non-empty solid material in the stable scene
-    # material order (ring, table, sample). It is faded only for a valid overlay.
-    sample_actor = enabled["actors"][2]
+    # Resolve the sample actor from the current non-empty solid-material order.
+    # The mechanical reconstruction adds several support solids before the
+    # specimen, so a positional actor index is not a stable material contract.
+    enabled_solid_order = [
+        key for key, polygons in enabled["data"].solids.items() if polygons
+    ]
+    sample_actor_index = enabled_solid_order.index("sample")
+    sample_actor = enabled["actors"][sample_actor_index]
     assert np.isclose(sample_actor.GetProperty().GetOpacity(), 0.18)
 
     disabled = scene.prepare(InstrumentGeometry(diffraction_enabled=False), "light")
     assert disabled["detail_active"] is False
     assert disabled["detail_actors"] == []
-    sample_actor_disabled = disabled["actors"][2]
+    disabled_solid_order = [
+        key for key, polygons in disabled["data"].solids.items() if polygons
+    ]
+    sample_actor_disabled = disabled["actors"][disabled_solid_order.index("sample")]
     assert np.isclose(sample_actor_disabled.GetProperty().GetOpacity(), 1.0)
 
 
