@@ -43,6 +43,10 @@ class InstrumentSceneData:
     detail_lines: dict[str, tuple[np.ndarray, ...]] | None = None
     detail_bounds: tuple[float, float, float, float, float, float] | None = None
     detail_caption: str = ""
+    # The exact domain result used to create translucent detector polygons.
+    # Exposed so snapshots and future tools consume the same geometry rather
+    # than independently rebuilding a subtly different occluder approximation.
+    diffracted_beam: Any | None = None
 
 
 def _polygon(points) -> np.ndarray:
@@ -1359,6 +1363,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         detail_translucent={key: tuple(value) for key, value in detail_translucent.items()},
         detail_lines={key: tuple(value) for key, value in detail_lines.items()},
         detail_bounds=detail_bounds, detail_caption=detail_caption,
+        diffracted_beam=diffracted_beam,
     )
 
 

@@ -63,17 +63,21 @@ class InstrumentPlotToolsWidget(QWidget):
     # Kept as a compatibility signal for callers from intermediate builds.
     # Projection switching is deliberately not exposed as four extra toolbar buttons.
     projection_requested = pyqtSignal(bool)
+    scan_capture_requested = pyqtSignal()
 
     _PLOT_BUTTON_SIZE = 32
     _VTK_BUTTON_SIZE = 27
     _PLOT_TOOLBAR_HEIGHT = 40
     _VTK_TOOLBAR_HEIGHT = 32
 
-    def __init__(self, *, include_orientation: bool = False, parent=None):
+    def __init__(
+        self, *, include_orientation: bool = False, capture_enabled: bool | None = None, parent=None,
+    ):
         super().__init__(parent)
         self.setObjectName("InstrumentPlotToolsWidget")
         self._theme = resolve_theme(parent if parent is not None else self)
         self._include_orientation = bool(include_orientation)
+        self._capture_enabled = self._include_orientation if capture_enabled is None else bool(capture_enabled)
         self._scene_available = True
         self._button_size = self._VTK_BUTTON_SIZE if self._include_orientation else self._PLOT_BUTTON_SIZE
         self._icon_px = self._icon_size()
@@ -112,6 +116,16 @@ class InstrumentPlotToolsWidget(QWidget):
         )
         self.reset_view_button.clicked.connect(self.reset_view_requested.emit)
         row.addWidget(self.reset_view_button)
+
+        self.capture_scan_button = None
+        if self._capture_enabled:
+            self.capture_scan_button = self._button(
+                "scan_capture.svg",
+                "Сделать снимок детектора для текущей геометрии и добавить его в ленту Scans",
+                name="instrumentCaptureDetectorScan",
+            )
+            self.capture_scan_button.clicked.connect(self.scan_capture_requested.emit)
+            row.addWidget(self.capture_scan_button)
 
         self.orientation_button = None
         self.orientation_btn = None  # Name-compatible with ROI Explorer's VTK toolbar.
@@ -270,6 +284,10 @@ class InstrumentPlotToolsWidget(QWidget):
         self.reset_view_button.setIcon(svg_icon(
             ICON_DIR / "zoom_out_map.svg", color=foreground, widget=self.reset_view_button,
         ))
+        if self.capture_scan_button is not None:
+            self.capture_scan_button.setIcon(svg_icon(
+                ICON_DIR / "scan_capture.svg", color=foreground, widget=self.capture_scan_button,
+            ))
         if self.orientation_button is not None:
             self.orientation_button.setIcon(svg_icon(
                 ICON_DIR / "vtk_camera_perspective.svg", color=foreground,

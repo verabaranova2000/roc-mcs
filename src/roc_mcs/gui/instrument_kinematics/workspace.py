@@ -11,13 +11,15 @@ from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QHBoxLayout, QMenu, QMdiArea, QMdiSubWindow, QSizePolicy,
-    QLabel, QToolButton, QVBoxLayout, QWidget,
+    QLabel, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
     load_workspace_layout_settings,
     save_workspace_layout_settings,
 )
+from roc_mcs.gui.components.icon_provider import svg_icon
+from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 
 
@@ -700,7 +702,10 @@ class LayoutPreviewButton(QToolButton):
 
 
 class InstrumentWorkspaceWidget(QWidget):
-    """Toolbar + four independent MDI views; parameter controls live in main window."""
+    """Toolbar + four MDI views and a resizable, session-scoped Scans strip."""
+
+    scan_capture_requested = pyqtSignal()
+    restore_scan_requested = pyqtSignal(str)
 
     def __init__(self, geometry, parent=None):
         super().__init__(parent)
@@ -710,6 +715,8 @@ class InstrumentWorkspaceWidget(QWidget):
         self._view_panels: dict[str, QWidget] = {}
         self._window_buttons: dict[str, QToolButton] = {}
         self._layout_previews: dict[str, LayoutPreviewButton] = {}
+        self._scan_panel_last_height = 176
+        self._scan_session = None
 
         # Create the MDI area before wiring toolbar actions to its bound methods.
         # Accessing self.mdi_area in clicked.connect(...) evaluates the attribute
@@ -784,6 +791,21 @@ class InstrumentWorkspaceWidget(QWidget):
             "Окна перемещаются внутри правой рабочей области."
         )
         row.addWidget(self.windows_button)
+
+        self.scans_toggle_button = QToolButton(toolbar)
+        self.scans_toggle_button.setObjectName("instrumentScansPanelToggle")
+        self.scans_toggle_button.setText("Scans")
+        self.scans_toggle_button.setCheckable(True)
+        self.scans_toggle_button.setChecked(False)
+        self.scans_toggle_button.setAutoRaise(True)
+        self.scans_toggle_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.scans_toggle_button.setIconSize(QSize(15, 15))
+        self.scans_toggle_button.setIcon(svg_icon(ICON_DIR / "scan_filmstrip.svg", widget=self.scans_toggle_button))
+        self.scans_toggle_button.setToolTip(
+            "Показать или скрыть нижнюю ленту геометрических снимков детектора"
+        )
+        self.scans_toggle_button.toggled.connect(self.set_scans_visible)
+        row.addWidget(self.scans_toggle_button)
         row.addStretch(1)
 
         from PyQt6.QtWidgets import QWidgetAction
@@ -802,7 +824,25 @@ class InstrumentWorkspaceWidget(QWidget):
             self._layout_previews[mode] = preview
 
         root.addWidget(toolbar)
-        root.addWidget(self.mdi_area, 1)
+
+        # Scans is deliberately outside QMdiArea: it spans the complete right
+        # work area and can be resized independently without changing the A/B/C/D
+        # MDI layout or adding a fifth pseudo-window to its persistence model.
+        self.content_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.content_splitter.setObjectName("instrumentWorkspaceVerticalSplitter")
+        self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.addWidget(self.mdi_area)
+        from .scan_widgets import ScanFilmstripWidget
+        self.scans_panel = ScanFilmstripWidget(self.content_splitter)
+        self.scans_panel.setMinimumHeight(112)
+        self.content_splitter.addWidget(self.scans_panel)
+        self.scans_panel.hide()
+        self.content_splitter.setStretchFactor(0, 1)
+        self.content_splitter.setStretchFactor(1, 0)
+        self.content_splitter.splitterMoved.connect(self._remember_scans_panel_height)
+        root.addWidget(self.content_splitter, 1)
+        self.scans_panel.restore_configuration_requested.connect(self.restore_scan_requested.emit)
+
         self._create_view_panels(geometry)
         self._create_windows_menu()
 
@@ -810,6 +850,64 @@ class InstrumentWorkspaceWidget(QWidget):
         self.mdi_area.layout_choice_changed.connect(self._sync_layout_previews)
         self._style_toolbar()
         self._sync_layout_previews(self.mdi_area.layout_choice)
+
+    def set_scan_session(self, session) -> None:
+        """Attach the main-window-owned in-memory scan collection."""
+        self._scan_session = session
+        self.scans_panel.set_session(session)
+
+    def refresh_scans(self, *, show: bool = False) -> None:
+        """Refresh the filmstrip after capture/import/rename/delete."""
+        self.scans_panel.refresh()
+        if show:
+            self.set_scans_visible(True)
+
+    def set_scans_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        if visible:
+            self.scans_panel.show()
+            sizes = self.content_splitter.sizes()
+            total = sum(sizes) if sizes else self.content_splitter.height()
+            if total < 220:
+                QTimer.singleShot(0, self._apply_scans_splitter_sizes)
+            else:
+                target = min(max(112, self._scan_panel_last_height), max(112, int(total * 0.42)))
+                self.content_splitter.setSizes([max(160, total - target), target])
+        else:
+            sizes = self.content_splitter.sizes()
+            if len(sizes) > 1 and sizes[1] >= 100:
+                self._scan_panel_last_height = int(sizes[1])
+            self.scans_panel.hide()
+        self.scans_toggle_button.blockSignals(True)
+        self.scans_toggle_button.setChecked(visible)
+        self.scans_toggle_button.blockSignals(False)
+
+    def _apply_scans_splitter_sizes(self) -> None:
+        if not self.scans_panel.isVisible():
+            return
+        total = max(220, self.content_splitter.height())
+        target = min(max(112, self._scan_panel_last_height), max(112, int(total * 0.42)))
+        self.content_splitter.setSizes([max(160, total - target), target])
+
+    def _remember_scans_panel_height(self, _position: int, _index: int) -> None:
+        sizes = self.content_splitter.sizes()
+        if len(sizes) > 1 and sizes[1] >= 100:
+            self._scan_panel_last_height = int(sizes[1])
+
+    def restore_scans_panel_state(self, *, visible: bool, height: int | None = None) -> None:
+        if height is not None:
+            try:
+                self._scan_panel_last_height = max(112, min(520, int(height)))
+            except (TypeError, ValueError, OverflowError):
+                self._scan_panel_last_height = 176
+        if visible:
+            self.set_scans_visible(True)
+
+    def scans_panel_height(self) -> int:
+        sizes = self.content_splitter.sizes()
+        if self.scans_panel.isVisible() and len(sizes) > 1 and sizes[1] >= 100:
+            return int(sizes[1])
+        return int(self._scan_panel_last_height)
 
     def _create_view_panels(self, geometry) -> None:
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -960,7 +1058,11 @@ class InstrumentWorkspaceWidget(QWidget):
             layout.setContentsMargins(1, 1, 1, 1)
             layout.setSpacing(0)
 
-            tools = InstrumentPlotToolsWidget(include_orientation=(key == "d"), parent=panel)
+            tools = InstrumentPlotToolsWidget(
+                include_orientation=(key == "d"), capture_enabled=(key == "d"), parent=panel,
+            )
+            if key == "d":
+                tools.scan_capture_requested.connect(self.scan_capture_requested.emit)
             layout.addWidget(tools, 0)
             panel.tools_widget = tools
             panel.panel_title = title
@@ -1147,5 +1249,10 @@ class InstrumentWorkspaceWidget(QWidget):
         self._theme = apply_widget_palette(self, requested)
         for panel in self._view_panels.values():
             panel.tools_widget.apply_theme(self._theme)
+        self.scans_panel.apply_theme(self._theme)
+        self.scans_toggle_button.setIcon(svg_icon(
+            ICON_DIR / "scan_filmstrip.svg", color=theme_colors(self._theme)["text"],
+            widget=self.scans_toggle_button,
+        ))
         self._style_toolbar()
 

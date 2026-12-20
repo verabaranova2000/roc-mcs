@@ -22,8 +22,8 @@ def test_sidebar_exposes_editable_washer_dimensions_in_table_and_support_group()
                 for target in node.targets)
     )
     group_source = ast.get_source_segment(source, parameter_groups) or ""
-    table_start = group_source.index('"СТОЛИК И КРЕПЛЕНИЕ"')
-    next_group = group_source.find('"ОБРАЗЕЦ"', table_start)
+    table_start = group_source.index('"Столик и крепление"')
+    next_group = group_source.find('"Образец"', table_start)
     table_group = group_source[table_start:next_group]
 
     for key in (

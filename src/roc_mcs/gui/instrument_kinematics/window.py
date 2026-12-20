@@ -50,6 +50,9 @@ from roc_mcs.gui.components.paste_aware_spinbox import (
     PasteAwareIntSpinBox as QSpinBox,
 )
 from roc_mcs.gui.instrument_kinematics.workspace import InstrumentWorkspaceWidget
+from roc_mcs.gui.instrument_kinematics.scan_session import (
+    ScanCaptureError, ScanSession, capture_detector_snapshot,
+)
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
     load_workspace_layout_settings,
@@ -269,6 +272,9 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._sidebar_width = 350
         self._ui_preferences: dict = {}
         self._rendered_model = InstrumentGeometry(**asdict(self.geometry_model))
+        # Scan images and their exact geometry are transient until an explicit
+        # export is requested in the Scans manager.  Never auto-write them.
+        self.scan_session = ScanSession()
         try:
             self._ui_preferences = load_workspace_layout_settings("instrument_kinematics")
         except Exception:
@@ -366,12 +372,92 @@ class InstrumentKinematicsWindow(QMainWindow):
         # Set per-child collapsibility only after both splitter widgets exist.
         self._build_parameter_sidebar()
         self.workspace = InstrumentWorkspaceWidget(self.geometry_model, self.main_splitter)
+        self.workspace.set_scan_session(self.scan_session)
+        self.workspace.scan_capture_requested.connect(self._capture_detector_scan)
+        self.workspace.restore_scan_requested.connect(self._restore_detector_scan)
         self.main_splitter.addWidget(self.workspace)
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setSizes([self._sidebar_width, 1120])
         self.main_splitter.splitterMoved.connect(lambda *_: self._schedule_ui_preferences_save())
+
+    def _capture_detector_scan(self) -> None:
+        """Capture the last successfully rendered detector footprint + geometry."""
+        requested_configuration = asdict(self.geometry_model)
+        if self._refresh_timer.isActive():
+            self._refresh_timer.stop()
+            self._refresh_views()
+        if asdict(self._rendered_model) != requested_configuration:
+            QMessageBox.warning(
+                self, "Снимок не создан",
+                "Текущая конфигурация не прошла обновление сцены. "
+                "Снимок не создан, чтобы не записать изображение от другой геометрии.",
+            )
+            return
+        geometry = InstrumentGeometry(**asdict(self._rendered_model))
+        try:
+            snapshot = capture_detector_snapshot(
+                geometry, sequence=self.scan_session.next_sequence,
+            )
+            stored = self.scan_session.add(snapshot)
+        except (ScanCaptureError, ValueError, TypeError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Не удалось сделать снимок детектора", str(exc))
+            return
+        except Exception as exc:
+            # Keep unexpected model/renderer failures visible to the researcher
+            # while leaving the in-memory collection unchanged.
+            QMessageBox.critical(
+                self, "Ошибка снимка детектора",
+                f"Снимок не добавлен в текущую сессию.\n{type(exc).__name__}: {exc}",
+            )
+            return
+        self.workspace.refresh_scans(show=True)
+        self.status_label.setText(
+            f"Добавлен {stored.label} · геометрический снимок детектора · {self.scan_session.count} в сессии"
+        )
+        self.status_label.setToolTip(
+            "Сохранены дискретная геометрическая маска (видимый/затенённый след), "
+            "полная конфигурация InstrumentGeometry и координаты матрицы LAB. "
+            "Это не экспериментальные photon counts и не измеренная RCI-топограмма. "
+            "Данные пока находятся только в памяти; используйте Менеджер снимков → Сохранить… "
+            "для явного экспорта."
+        )
+
+    def _restore_detector_scan(self, scan_id: str) -> None:
+        """Atomically restore a snapshot's complete InstrumentGeometry."""
+        snapshot = self.scan_session.get(str(scan_id))
+        if snapshot is None:
+            QMessageBox.warning(
+                self, "Снимок не найден",
+                "Выбранный снимок больше не находится в текущей сессии.",
+            )
+            self.workspace.refresh_scans()
+            return
+        try:
+            candidate, migration_notices = geometry_from_mapping(snapshot.configuration)
+            candidate.validate()
+            self._set_model(candidate)
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Не удалось восстановить конфигурацию",
+                f"Снимок «{snapshot.label}» сохранён, но его конфигурация не применена.\n\n"
+                f"{type(exc).__name__}: {exc}\n\n"
+                "Текущая геометрия оставлена без изменений.",
+            )
+            return
+        self.status_label.setText(
+            f"Восстановлена конфигурация {snapshot.label} · снимок #{snapshot.sequence:03d}"
+        )
+        tooltip = (
+            f"Конфигурация восстановлена из снимка от {snapshot.captured_at}. "
+            f"Z детектора={snapshot.detector_z_mm:+.3f} мм; "
+            f"γD={snapshot.detector_angle_deg:+.3f}°. "
+            "Изображение снимка осталось в ленте; восстановление не удаляет и не перезаписывает снимок."
+        )
+        if migration_notices:
+            tooltip += "\nМиграция формата: " + "; ".join(migration_notices)
+        self.status_label.setToolTip(tooltip)
 
     def _settings_dialog_value_keys(self) -> tuple[str, ...]:
         return INSTRUMENT_SETTINGS_KEYS
@@ -2582,6 +2668,11 @@ class InstrumentKinematicsWindow(QMainWindow):
                         section.setExpanded(bool(states[key]))
             visible = bool(preferences.get("sidebar_visible", True))
             self._set_sidebar_visible(visible, persist=False)
+            scans_visible = bool(preferences.get("scans_panel_visible", False))
+            scans_height = preferences.get("scans_panel_height", 176)
+            self.workspace.restore_scans_panel_state(
+                visible=scans_visible, height=scans_height,
+            )
         finally:
             self._restoring_ui_preferences = False
 
@@ -2616,6 +2707,8 @@ class InstrumentKinematicsWindow(QMainWindow):
                     self._sidebar_width = int(sizes[0])
             preferences["sidebar_width"] = int(self._sidebar_width)
             preferences["sidebar_visible"] = bool(self.sidebar_toggle_button.isChecked())
+            preferences["scans_panel_visible"] = not self.workspace.scans_panel.isHidden()
+            preferences["scans_panel_height"] = int(self.workspace.scans_panel_height())
             preferences["parameter_sections_expanded"] = {
                 key: section.isExpanded() for key, section in self._sections.items()
             }
