@@ -453,8 +453,125 @@ def reflection_plane_sections(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class InstrumentSampleFrame:
+    """Immutable specimen orientation snapshot shared by instrument and FEM GUIs.
+
+    Matrices use column vectors: ``body_to_lab`` maps Body→LAB and
+    ``body_to_crystal`` maps Body→crystal-Cartesian.  The pressure vector is
+    the inward normal to the tabletop, expressed in the three frames.
+    ``reflection_polygons_body`` are optional exact Bragg-plane intersections
+    converted from the instrument renderer's authoritative LAB polygons.
+    """
+
+    geometry: InstrumentGeometry
+    cell: object
+    sample_orientation: SampleOrientation
+    body_to_lab: np.ndarray
+    crystal_to_lab: np.ndarray
+    body_to_crystal: np.ndarray
+    pressure_direction_body: np.ndarray
+    pressure_direction_lab: np.ndarray
+    pressure_direction_crystal: np.ndarray
+    cut_normal_body: np.ndarray
+    reference_direction_body: np.ndarray
+    sample_center_lab: np.ndarray
+    reflection_polygons_body: tuple[np.ndarray, ...]
+
+
+def instrument_sample_frame_from_mapping(data: dict) -> InstrumentSampleFrame:
+    """Build the exact current specimen frame from an Instrument Kinematics JSON mapping.
+
+    This reuses the same ``InstrumentGeometry.state()``, cut orientation and
+    plate-to-specimen mounting convention as diffraction calculations.
+    Optical subsystems (monochromator and detector) are disabled only on a
+    shallow copy because they do not participate in specimen orientation; the
+    caller's mapping and the motor/cut/sample parameters are not modified.
+    """
+    from .instrument_kinematics import geometry_from_mapping
+
+    if not isinstance(data, dict):
+        raise TypeError("Конфигурация Instrument Kinematics должна быть JSON-объектом")
+    payload = dict(data)
+    payload["monochromator_enabled"] = False
+    payload["detector_enabled"] = False
+    geometry, _notices = geometry_from_mapping(payload)
+    cell = _cell_from_geometry(geometry)
+    orientation = _sample_orientation_from_geometry(geometry)
+    instrument_state = state(geometry)
+
+    body_to_lab = np.array(instrument_state.sample_rotation, dtype=np.float64, copy=True)
+    crystal_to_lab = np.array(
+        _crystal_to_lab_at_pose(geometry, orientation), dtype=np.float64, copy=True
+    )
+    body_to_crystal = crystal_to_lab.T @ body_to_lab
+
+    pressure_lab = -_unit(instrument_state.table_normal, "Нормаль столика LAB")
+    pressure_body = body_to_lab.T @ pressure_lab
+    pressure_crystal = crystal_to_lab.T @ pressure_lab
+    cut_normal_body = body_to_crystal.T @ orientation.surface_normal_crystal
+    reference_crystal = cell.direct_direction(orientation.in_plane_uvw_reference)
+    reference_body = body_to_crystal.T @ reference_crystal
+
+    for name, matrix in (("body_to_lab", body_to_lab),
+                         ("crystal_to_lab", crystal_to_lab),
+                         ("body_to_crystal", body_to_crystal)):
+        if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+            raise ValueError(f"{name}: ожидалась конечная матрица 3×3")
+        if not np.allclose(matrix.T @ matrix, np.eye(3), atol=2.0e-9, rtol=0.0):
+            raise ValueError(f"{name}: матрица преобразования не ортогональна")
+        if not math.isclose(float(np.linalg.det(matrix)), 1.0, abs_tol=2.0e-9, rel_tol=0.0):
+            raise ValueError(f"{name}: матрица должна быть правым вращением")
+
+    # The current sample mount defines Body +Z as the tabletop normal.  A
+    # discrepancy indicates a broken mounting convention, not a user setting.
+    if not np.allclose(pressure_body, (0.0, 0.0, -1.0), atol=2.0e-8, rtol=0.0):
+        raise RuntimeError(
+            "Нормаль столика не совпадает с +Zbody установленного образца: "
+            f"получено направление давления Body={pressure_body.tolist()}"
+        )
+    if not np.allclose(cut_normal_body, (1.0, 0.0, 0.0), atol=2.0e-8, rtol=0.0):
+        raise RuntimeError(
+            "Нормаль среза не совпала с +Xbody согласно PLATE_TO_SPECIMEN: "
+            f"получено {cut_normal_body.tolist()}"
+        )
+
+    polygons_body: tuple[np.ndarray, ...] = ()
+    if geometry.diffraction_enabled:
+        sections = reflection_plane_sections(geometry, max_half_planes=1)
+        center = np.asarray(instrument_state.sample_center, dtype=np.float64)
+        polygons_body = tuple(
+            np.array((np.asarray(poly) - center) @ body_to_lab, dtype=np.float64, copy=True)
+            for poly in sections.polygons_lab_mm
+        )
+
+    arrays = {
+        "body_to_lab": body_to_lab,
+        "crystal_to_lab": crystal_to_lab,
+        "body_to_crystal": body_to_crystal,
+        "pressure_direction_body": pressure_body,
+        "pressure_direction_lab": pressure_lab,
+        "pressure_direction_crystal": pressure_crystal,
+        "cut_normal_body": cut_normal_body,
+        "reference_direction_body": reference_body,
+        "sample_center_lab": np.array(instrument_state.sample_center, dtype=np.float64, copy=True),
+    }
+    for value in arrays.values():
+        value.setflags(write=False)
+    frozen_polygons = []
+    for polygon in polygons_body:
+        polygon.setflags(write=False)
+        frozen_polygons.append(polygon)
+    return InstrumentSampleFrame(
+        geometry=geometry, cell=cell, sample_orientation=orientation,
+        reflection_polygons_body=tuple(frozen_polygons), **arrays,
+    )
+
+
 __all__ = [
     "InstrumentDiffractionResult",
+    "InstrumentSampleFrame",
+    "instrument_sample_frame_from_mapping",
     "ReflectionPlaneSections",
     "calculate_instrument_reflection",
     "reflection_plane_sections",

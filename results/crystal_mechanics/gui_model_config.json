@@ -18,20 +18,37 @@
   "orientation": {
     "body_to_crystal": [
       [
-        1.0,
-        0.0,
-        0.0
+        0.5000000000000001,
+        -0.2625802805237664,
+        0.8252585027008569
       ],
       [
-        0.0,
-        1.0,
-        0.0
+        0.8660254037844388,
+        0.15160079564428416,
+        -0.47646321868536723
       ],
       [
-        0.0,
-        0.0,
-        1.0
+        -9.526945947515e-17,
+        0.9529264373707345,
+        0.3032015912885681
       ]
+    ]
+  },
+  "visualization": {
+    "orientation_objects": [
+      {
+        "kind": "plane",
+        "indices": [
+          0,
+          1,
+          0
+        ],
+        "offset_mm": 0.0,
+        "id": "836e350ff0224b5a96a7cbfe6de181d4",
+        "color": "#e6a23c",
+        "opacity": 0.24,
+        "visible": true
+      }
     ]
   },
   "material": {
@@ -39,17 +56,8 @@
     "name": "alpha_quartz_AIP2006_30C"
   },
   "provenance": {
-    "orientation_source": "crystal",
-    "outward_normal_crystal": [
-      0.0,
-      0.0,
-      1.0
-    ],
-    "in_plane_reference_crystal": [
-      1.0,
-      0.0,
-      0.0
-    ]
+    "orientation_source": "instrument_config",
+    "instrument_config_path": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\config\\instrument_kinematics_nominal.json"
   },
   "boundary_conditions": {
     "loaded_face": "body z+",

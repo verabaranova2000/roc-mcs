@@ -19,6 +19,9 @@ from PyQt6.QtWidgets import (
 from roc_mcs.diffraction_geometry.kinematics import (
     build_cell_geometry, build_sample_orientation, build_surface_orientation,
 )
+from roc_mcs.diffraction_geometry.instrument_diffraction import (
+    instrument_sample_frame_from_mapping,
+)
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.paste_aware_spinbox import (
     PasteAwareDoubleSpinBox, PasteAwareIntSpinBox,
@@ -32,6 +35,7 @@ from roc_mcs.mechanics.linear_elasticity import (
     validate_stiffness_matrix,
 )
 from roc_mcs.mechanics.vtk_results import read_vtk_dataset, summarize_result_field
+from .orientation_angle_diagram import CutOrientationAnglesWidget
 from .workspace import CrystalMechanicsWorkspace
 
 
@@ -50,6 +54,9 @@ class CrystalMechanicsWindow(QMainWindow):
         self._theme = resolve_theme(self)
         self._updating = False
         self._last_config: dict | None = None
+        self._instrument_frame = None
+        self._instrument_config_path: Path | None = None
+        self._orientation_objects: list[dict] = []
         self.setObjectName("CrystalMechanicsMainWindow")
         self.setWindowTitle("ROC-MCS · Crystal Mechanics FEM Workbench")
         self.setMinimumSize(1180, 760)
@@ -164,10 +171,17 @@ class CrystalMechanicsWindow(QMainWindow):
         therefore dereference ``self.workspace`` before it exists.
         """
         self.edges_check.toggled.connect(self.workspace.set_edges)
+        manager = self.workspace.panels["c"].object_manager
+        if manager is not None:
+            manager.objects_changed.connect(self._on_orientation_objects_changed)
+            manager.set_objects(self._orientation_objects)
         for axis, spin in self.slice_spins.items():
             spin.valueChanged.connect(
                 lambda value, axis_name=axis: self.workspace.set_slice_position(axis_name, value)
             )
+
+    def _on_orientation_objects_changed(self, objects):
+        self._orientation_objects = [dict(item) for item in objects]
 
     def _section(self, title: str, expanded=True, info: str | None = None):
         section = CollapsibleSection(title, expanded=expanded, parent=self.sidebar_scroll.widget())
@@ -215,9 +229,11 @@ class CrystalMechanicsWindow(QMainWindow):
             for val in (1.5, 9.0, 15.0)
         ]
         self.mesh_spins = [self._int_spin(section.body, val, 2, 400) for val in (7, 19, 31)]
-        form.addRow("Xbody · ширина", self.dimension_spins[0])
-        form.addRow("Ybody · длина", self.dimension_spins[1])
-        form.addRow("Размер Zbody", self.dimension_spins[2])
+        # Mounting convention shared with Instrument Kinematics:
+        # +n -> +Xbody (thickness), +u -> +Ybody (width), +v -> +Zbody (height).
+        form.addRow("Xbody · толщина", self.dimension_spins[0])
+        form.addRow("Ybody · ширина", self.dimension_spins[1])
+        form.addRow("Zbody · высота", self.dimension_spins[2])
         form.addRow("Узлов по X", self.mesh_spins[0])
         form.addRow("Узлов по Y", self.mesh_spins[1])
         form.addRow("Узлов по Z", self.mesh_spins[2])
@@ -276,6 +292,7 @@ class CrystalMechanicsWindow(QMainWindow):
         self.orientation_mode.addItem("Векторы в LAB + матрица crystal→LAB", "lab")
         self.orientation_mode.addItem("Срез (hkl), [uvw], twist и miscut в системе кристалла", "cut")
         self.orientation_mode.addItem("Срез + нормаль/азимут держателя в LAB (геометрия дифракции)", "surface_lab")
+        self.orientation_mode.addItem("Из конфига Instrument Kinematics (полная поза образца)", "instrument_config")
         form.addRow("Источник ориентации", self.orientation_mode)
         section.content_layout.addLayout(form)
         self.orientation_stack = QStackedWidget(section.body)
@@ -283,14 +300,171 @@ class CrystalMechanicsWindow(QMainWindow):
         self.orientation_stack.addWidget(self._build_manual_orientation_page(section.body, lab=True))
         self.orientation_stack.addWidget(self._build_cut_orientation_page(section.body))
         self.orientation_stack.addWidget(self._build_surface_lab_orientation_page(section.body))
+        self.orientation_stack.addWidget(self._build_instrument_config_orientation_page(section.body))
+        self.orientation_stack.setCurrentIndex(self.orientation_mode.currentIndex())
         section.content_layout.addWidget(self.orientation_stack)
-        self.orientation_mode.currentIndexChanged.connect(self.orientation_stack.setCurrentIndex)
-        self.orientation_mode.currentIndexChanged.connect(self._update_orientation_preview)
+        self.orientation_mode.currentIndexChanged.connect(self._on_orientation_mode_changed)
         self.orientation_preview = QLabel(section.body)
         self.orientation_preview.setObjectName("crystalMechanicsOrientationPreview")
         self.orientation_preview.setWordWrap(True)
         self.orientation_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         section.content_layout.addWidget(self.orientation_preview)
+        # Prefer the experiment's saved orientation when it is available.
+        # The imported geometry is then visible in panel C from the first frame.
+        default_config = self.project_root / "config" / "instrument_kinematics_nominal.json"
+        if default_config.is_file():
+            try:
+                self._load_instrument_config(
+                    default_config, switch_mode=True, update_preview=False,
+                    apply_specimen_geometry=True,
+                )
+            except Exception as exc:
+                self.instrument_config_status_label.setText(
+                    f"Не удалось загрузить конфигурацию по умолчанию: {exc}"
+                )
+                self.instrument_config_status_label.setStyleSheet("color:#b44b45;")
+        self._on_orientation_mode_changed(self.orientation_mode.currentIndex())
+
+    def _on_orientation_mode_changed(self, index: int):
+        """Keep the orientation editor and load-face control physically consistent."""
+        if hasattr(self, "orientation_stack"):
+            self.orientation_stack.setCurrentIndex(int(index))
+        instrument_mode = self.orientation_mode.currentData() == "instrument_config"
+        if hasattr(self, "load_face_combo"):
+            # In the imported instrument frame Body +Z is the tabletop normal;
+            # the pressure normal is therefore fixed to the top face Zbody+.
+            self.load_face_combo.setEnabled(not instrument_mode)
+            if instrument_mode:
+                top_index = self.load_face_combo.findData("z+")
+                if top_index >= 0 and self.load_face_combo.currentIndex() != top_index:
+                    self.load_face_combo.setCurrentIndex(top_index)
+        self._update_orientation_preview()
+
+    def _build_instrument_config_orientation_page(self, parent):
+        """Select and import a saved Instrument Kinematics geometry snapshot."""
+        page = QWidget(parent)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(5)
+
+        self.instrument_config_path_edit = QLineEdit(
+            str(self.project_root / "config" / "instrument_kinematics_nominal.json"), page
+        )
+        self.instrument_config_path_edit.setObjectName("crystalMechanicsInstrumentConfigPath")
+        self.instrument_config_path_edit.setReadOnly(True)
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.instrument_config_path_edit, 1)
+        browse = QToolButton(page)
+        browse.setText("…")
+        browse.setToolTip("Выбрать JSON-конфигурацию Instrument Kinematics")
+        browse.setFixedWidth(30)
+        browse.clicked.connect(self._browse_instrument_config)
+        path_row.addWidget(browse)
+        layout.addLayout(path_row)
+
+        buttons = QHBoxLayout()
+        self.import_instrument_config_button = QPushButton("Импортировать ориентацию", page)
+        self.import_instrument_config_button.clicked.connect(self._import_instrument_config_from_ui)
+        buttons.addWidget(self.import_instrument_config_button)
+        open_source = QPushButton("Открыть конфиг", page)
+        open_source.clicked.connect(self._open_instrument_config)
+        buttons.addWidget(open_source)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        self.instrument_cut_angle_diagram = CutOrientationAnglesWidget(page)
+        layout.addWidget(self.instrument_cut_angle_diagram)
+        self.instrument_config_status_label = QLabel(
+            "Источник не загружен. Выберите конфигурацию Instrument Kinematics.", page
+        )
+        self.instrument_config_status_label.setWordWrap(True)
+        self.instrument_config_status_label.setObjectName("crystalMechanicsInstrumentConfigStatus")
+        layout.addWidget(self.instrument_config_status_label)
+        note = QLabel(
+            "Используется монтажный контракт Instrument Kinematics: +n среза → +Xbody "
+            "(толщина), +u → +Ybody (ширина), +v → +Zbody (высота). Давление действует "
+            "по −Zbody, перпендикулярно столику. Азимут дифрагированного луча не является "
+            "дополнительным углом поворота образца.", page,
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addStretch(1)
+        return page
+
+    def _update_cut_angle_diagram(self, *_):
+        if not hasattr(self, "cut_angle_diagram"):
+            return
+        self.cut_angle_diagram.set_angles(
+            self.twist_spin.value(), self.miscut_spin.value(), self.miscut_azimuth_spin.value()
+        )
+
+    def _load_instrument_config(self, path, *, switch_mode=True, update_preview=True,
+                                apply_specimen_geometry=True):
+        path = Path(path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Не найдена конфигурация Instrument Kinematics: {path}")
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        frame = instrument_sample_frame_from_mapping(payload)
+        self._instrument_frame = frame
+        self._instrument_config_path = path
+        self.instrument_config_path_edit.setText(str(path))
+
+        if apply_specimen_geometry:
+            geometry = frame.geometry
+            dimensions = (geometry.specimen_x_mm, geometry.specimen_y_mm, geometry.specimen_z_mm)
+            for spin, value in zip(self.dimension_spins, dimensions):
+                spin.setValue(float(value))
+            top_index = self.load_face_combo.findData("z+")
+            if top_index >= 0:
+                self.load_face_combo.setCurrentIndex(top_index)
+
+        orientation = frame.sample_orientation
+        if hasattr(self, "instrument_cut_angle_diagram"):
+            self.instrument_cut_angle_diagram.set_angles(
+                orientation.in_plane_rotation_deg,
+                orientation.miscut_angle_deg,
+                orientation.miscut_azimuth_deg,
+            )
+        cut = "(" + "".join(str(v) for v in orientation.surface_hkl_nominal) + ")"
+        uvw = "[" + "".join(str(v) for v in orientation.in_plane_uvw_reference) + "]"
+        self.instrument_config_status_label.setText(
+            f"Загружено: {path.name} · срез {cut} · репер {uvw} · "
+            f"ω={frame.geometry.omega_deg:g}° · ψ={frame.geometry.psi_deg:g}°. "
+            "Body +Z направлена по нормали столика; давление — по −Zbody."
+        )
+        self.instrument_config_status_label.setStyleSheet("color:palette(text);")
+
+        if switch_mode:
+            index = self.orientation_mode.findData("instrument_config")
+            if index >= 0 and self.orientation_mode.currentIndex() != index:
+                self.orientation_mode.setCurrentIndex(index)
+        if update_preview and hasattr(self, "orientation_preview"):
+            self._update_orientation_preview()
+        return frame
+
+    def _browse_instrument_config(self):
+        start = self.instrument_config_path_edit.text().strip() or str(self.project_root / "config")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выбрать конфигурацию Instrument Kinematics", start, "JSON (*.json)"
+        )
+        if path:
+            self.instrument_config_path_edit.setText(path)
+
+    def _import_instrument_config_from_ui(self):
+        try:
+            self._load_instrument_config(self.instrument_config_path_edit.text(),
+                                         switch_mode=True, update_preview=True,
+                                         apply_specimen_geometry=True)
+            self.log(f"Ориентация импортирована из: {self._instrument_config_path}")
+        except Exception as exc:
+            self.instrument_config_status_label.setText(str(exc))
+            self.instrument_config_status_label.setStyleSheet("color:#b44b45;")
+            QMessageBox.critical(self, "Ошибка импорта ориентации", str(exc))
+
+    def _open_instrument_config(self):
+        path = Path(self.instrument_config_path_edit.text()).expanduser()
+        if path.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def _vector_editor(self, parent, title: str, values):
         host = QWidget(parent)
@@ -349,6 +523,8 @@ class CrystalMechanicsWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 2, 0, 2)
         layout.setSpacing(4)
+        self.cut_angle_diagram = CutOrientationAnglesWidget(page)
+        layout.addWidget(self.cut_angle_diagram)
         form = QFormLayout()
         self.cell_length_spins = [self._double_spin(page, v, 1e-5, 1e5, 6, 0.01, " Å") for v in (4.913, 4.913, 5.405)]
         self.cell_angle_spins = [self._double_spin(page, v, 0.001, 179.999, 5, 0.1, "°") for v in (90.0, 90.0, 120.0)]
@@ -370,13 +546,16 @@ class CrystalMechanicsWindow(QMainWindow):
         form.addRow("Miscut", self.miscut_spin)
         form.addRow("Азимут miscut", self.miscut_azimuth_spin)
         layout.addLayout(form)
-        note = QLabel("+Zbody совпадает с фактической нормалью поверхности среза; +Xbody задаётся [uvw].", page)
+        note = QLabel("Ось выбранной нагружаемой грани совмещается с фактической нормалью среза; в плоскости задаётся [uvw].", page)
         note.setWordWrap(True)
         layout.addWidget(note)
         for group in (self.cell_length_spins, self.cell_angle_spins, self.hkl_spins, self.uvw_spins,
                       [self.twist_spin, self.miscut_spin, self.miscut_azimuth_spin]):
             for spin in group:
                 spin.valueChanged.connect(self._update_orientation_preview)
+        for spin in (self.twist_spin, self.miscut_spin, self.miscut_azimuth_spin):
+            spin.valueChanged.connect(self._update_cut_angle_diagram)
+        self._update_cut_angle_diagram()
         return page
 
     def _build_surface_lab_orientation_page(self, parent):
@@ -494,10 +673,9 @@ class CrystalMechanicsWindow(QMainWindow):
         form.addRow(self.edges_check)
         section.content_layout.addLayout(form)
         self.slice_spins = {}
-        for axis in "xyz":
-            spin = self._double_spin(section.body, 0.0, -1e6, 1e6, 4, 0.1, " мм")
-            self.slice_spins[axis] = spin
-            form.addRow(f"Положение сечения {axis.upper()}", spin)
+        spin = self._double_spin(section.body, 0.0, -1e6, 1e6, 4, 0.1, " мм")
+        self.slice_spins["x"] = spin
+        form.addRow("Положение сечения X", spin)
         self.result_info = QLabel("Доступны компоненты, главные значения, объёмная и девиаторная деформации, энергия и перемещения.", section.body)
         self.result_info.setWordWrap(True)
         section.content_layout.addWidget(self.result_info)
@@ -573,6 +751,10 @@ class CrystalMechanicsWindow(QMainWindow):
             return body_to_crystal_from_load_face_normal(
                 holder_basis_crystal[:, 2], holder_basis_crystal[:, 0], load_face,
             )
+        if mode == "instrument_config":
+            if self._instrument_frame is None:
+                raise ValueError("Сначала импортируйте конфигурацию Instrument Kinematics")
+            return np.asarray(self._instrument_frame.body_to_crystal, dtype=float)
         raise ValueError(f"Неизвестный источник ориентации: {mode!r}")
 
     def _surface_lab_orientation_data(self):
@@ -596,7 +778,7 @@ class CrystalMechanicsWindow(QMainWindow):
             return
         try:
             U = self._orientation_matrix()
-            p = float(self.pressure_spin.value())
+            pressure = float(self.pressure_spin.value())
             dims = np.asarray(self._spin_values(self.dimension_spins), dtype=float)
             face = str(self.load_face_combo.currentData() or "z+")
             axis = "xyz".index(face[0])
@@ -604,29 +786,108 @@ class CrystalMechanicsWindow(QMainWindow):
             outward_crystal = sign * U[:, axis]
             area = float(np.prod(np.delete(dims, axis)))
             force_body = np.zeros(3, dtype=float)
-            force_body[axis] = -sign * p * area
+            force_body[axis] = -sign * pressure * area
             force_crystal = U @ force_body
             support_face = "xyz"[axis] + ("-" if sign > 0 else "+")
+
+            mode = self.orientation_mode.currentData()
+            cell = None
+            cut_normal_body = None
+            reference_body = None
+            reference_label = ""
+            cut_label = ""
+            reflection_label = ""
+            body_to_lab = None
+            reflection_polygons = ()
+            if mode == "instrument_config":
+                frame = self._instrument_frame
+                if frame is None:
+                    raise ValueError("Сначала импортируйте конфигурацию Instrument Kinematics")
+                cell = frame.cell
+                cut_normal_body = frame.cut_normal_body
+                reference_body = frame.reference_direction_body
+                reference_label = f"[{frame.sample_orientation.in_plane_uvw_reference[0]} {frame.sample_orientation.in_plane_uvw_reference[1]} {frame.sample_orientation.in_plane_uvw_reference[2]}]"
+                cut_label = f"срез ({''.join(map(str, frame.sample_orientation.surface_hkl_nominal))})"
+                reflection_label = f"({frame.geometry.diffraction_h} {frame.geometry.diffraction_k} {frame.geometry.diffraction_l})"
+                body_to_lab = frame.body_to_lab
+                reflection_polygons = frame.reflection_polygons_body
+                force_lab = frame.body_to_lab @ force_body
+                force_crystal = frame.body_to_crystal @ force_body
+            elif mode == "cut":
+                cell = build_cell_geometry(self._spin_values(self.cell_length_spins), self._spin_values(self.cell_angle_spins))
+                sample_orientation = build_sample_orientation(
+                    cell, [int(x.value()) for x in self.hkl_spins],
+                    [int(x.value()) for x in self.uvw_spins],
+                    float(self.twist_spin.value()), float(self.miscut_spin.value()),
+                    float(self.miscut_azimuth_spin.value()),
+                )
+                cut_normal_body = U.T @ sample_orientation.surface_normal_crystal
+                reference_body = U.T @ cell.direct_direction(sample_orientation.in_plane_uvw_reference)
+                reference_label = f"[{sample_orientation.in_plane_uvw_reference}]"
+                cut_label = f"срез ({' '.join(map(str, sample_orientation.surface_hkl_nominal))})"
+                force_lab = None
+            elif mode == "surface_lab":
+                crystal_to_lab, holder_basis = self._surface_lab_orientation_data()
+                cell = build_cell_geometry(self._spin_values(self.surface_lab_cell_length_spins), self._spin_values(self.surface_lab_cell_angle_spins))
+                uvw = tuple(int(x.value()) for x in self.surface_lab_uvw_spins)
+                cut_normal_body = U.T @ holder_basis[:, 2]
+                reference_body = U.T @ cell.direct_direction(uvw)
+                reference_label = f"[{uvw}]"
+                hkl = tuple(int(x.value()) for x in self.surface_lab_hkl_spins)
+                cut_label = f"срез ({' '.join(map(str, hkl))})"
+                body_to_lab = crystal_to_lab @ U
+                force_lab = crystal_to_lab @ force_crystal
+            elif mode == "lab":
+                cell = build_cell_geometry((4.9137, 4.9137, 5.4047), (90, 90, 120))
+                crystal_to_lab = self._matrix_values(self.crystal_to_lab_spins)
+                ref_lab = np.asarray(self._spin_values(self.reference_lab_spins), dtype=float)
+                reference_body = U.T @ (crystal_to_lab.T @ ref_lab)
+                reference_label = "r (LAB)"
+                body_to_lab = crystal_to_lab @ U
+                force_lab = crystal_to_lab @ force_crystal
+            else:
+                cell = build_cell_geometry((4.9137, 4.9137, 5.4047), (90, 90, 120))
+                reference_crystal = np.asarray(self._spin_values(self.reference_crystal_spins), dtype=float)
+                reference_body = U.T @ reference_crystal
+                reference_label = "r (crystal)"
+                force_lab = None
+
             lines = [
-                f"Нагружаемая грань: {face}; противоположная опора: {support_face}",
-                "Body→crystal (столбцы — оси тела в кристалле):",
-                np.array2string(U, precision=5, suppress_small=True),
-                "Внешняя нормаль грани в crystal: " + np.array2string(outward_crystal, precision=5),
-                f"Площадь грани: {area:.6g} mm² · |F| = {np.linalg.norm(force_crystal):.6g} N",
-                "Сила в Body, N: " + np.array2string(force_body, precision=5),
-                "Сила в crystal, N: " + np.array2string(force_crystal, precision=5),
+                f"Грань {face} · опора {support_face} · A={area:.5g} мм² · |F|={np.linalg.norm(force_body):.5g} Н",
+                "F Body: " + np.array2string(force_body, precision=4, suppress_small=True),
+                "F crystal: " + np.array2string(force_crystal, precision=4, suppress_small=True),
             ]
-            if self.orientation_mode.currentData() == "lab":
-                c2l = self._matrix_values(self.crystal_to_lab_spins)
-                lines.append("Сила в LAB, N: " + np.array2string(c2l @ force_crystal, precision=5))
-            elif self.orientation_mode.currentData() == "surface_lab":
-                c2l, _ = self._surface_lab_orientation_data()
-                lines.append("Сила в LAB, N: " + np.array2string(c2l @ force_crystal, precision=5))
+            if force_lab is not None:
+                lines.append("F LAB: " + np.array2string(force_lab, precision=4, suppress_small=True))
+            if mode == "instrument_config" and self._instrument_config_path is not None:
+                lines.insert(0, f"Источник: {self._instrument_config_path.name} · ориентация Body→crystal импортирована")
             self.orientation_preview.setText("\n".join(lines))
             self.orientation_preview.setStyleSheet("color:palette(text);")
+
+            preview_payload = {
+                "dimensions_mm": dims.tolist(),
+                "body_to_crystal": U.tolist(),
+                "load_face": face,
+                "pressure_MPa": pressure,
+                "cut_normal_body": None if cut_normal_body is None else np.asarray(cut_normal_body).tolist(),
+                "cut_label": cut_label,
+                "reflection_label": reflection_label,
+                "reference_direction_body": None if reference_body is None else np.asarray(reference_body).tolist(),
+                "reference_label": reference_label,
+                "reflection_polygons_body": [np.asarray(poly).tolist() for poly in reflection_polygons],
+                "body_to_lab": None if body_to_lab is None else np.asarray(body_to_lab).tolist(),
+                "cell_geometry": cell,
+            }
+            if hasattr(self, "workspace"):
+                self.workspace.set_orientation_preview(preview_payload)
+                if not getattr(self, "_orientation_objects_sent", False):
+                    self.workspace.set_orientation_objects(self._orientation_objects)
+                    self._orientation_objects_sent = True
         except Exception as exc:
             self.orientation_preview.setText(f"Ориентация пока некорректна: {exc}")
             self.orientation_preview.setStyleSheet("color:#c05050;")
+            if hasattr(self, "workspace"):
+                self.workspace.set_orientation_preview(None)
 
     def _material_payload(self):
         model = self.material_combo.currentData()
@@ -666,6 +927,10 @@ class CrystalMechanicsWindow(QMainWindow):
                 "miscut_deg": float(self.miscut_spin.value()),
                 "miscut_azimuth_deg": float(self.miscut_azimuth_spin.value()),
             })
+        elif orientation_mode == "instrument_config":
+            if self._instrument_config_path is None or self._instrument_frame is None:
+                raise ValueError("Для источника Instrument Kinematics отсутствует загруженная конфигурация")
+            provenance.update({"instrument_config_path": str(self._instrument_config_path)})
         elif orientation_mode == "surface_lab":
             crystal_to_lab, _ = self._surface_lab_orientation_data()
             provenance.update({
@@ -683,6 +948,7 @@ class CrystalMechanicsWindow(QMainWindow):
             "geometry": {"dimensions_mm": dimensions, "mesh_shape": mesh_shape},
             "loading": {"pressure_MPa": pressure, "face": str(self.load_face_combo.currentData())},
             "orientation": {"body_to_crystal": U.tolist()},
+            "visualization": {"orientation_objects": self._orientation_objects},
             "material": material,
             "provenance": provenance,
             "boundary_conditions": {
@@ -754,7 +1020,17 @@ class CrystalMechanicsWindow(QMainWindow):
             provenance = payload.get("provenance", {})
             source = provenance.get("orientation_source", "crystal")
             restored = False
-            if source == "lab" and "crystal_to_lab" in provenance:
+            if source == "instrument_config" and provenance.get("instrument_config_path"):
+                path_value = Path(provenance["instrument_config_path"])
+                if not path_value.is_absolute():
+                    path_value = self.project_root / path_value
+                self._load_instrument_config(
+                    path_value, switch_mode=False, update_preview=False,
+                    apply_specimen_geometry=False,
+                )
+                self.orientation_mode.setCurrentIndex(4)
+                restored = np.allclose(self._orientation_matrix(), U, atol=1e-8, rtol=0.0)
+            elif source == "lab" and "crystal_to_lab" in provenance:
                 self.orientation_mode.setCurrentIndex(1)
                 for spin, value in zip(self.normal_lab_spins, provenance.get("outward_normal_lab", (0, 0, 1))):
                     spin.setValue(float(value))
@@ -812,6 +1088,9 @@ class CrystalMechanicsWindow(QMainWindow):
             if index < 0 and "stiffness_crystal_MPa" in material:
                 index = self.material_combo.findData("custom")
             self.material_combo.setCurrentIndex(max(0, index))
+            visualization = payload.get("visualization", {})
+            if isinstance(visualization, dict):
+                self._orientation_objects = [dict(item) for item in visualization.get("orientation_objects", []) if isinstance(item, dict)]
             if "stiffness_crystal_MPa" in material:
                 target = self.project_root / "config" / "crystal_mechanics_custom_material.json"
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -821,7 +1100,11 @@ class CrystalMechanicsWindow(QMainWindow):
         finally:
             self._updating = False
         self._update_mesh_estimate()
+        self._orientation_objects_sent = False
         self._update_orientation_preview()
+        if hasattr(self, "workspace"):
+            self.workspace.set_orientation_objects(self._orientation_objects)
+            self._orientation_objects_sent = True
 
     # ------------------------------------------------------------- process
     def run_calculation(self):
@@ -957,12 +1240,12 @@ class CrystalMechanicsWindow(QMainWindow):
             self.workspace.set_field(self.field_combo.currentData())
             self._update_field_statistics()
         bounds = dataset.GetBounds()
-        for i, axis in enumerate("xyz"):
-            self.slice_spins[axis].blockSignals(True)
-            self.slice_spins[axis].setRange(float(bounds[2*i]), float(bounds[2*i+1]))
-            self.slice_spins[axis].setValue(0.5 * (bounds[2*i] + bounds[2*i+1]))
-            self.slice_spins[axis].blockSignals(False)
-            self.workspace.set_slice_position(axis, self.slice_spins[axis].value())
+        i, axis = 0, "x"
+        self.slice_spins[axis].blockSignals(True)
+        self.slice_spins[axis].setRange(float(bounds[2*i]), float(bounds[2*i+1]))
+        self.slice_spins[axis].setValue(0.5 * (bounds[2*i] + bounds[2*i+1]))
+        self.slice_spins[axis].blockSignals(False)
+        self.workspace.set_slice_position(axis, self.slice_spins[axis].value())
         self._on_warp_changed()
         self.workspace.set_edges(self.edges_check.isChecked())
         self.result_info.setText(
@@ -1061,11 +1344,22 @@ class CrystalMechanicsWindow(QMainWindow):
 
     def closeEvent(self, event):  # noqa: N802
         process = self._process
-        if process is not None and process.state() != QProcess.ProcessState.NotRunning:
-            process.terminate()
-            if not process.waitForFinished(1500):
-                process.kill()
-        self.workspace.finalize()
+        self._process = None
+        if process is not None:
+            # Prevent a queued finished() callback from trying to open a result
+            # while the VTK widgets are being torn down.
+            process.blockSignals(True)
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.terminate()
+                if not process.waitForFinished(1500):
+                    process.kill()
+                    process.waitForFinished(1500)
+        try:
+            self.workspace.finalize()
+        except Exception as exc:
+            # Cleanup is best-effort; do not emit an uncaught traceback from
+            # a Qt close event. The process is already stopped at this point.
+            self.statusBar().showMessage(f"Ошибка освобождения ресурсов: {exc}", 5000)
         super().closeEvent(event)
 
 

@@ -1,4 +1,4 @@
-"""Persistent MDI result workspace with one 3-D and three section views."""
+"""Persistent MDI workspace with section A, live orientation C and 3-D results."""
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, QSize
@@ -26,13 +26,26 @@ class FEMResultViewPanel(QWidget):
         self.canvas = None
         self.vtk_error = None
         self._theme = resolve_theme(parent if parent is not None else self)
+        self._finalized = False
         root = QVBoxLayout(self)
         root.setContentsMargins(2, 2, 2, 2)
         root.setSpacing(2)
+        self.object_manager = None
         if self.view_kind == "3d":
             tools = InstrumentPlotToolsWidget(include_orientation=True, parent=self)
             self.tools_widget = tools
             root.addWidget(tools)
+        elif self.view_kind == "orientation":
+            from .orientation_tools_widget import CrystalOrientationToolsWidget
+            from .orientation_objects import OrientationObjectManager
+            tools = CrystalOrientationToolsWidget(self)
+            self.tools_widget = tools
+            root.addWidget(tools)
+            self.object_manager = OrientationObjectManager(self)
+            self.object_manager.objects_changed.connect(self._on_objects_changed)
+            tools.add_plane_requested.connect(self.object_manager.add_plane)
+            tools.add_direction_requested.connect(self.object_manager.add_direction)
+            tools.manage_objects_requested.connect(self.object_manager.show_manager)
         else:
             self.tools_widget = None
             label = QLabel(title, self)
@@ -51,6 +64,8 @@ class FEMResultViewPanel(QWidget):
             vtk_qt.PyQtImpl = "PyQt6"
             from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
             from .vtk_scene import CrystalMechanicsVTKScene
+            if self.view_kind == "orientation":
+                from .orientation_scene import SpecimenOrientationScene
 
             canvas = QVTKRenderWindowInteractor(self)
             canvas.setObjectName(f"CrystalMechanicsVTKCanvas_{self.view_kind}")
@@ -64,9 +79,12 @@ class FEMResultViewPanel(QWidget):
             canvas.Initialize()
             interactor = canvas._Iren
             interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
-            scene = CrystalMechanicsVTKScene(
-                render_window, interactor, view_kind=self.view_kind, theme=self._theme,
-            )
+            if self.view_kind == "orientation":
+                scene = SpecimenOrientationScene(render_window, interactor, theme=self._theme)
+            else:
+                scene = CrystalMechanicsVTKScene(
+                    render_window, interactor, view_kind=self.view_kind, theme=self._theme,
+                )
             self.canvas = canvas
             self.scene = scene
             root.addWidget(canvas, 1)
@@ -75,7 +93,8 @@ class FEMResultViewPanel(QWidget):
                 self.tools_widget.reset_view_requested.connect(scene.fit_view)
                 self.tools_widget.camera_axis_direction_requested.connect(scene.set_camera_axis)
                 self.tools_widget.perspective_view_requested.connect(scene.set_isometric_view)
-            self.destroyed.connect(lambda _obj=None, ref=scene: ref.finalize())
+            if self.view_kind == "orientation" and self.object_manager is not None:
+                scene.set_objects(self.object_manager.objects())
         except Exception as exc:  # VTK is optional for the parameter editor.
             self.vtk_error = exc
             message = QLabel(
@@ -88,24 +107,64 @@ class FEMResultViewPanel(QWidget):
             if self.tools_widget is not None:
                 self.tools_widget.set_scene_available(False)
 
+    def finalize(self):
+        """Release panel scene resources once, before the Qt widgets are destroyed."""
+        if self._finalized:
+            return
+        self._finalized = True
+        if self.object_manager is not None:
+            try:
+                self.object_manager.hide()
+            except RuntimeError:
+                pass
+        scene = self.scene
+        self.scene = None
+        if scene is not None:
+            try:
+                scene.finalize()
+            except Exception:
+                # VTK teardown must not unwind the main-window close event.
+                pass
+
     def set_result(self, dataset, fields, field_name: str | None = None):
-        if self.scene is not None:
+        if self.scene is not None and self.view_kind != "orientation":
             self.scene.set_dataset(dataset, fields, field_name=field_name)
 
-    def set_field(self, name: str):
+    def set_orientation_preview(self, payload):
+        if self.view_kind != "orientation":
+            return
         if self.scene is not None:
+            if payload is None:
+                self.scene.clear_preview()
+            else:
+                self.scene.set_preview(payload)
+
+    def set_orientation_objects(self, objects):
+        if self.view_kind != "orientation":
+            return
+        if self.object_manager is not None:
+            self.object_manager.set_objects(objects)
+        if self.scene is not None:
+            self.scene.set_objects(objects)
+
+    def _on_objects_changed(self, objects):
+        if self.scene is not None:
+            self.scene.set_objects(objects)
+
+    def set_field(self, name: str):
+        if self.scene is not None and self.view_kind != "orientation":
             self.scene.set_field(name)
 
     def set_warp(self, enabled: bool, scale: float):
-        if self.scene is not None:
+        if self.scene is not None and self.view_kind != "orientation":
             self.scene.set_warp(enabled, scale)
 
     def set_edges(self, enabled: bool):
-        if self.scene is not None:
+        if self.scene is not None and self.view_kind != "orientation":
             self.scene.set_edges(enabled)
 
     def set_slice_position(self, value: float):
-        if self.scene is not None:
+        if self.scene is not None and self.view_kind != "orientation":
             self.scene.set_slice_position(value)
 
     def set_theme(self, theme: str):
@@ -117,20 +176,20 @@ class FEMResultViewPanel(QWidget):
 
 
 class CrystalMechanicsWorkspace(QWidget):
-    """Four independently movable/resizable result windows with persisted layout."""
+    """Three-panel MDI: one useful section, a fixed orientation preview and 3-D results."""
 
     PANEL_SPECS = (
         ("a", "x", "A · СЕЧЕНИЕ Y–Z · НОРМАЛЬ X"),
-        ("b", "y", "B · СЕЧЕНИЕ X–Z · НОРМАЛЬ Y"),
-        ("c", "z", "C · СЕЧЕНИЕ X–Y · НОРМАЛЬ Z"),
-        ("d", "3d", "D · 3D · ПОЛЕ В ОБЪЁМЕ"),
+        ("c", "orientation", "C · ОБРАЗЕЦ · ОРИЕНТАЦИЯ"),
+        ("d", "3d", "3D · ПОЛЕ В ОБЪЁМЕ"),
     )
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._finalized = False
         self.setObjectName("CrystalMechanicsWorkspace")
         self._theme = resolve_theme(self)
-        self.mdi_area = InstrumentMdiArea(self, settings_scope="crystal_mechanics")
+        self.mdi_area = InstrumentMdiArea(self, settings_scope="crystal_mechanics_orientation_preview_v2")
         self.panels: dict[str, FEMResultViewPanel] = {}
         self._window_buttons: dict[str, QToolButton] = {}
         self._layout_previews: dict[str, LayoutPreviewButton] = {}
@@ -145,9 +204,7 @@ class CrystalMechanicsWorkspace(QWidget):
         row.setSpacing(3)
         for key, label, title in (
             ("a", "A", "Показать/скрыть сечение с нормалью X"),
-            ("b", "B", "Показать/скрыть сечение с нормалью Y"),
-            ("c", "C", "Показать/скрыть сечение с нормалью Z"),
-            ("d", "3D", "Показать/скрыть объёмную сцену"),
+            ("d", "3D", "Показать/скрыть объёмную FEM-сцену"),
         ):
             button = QToolButton(toolbar)
             button.setText(label)
@@ -159,6 +216,10 @@ class CrystalMechanicsWorkspace(QWidget):
             button.toggled.connect(lambda visible, panel_key=key: self.mdi_area.show_panel(panel_key, visible))
             row.addWidget(button)
             self._window_buttons[key] = button
+        orientation_label = QLabel("C · ОБРАЗЕЦ", toolbar)
+        orientation_label.setObjectName("CrystalMechanicsOrientationPanelLabel")
+        orientation_label.setToolTip("Постоянная панель текущей ориентации образца и направления давления")
+        row.addWidget(orientation_label)
 
         self.layout_button = QToolButton(toolbar)
         self.layout_button.setText("Схема ▦")
@@ -193,13 +254,13 @@ class CrystalMechanicsWorkspace(QWidget):
         row.addStretch(1)
 
         for mode, label in (
-            ("grid", "2 × 2 · все поля"),
-            ("focus_3d", "3D крупно · сечения слева"),
-            ("focus_a", "Сечение X крупно · остальные справа"),
+            ("grid", "A / C слева · 3D справа"),
+            ("focus_3d", "3D крупно · A и C слева"),
+            ("focus_a", "Сечение A крупно · C и 3D справа"),
             ("row", "Все окна в один ряд"),
             ("column", "Все окна в один столбец"),
         ):
-            preview = LayoutPreviewButton(mode, label, self.layout_menu)
+            preview = LayoutPreviewButton(mode, label, self.layout_menu, panel_keys=("a", "c", "d"))
             action = QWidgetAction(self.layout_menu)
             action.setDefaultWidget(preview)
             self.layout_menu.addAction(action)
@@ -211,7 +272,10 @@ class CrystalMechanicsWorkspace(QWidget):
         for key, kind, title in self.PANEL_SPECS:
             panel = FEMResultViewPanel(kind, title, self.mdi_area)
             self.panels[key] = panel
-            self.mdi_area.add_panel(key, panel, title=title, initial_visible=True)
+            self.mdi_area.add_panel(
+                key, panel, title=title, initial_visible=True,
+                closable=(key != "c"),
+            )
         self._create_windows_menu()
         self.mdi_area.panel_visibility_changed.connect(self._sync_window_button)
         self.mdi_area.layout_choice_changed.connect(self._sync_layout_previews)
@@ -249,26 +313,31 @@ class CrystalMechanicsWorkspace(QWidget):
             button.blockSignals(False)
 
     def set_result(self, dataset, fields, field_name: str | None = None):
-        for panel in self.panels.values():
-            panel.set_result(dataset, fields, field_name)
+        for key in ("a", "d"):
+            self.panels[key].set_result(dataset, fields, field_name)
 
     def set_field(self, name: str):
-        for panel in self.panels.values():
-            panel.set_field(name)
+        for key in ("a", "d"):
+            self.panels[key].set_field(name)
+
+    def set_orientation_preview(self, payload):
+        self.panels["c"].set_orientation_preview(payload)
+
+    def set_orientation_objects(self, objects):
+        self.panels["c"].set_orientation_objects(objects)
 
     def set_warp(self, enabled: bool, scale: float):
         self.panels["d"].set_warp(enabled, scale)
-        # Cross-sections are cut from the same deformed geometry if requested.
-        for key in ("a", "b", "c"):
-            self.panels[key].set_warp(enabled, scale)
+        self.panels["a"].set_warp(enabled, scale)
 
     def set_edges(self, enabled: bool):
-        for panel in self.panels.values():
-            panel.set_edges(enabled)
+        for key in ("a", "d"):
+            self.panels[key].set_edges(enabled)
 
     def set_slice_position(self, axis: str, value: float):
-        key = {"x": "a", "y": "b", "z": "c"}[str(axis).lower()]
-        self.panels[key].set_slice_position(value)
+        # Only A is retained as a result section; B was redundant with the 3-D view.
+        if str(axis).lower() == "x":
+            self.panels["a"].set_slice_position(value)
 
     def set_theme(self, theme: str):
         self._theme = apply_widget_palette(self, theme)
@@ -276,6 +345,9 @@ class CrystalMechanicsWorkspace(QWidget):
             panel.set_theme(self._theme)
 
     def finalize(self):
+        """Idempotently release all VTK scenes before the containing Qt window closes."""
+        if self._finalized:
+            return
+        self._finalized = True
         for panel in self.panels.values():
-            if panel.scene is not None:
-                panel.scene.finalize()
+            panel.finalize()

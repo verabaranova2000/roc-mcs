@@ -35,25 +35,36 @@ PANEL_TITLES = {
 class _InstrumentSubWindow(QMdiSubWindow):
     """Closing a panel hides it; the Matplotlib canvas remains reusable."""
 
-    def __init__(self, area: "InstrumentMdiArea", key: str, title: str):
+    def __init__(self, area: "InstrumentMdiArea", key: str, title: str, *, closable: bool = True):
         super().__init__()
         self._area = area
         self.panel_key = key
+        self._closable = bool(closable)
         self.setWindowTitle(title)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setOption(QMdiSubWindow.SubWindowOption.RubberBandMove, True)
         # Matplotlib must receive live resize events rather than only the final
         # resize rectangle on mouse release.
         self.setOption(QMdiSubWindow.SubWindowOption.RubberBandResize, False)
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.SubWindow
             | Qt.WindowType.CustomizeWindowHint
             | Qt.WindowType.WindowTitleHint
-            | Qt.WindowType.WindowCloseButtonHint
-            | Qt.WindowType.WindowMinMaxButtonsHint
         )
+        if self._closable:
+            flags |= Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
+        else:
+            # Fixed orientation panel C must not be hidden through the native
+            # minimize button; it remains part of the workspace at all times.
+            flags |= Qt.WindowType.WindowMaximizeButtonHint
+        self.setWindowFlags(flags)
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
+        if not self._closable:
+            event.ignore()
+            self.showNormal()
+            self.show()
+            return
         event.accept()
         self.hide()
         self._area._on_subwindow_closed(self.panel_key)
@@ -100,14 +111,14 @@ class InstrumentMdiArea(QMdiArea):
 
     # ------------------------------------------------------------------ panels
     def add_panel(self, key: str, widget: QWidget, *, title: str | None = None,
-                  initial_visible: bool = True) -> _InstrumentSubWindow:
+                  initial_visible: bool = True, closable: bool = True) -> _InstrumentSubWindow:
         key = str(key).lower()
         if key not in PANEL_ORDER:
             raise ValueError(f"Неизвестный ключ панели {key!r}.")
         if key in self._windows:
             raise ValueError(f"Панель {key!r} уже добавлена.")
 
-        window = _InstrumentSubWindow(self, key, title or PANEL_TITLES[key])
+        window = _InstrumentSubWindow(self, key, title or PANEL_TITLES[key], closable=closable)
         window.setWidget(widget)
         hint = widget.minimumSizeHint()
         minimum = widget.minimumSize()
@@ -143,6 +154,8 @@ class InstrumentMdiArea(QMdiArea):
         if window is None:
             return
         visible = bool(visible)
+        if not getattr(window, "_closable", True):
+            visible = True
         if visible:
             if window.isMinimized():
                 window.showNormal()
@@ -174,7 +187,8 @@ class InstrumentMdiArea(QMdiArea):
 
     def minimize_all(self) -> None:
         for window in self._visible_windows():
-            window.showMinimized()
+            if getattr(window, "_closable", True):
+                window.showMinimized()
         self._schedule_save()
 
     def restore_all(self) -> None:
@@ -387,6 +401,16 @@ class InstrumentMdiArea(QMdiArea):
     def _grid_rectangles(cls, bounds: QRect, wins: list[_InstrumentSubWindow], gap: int,
                          min_w: dict[str, int], min_h: dict[str, int]) -> list[QRect]:
         """Stable 2×2 placement in A/B/C/D order; partial layouts use the same slots."""
+        keys = {w.panel_key for w in wins}
+        if keys == {"a", "c", "d"} and len(wins) == 3:
+            half_w = max(min_w["a"], round((bounds.width() - gap) * 0.34))
+            half_w = min(half_w, bounds.width() - gap - min_w["d"])
+            if half_w >= min_w["a"] and bounds.height() >= min_h["a"] + min_h["c"] + gap:
+                left = QRect(bounds.x(), bounds.y(), half_w, bounds.height())
+                right = QRect(bounds.x() + half_w + gap, bounds.y(), bounds.width() - half_w - gap, bounds.height())
+                stacked = cls._rectangles(left, [1.0, 1.0], [min_h["a"], min_h["c"]], "vertical", gap)
+                rects = {"a": stacked[0], "c": stacked[1], "d": right}
+                return [rects[w.panel_key] for w in wins]
         if len(wins) == 2:
             return cls._rectangles(bounds, [1, 1],
                                    [min_w[w.panel_key] for w in wins], "horizontal", gap)
@@ -442,7 +466,8 @@ class InstrumentMdiArea(QMdiArea):
         if isinstance(visibility, dict):
             for key, visible in visibility.items():
                 if key in self._windows:
-                    self._windows[key].setVisible(bool(visible))
+                    window = self._windows[key]
+                    window.setVisible(True if not getattr(window, "_closable", True) else bool(visible))
 
         restored = {}
         old_size = saved.get("viewport_size") or [bounds.width(), bounds.height()]
@@ -590,10 +615,13 @@ class InstrumentMdiArea(QMdiArea):
 class LayoutPreviewButton(QToolButton):
     """Compact four-panel schematic for the workspace-layout popup."""
 
-    def __init__(self, mode: str, label: str, parent=None):
+    def __init__(self, mode: str, label: str, parent=None, *, panel_keys=None):
         super().__init__(parent)
         self.mode = str(mode)
         self.label = str(label)
+        self.panel_keys = tuple(str(key).lower() for key in (panel_keys or ("a", "b", "c", "d")))
+        if not self.panel_keys or any(key not in {"a", "b", "c", "d"} for key in self.panel_keys):
+            raise ValueError("panel_keys должны содержать A/B/C/D")
         self._selected = False
         self.setFixedSize(178, 62)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
@@ -628,31 +656,41 @@ class LayoutPreviewButton(QToolButton):
             painter.drawText(int(x), int(y), max(1, int(w)), max(1, int(h)),
                              int(Qt.AlignmentFlag.AlignCenter), letter)
 
+        keys = self.panel_keys
+        labels = {"a": "A", "b": "B", "c": "C", "d": "3D"}
         if self.mode == "row":
-            w = (width - 3*gap)/4
-            for i, label in enumerate("ABCD"):
-                tile(x0+i*(w+gap), y0, w, height, label)
+            w = (width - (len(keys)-1)*gap)/len(keys)
+            for i, key in enumerate(keys):
+                tile(x0+i*(w+gap), y0, w, height, labels[key])
         elif self.mode == "column":
-            h = (height - 3*gap)/4
-            for i, label in enumerate("ABCD"):
-                tile(x0, y0+i*(h+gap), width, h, label)
-        elif self.mode == "focus_3d":
+            h = (height - (len(keys)-1)*gap)/len(keys)
+            for i, key in enumerate(keys):
+                tile(x0, y0+i*(h+gap), width, h, labels[key])
+        elif self.mode == "focus_3d" and "d" in keys and len(keys) > 1:
+            others = [key for key in keys if key != "d"]
             left_w = width*0.34-gap/2
-            h = (height-2*gap)/3
-            for i, label in enumerate("ABC"):
-                tile(x0, y0+i*(h+gap), left_w, h, label)
+            h = (height-(len(others)-1)*gap)/len(others)
+            for i, key in enumerate(others):
+                tile(x0, y0+i*(h+gap), left_w, h, labels[key])
             tile(x0+left_w+gap, y0, width-left_w-gap, height, "3D")
-        elif self.mode == "focus_a":
+        elif self.mode == "focus_a" and "a" in keys and len(keys) > 1:
+            others = [key for key in keys if key != "a"]
             left_w = width*0.60-gap/2
             tile(x0, y0, left_w, height, "A")
-            h = (height-2*gap)/3
-            for i, label in enumerate(("B", "C", "D")):
-                tile(x0+left_w+gap, y0+i*(h+gap), width-left_w-gap, h, label)
-        else:  # balanced 2x2 grid
+            h = (height-(len(others)-1)*gap)/len(others)
+            for i, key in enumerate(others):
+                tile(x0+left_w+gap, y0+i*(h+gap), width-left_w-gap, h, labels[key])
+        elif set(keys) == {"a", "c", "d"}:
+            left_w = width*0.34-gap/2
+            h = (height-gap)/2
+            tile(x0, y0, left_w, h, "A")
+            tile(x0, y0+h+gap, left_w, h, "C")
+            tile(x0+left_w+gap, y0, width-left_w-gap, height, "3D")
+        else:  # balanced 2x2 grid for the original A/B/C/D workspace
             w = (width-gap)/2
             h = (height-gap)/2
-            for i, label in enumerate("ABCD"):
-                tile(x0+(i%2)*(w+gap), y0+(i//2)*(h+gap), w, h, label)
+            for i, key in enumerate(keys):
+                tile(x0+(i%2)*(w+gap), y0+(i//2)*(h+gap), w, h, labels[key])
 
         painter.setPen(foreground)
         painter.drawText(101, 5, 73, 52,
