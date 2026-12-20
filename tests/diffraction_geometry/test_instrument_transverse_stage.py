@@ -164,6 +164,7 @@ def test_legacy_json_without_slide_field_loads_at_zero_and_saved_mapping_roundtr
     legacy_path = project_root / "config" / "instrument_kinematics_nominal.json"
     legacy_data = json.loads(legacy_path.read_text(encoding="utf-8"))
     legacy_data.pop("carrier_transverse_offset_mm", None)
+    legacy_data["monochromator_enabled"] = False  # this test covers config migration, not xraylib optics
     loaded, notices = geometry_from_mapping(legacy_data)
     assert loaded.carrier_transverse_offset_mm == 0.0
     assert not any("попереч" in notice.lower() for notice in notices)
@@ -182,7 +183,7 @@ def test_slide_parameter_rejects_boolean_and_nonfinite_values():
 
 def test_offset_is_included_in_swept_clearance_relative_to_fixed_omega_housing():
     centred = InstrumentGeometry()
-    displaced_far_enough = InstrumentGeometry(carrier_transverse_offset_mm=100.0)
+    displaced_far_enough = InstrumentGeometry(carrier_transverse_offset_mm=160.0)
     base_minimum = minimum_omega_stage_top_clearance_mm(centred)
     shifted_minimum = minimum_omega_stage_top_clearance_mm(displaced_far_enough)
     assert shifted_minimum <= base_minimum
@@ -190,7 +191,13 @@ def test_offset_is_included_in_swept_clearance_relative_to_fixed_omega_housing()
     # same central radial section of the fixed omega housing; the analytical
     # full-psi collision envelope must therefore respond to the slide.
     assert shifted_minimum < base_minimum
-    displaced_far_enough.omega_stage_top_clearance_mm = shifted_minimum
+    displaced_far_enough.psi_axis_height_mm = (
+        displaced_far_enough.support_platform_top_below_psi_axis_mm
+        + displaced_far_enough.support_plate_thickness_mm
+        + shifted_minimum
+    )
+    displaced_far_enough.sync_mechanical_datums()
+    assert displaced_far_enough.omega_stage_top_clearance_mm == pytest.approx(shifted_minimum)
     displaced_far_enough.validate()
 
 
@@ -202,8 +209,8 @@ def test_fixed_optical_rays_are_reintersected_with_the_translated_specimen():
     # A deterministic, synthetic +X pair of rays avoids an xraylib dependency;
     # this tests the geometric coupling to the current sample pose, not Si optics.
     trace = SimpleNamespace(
-        reflection_point_kalpha1=np.asarray((-250.0, 0.0, 10.0)),
-        reflection_point_kalpha2=np.asarray((-250.0, 0.0, 10.0)),
+        reflection_point_kalpha1=np.asarray((-250.0, 0.0, 145.0)),
+        reflection_point_kalpha2=np.asarray((-250.0, 0.0, 145.0)),
         exit_direction_kalpha1=np.asarray((1.0, 0.0, 0.0)),
         exit_direction_kalpha2=np.asarray((1.0, 0.0, 0.0)),
         asymmetry_factor_magnitude=1.0,

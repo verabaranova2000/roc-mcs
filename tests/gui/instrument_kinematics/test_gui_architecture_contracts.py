@@ -261,11 +261,11 @@ def test_incident_beam_height_is_an_explicit_persistable_parameter_not_a_display
     domain = DOMAIN.read_text(encoding="utf-8")
     window = (GUI / "window.py").read_text(encoding="utf-8")
     plotting = (GUI / "plotting.py").read_text(encoding="utf-8")
-    assert "incident_beam_height_offset_mm: float = 0.0" in domain
+    assert "incident_beam_height_above_omega_surface_mm: float = 145.0" in domain
     assert "def incident_beam_point(g: InstrumentGeometry)" in domain
     assert '"incident_beam"' in window
     assert '"ПАДАЮЩИЙ ПУЧОК"' in window
-    assert '"incident_beam_height_offset_mm"' in window
+    assert '"incident_beam_height_above_omega_surface_mm"' in window
     assert "incident_beam_point(self.geometry_model)" in window
     assert "incident_beam_point(g)" in plotting
     assert "beam_start" in plotting

@@ -1,13 +1,13 @@
 {
   "ring_to_sample_mm": 67.0,
-  "psi_axis_height_mm": 60.0,
+  "psi_axis_height_mm": 195.0,
   "ring_radius_mm": 60.0,
   "psi_bearing_deg": 0.0,
   "omega_eccentricity_x_mm": 0.0,
   "omega_eccentricity_y_mm": 0.0,
   "omega_stage_radius_mm": 130.0,
   "omega_stage_height_mm": 42.0,
-  "omega_stage_top_clearance_mm": 20.5,
+  "omega_stage_top_clearance_mm": 95.0,
   "omega_deg": -11.35,
   "psi_deg": -17.65,
   "ring_radial_width_mm": 4.0,
@@ -17,7 +17,6 @@
   "specimen_x_mm": 1.5,
   "specimen_y_mm": 9.0,
   "specimen_z_mm": 15.0,
-  "incident_beam_height_offset_mm": 10.0,
   "monochromator_enabled": true,
   "monochromator_hkl": "440",
   "monochromator_asymmetry_deg": 20.713270835304993,
@@ -113,5 +112,7 @@
   "washer_lower_thickness_mm": 6.0,
   "washer_upper_thickness_mm": 4.0,
   "ring_web_width_mm": 33.5,
-  "ring_gusset_thickness_mm": 4.0
+  "ring_gusset_thickness_mm": 4.0,
+  "incident_beam_height_above_omega_surface_mm": 145.0,
+  "lab_coordinate_system": "omega_scale_cylinder_top_surface_v1"
 }

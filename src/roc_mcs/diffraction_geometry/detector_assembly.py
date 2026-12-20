@@ -98,8 +98,7 @@ def detector_alignment_for_beam(g: "InstrumentGeometry") -> tuple[float, float]:
     the fixed omega axis.  Its centre is placed on y=0, on the +X branch of the
     central LAB beam.  The vertical offset is zero by construction.
     """
-    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm,
-                    g.psi_axis_height_mm - g.ring_radius_mm), dtype=float)
+    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm, 0.0), dtype=float)
     radius = float(g.detector_distance_mm)
     dy = -float(axis[1])
     if radius <= 0.0 or abs(dy) >= radius:
@@ -114,8 +113,7 @@ def detector_alignment_for_beam(g: "InstrumentGeometry") -> tuple[float, float]:
 
 def detector_assembly_geometry(g: "InstrumentGeometry") -> DetectorAssembly:
     """Build the complete detector support and AdvaPIX enclosure in LAB."""
-    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm,
-                     g.psi_axis_height_mm - g.ring_radius_mm), dtype=float)
+    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm, 0.0), dtype=float)
     radial, tangent = _unit2(g.detector_angle_deg)
     radius = float(g.omega_stage_radius_mm)  # intentionally identical to omega housing
 
@@ -155,8 +153,7 @@ def detector_assembly_geometry(g: "InstrumentGeometry") -> DetectorAssembly:
         arm_z,
     ), dtype=float)
 
-    beam_z = float(g.psi_axis_height_mm - g.ring_radius_mm
-                   + g.incident_beam_height_offset_mm)
+    beam_z = float(g.incident_beam_height_above_omega_surface_mm)
     active_z = beam_z + float(g.detector_vertical_offset_mm)
     active_xy = axis[:2] + float(g.detector_distance_mm) * radial[:2]
     active_center = np.array((active_xy[0], active_xy[1], active_z), dtype=float)
@@ -343,8 +340,7 @@ def validate_detector_geometry(g: "InstrumentGeometry") -> None:
         )
     if not math.isfinite(float(g.detector_arm_level_offset_mm)):
         raise ValueError("Высота крепления балки должна быть конечной")
-    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm,
-                    g.psi_axis_height_mm - g.ring_radius_mm), dtype=float)
+    axis = np.array((g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm, 0.0), dtype=float)
     mount_depth = float(g.detector_scale_mount_depth_mm)
     mount_embed = float(g.detector_scale_mount_embed_mm)
     if mount_embed >= mount_depth:
@@ -373,8 +369,8 @@ def validate_detector_geometry(g: "InstrumentGeometry") -> None:
         + float(g.detector_body_depth_mm) + float(g.detector_mount_plate_thickness_mm)
     ):
         raise ValueError("Детектор слишком близко к оси: радиальная консоль не имеет положительной длины")
-    beam_z = float(g.psi_axis_height_mm - g.ring_radius_mm
-                   + g.incident_beam_height_offset_mm + g.detector_vertical_offset_mm)
+    beam_z = (float(g.incident_beam_height_above_omega_surface_mm)
+              + float(g.detector_vertical_offset_mm))
     from .instrument_support_geometry import omega_stage_bottom_z
     stage_bottom = omega_stage_bottom_z(g)
     scale_top = stage_bottom - float(g.detector_scale_gap_mm)

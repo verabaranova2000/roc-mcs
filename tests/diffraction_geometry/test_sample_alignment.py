@@ -45,7 +45,7 @@ def test_central_ray_autocenter_selects_transverse_offset_and_maximal_chord():
 
     assert result.success
     assert result.mode == "central_ray"
-    assert result.offset_mm == pytest.approx(-32.92, abs=0.03)
+    assert result.offset_mm == pytest.approx(-float(state(geometry).sample_center[1]), abs=0.03)
     assert result.mean_chord_mm == pytest.approx(geometry.specimen_x_mm, abs=1e-8)
     assert result.chord_fraction == pytest.approx(1.0, abs=1e-8)
     # A proposal is pure: the input object is never mutated by the optimizer.

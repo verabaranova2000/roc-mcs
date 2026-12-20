@@ -23,35 +23,41 @@ def test_detector_orbit_intersection_centres_ray_on_active_matrix():
     azimuth = math.radians(30.0)
     direction = np.asarray((math.cos(azimuth), math.sin(azimuth), 0.1))
     direction /= np.linalg.norm(direction)
-    target = detector_target_for_ray(geometry, (0.0, 0.0, 0.0), direction)
+    source = np.asarray((0.0, 0.0, 145.0))
+    target = detector_target_for_ray(geometry, source, direction)
 
     assert target.reachable
     assert target.detector_angle_deg == pytest.approx(30.0, abs=1.0e-10)
     expected_distance = 200.0 / float(np.linalg.norm(direction[:2]))
     assert target.ray_distance_mm == pytest.approx(expected_distance, abs=1.0e-9)
-    assert target.hit_lab_mm == pytest.approx(expected_distance * direction, abs=1.0e-9)
+    assert target.hit_lab_mm == pytest.approx(source + expected_distance * direction, abs=1.0e-9)
     assert np.linalg.norm(target.hit_lab_mm[:2]) == pytest.approx(200.0, abs=1.0e-9)
-    assert target.detector_vertical_offset_mm == pytest.approx(target.hit_lab_mm[2])
+    # Detector vertical offset is relative to the incident beam at Z=145 mm,
+    # not an absolute LAB Z coordinate.
+    assert target.detector_vertical_offset_mm == pytest.approx(target.hit_lab_mm[2] - 145.0)
     assert target.within_vertical_editor_range
 
 
 def test_finite_incident_bundle_is_clipped_to_sample_and_detector_active_area():
+    # Keep the canonical beam plane and specimen seat coincident at Z=145 mm
+    # for this finite-footprint clipping regression.
     geometry = InstrumentGeometry(
+        psi_axis_height_mm=200.0,
         beam_envelope_enabled=True,
         beam_input_width_mm=4.0,
         beam_input_height_mm=4.0,
     )
     current = state(geometry)
-    # A 3×3 uniform set of parallel rays crosses the specimen at z=10 mm.
+    # A 3×3 uniform set of parallel rays crosses the specimen at z=145 mm.
     y_values = (-2.0, 0.0, 2.0)
     z_values = (8.0, 10.0, 12.0)
     origins = np.asarray([(
-        -20.0, y, z
+        -20.0, y, z + 135.0
     ) for y in y_values for z in z_values], dtype=float)
     directions = np.tile(np.asarray((1.0, 0.0, 0.0)), (len(origins), 1))
     profile = np.asarray((
-        (-20.0, -2.0, 8.0), (-20.0, 2.0, 8.0),
-        (-20.0, 2.0, 12.0), (-20.0, -2.0, 12.0),
+        (-20.0, -2.0, 143.0), (-20.0, 2.0, 143.0),
+        (-20.0, 2.0, 147.0), (-20.0, -2.0, 147.0),
     ), dtype=float)
     outgoing = np.asarray((math.cos(math.radians(30.0)),
                            math.sin(math.radians(30.0)), 0.0))
@@ -60,16 +66,16 @@ def test_finite_incident_bundle_is_clipped_to_sample_and_detector_active_area():
         geometry, outgoing,
         incident_profile_polygon_lab_mm=profile,
         incident_direction_lab=(1.0, 0.0, 0.0),
-        incident_ray_origin_lab_mm=(-20.0, 0.0, 10.0),
+        incident_ray_origin_lab_mm=(-20.0, 0.0, 145.0),
         incident_rays=(origins, directions),
     )
 
     assert result.illuminated_volume_mm3 == pytest.approx(128.0, rel=1.0e-8)
-    assert result.illuminated_centroid_lab_mm == pytest.approx((0.0, 0.0, 10.0), abs=1.0e-8)
+    assert result.illuminated_centroid_lab_mm == pytest.approx((0.0, 0.0, 145.0), abs=1.0e-8)
     assert result.finite_footprint_used
     assert result.detector_target.reachable
     assert result.detector_target.detector_angle_deg == pytest.approx(30.0, abs=1.0e-8)
-    assert result.detector_target.detector_vertical_offset_mm == pytest.approx(10.0, abs=1.0e-8)
+    assert result.detector_target.detector_vertical_offset_mm == pytest.approx(0.0, abs=1.0e-8)
     assert len(result.detector_active_intersection_lab_mm) >= 3
     assert len(result.outgoing_beam_side_faces_lab_mm) >= 3
 

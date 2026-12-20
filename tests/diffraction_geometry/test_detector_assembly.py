@@ -11,6 +11,7 @@ from roc_mcs.diffraction_geometry.detector_assembly import (
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry,
     incident_beam_point,
+    geometry_from_mapping,
     state,
 )
 
@@ -28,7 +29,8 @@ def test_detector_is_optional_and_old_geometry_defaults_remain_unchanged():
         "omega_deg": 0.0,
         "psi_deg": 0.0,
     }
-    loaded = InstrumentGeometry(**old_payload)
+    old_payload["monochromator_enabled"] = False  # keep this compatibility test independent of xraylib
+    loaded, _notices = geometry_from_mapping(old_payload)
     loaded.validate()
     assert loaded.detector_enabled is False
 
@@ -37,8 +39,7 @@ def test_lower_detector_scale_is_coaxial_and_has_exactly_the_same_radius_as_omeg
     g = InstrumentGeometry(detector_enabled=True)
     d = detector_assembly_geometry(g)
     assert np.allclose(d.axis_point, (g.omega_eccentricity_x_mm,
-                                      g.omega_eccentricity_y_mm,
-                                      g.psi_axis_height_mm-g.ring_radius_mm))
+                                      g.omega_eccentricity_y_mm, 0.0))
     assert d.scale_radius_mm == pytest.approx(g.omega_stage_radius_mm, abs=0.0)
     from roc_mcs.diffraction_geometry.instrument_support_geometry import omega_stage_bottom_z
     expected_stage_bottom = omega_stage_bottom_z(g)
@@ -288,9 +289,9 @@ def test_detector_render_smoke_both_themes_and_four_views():
         fig.clear()
 
 
-def test_absolute_lab_heights_are_not_offset_twice_when_omega_axis_is_above_origin():
-    # Exercise the non-special case H != R; the nominal test fixture often has
-    # H == R, which would hide an accidental second addition of axis[2].
+def test_detector_heights_use_the_fixed_omega_cylinder_datum():
+    # Exercise non-zero ring/psi heights while keeping the omega-cylinder top
+    # and rotation axis fixed at LAB Z=0.
     g = InstrumentGeometry(
         detector_enabled=True,
         psi_axis_height_mm=110.0,
@@ -301,7 +302,8 @@ def test_absolute_lab_heights_are_not_offset_twice_when_omega_axis_is_above_orig
     beam_z = incident_beam_point(g)[2]
     assert d.active_center[2] == pytest.approx(beam_z)
     assert d.riser_top[2] == pytest.approx(beam_z)
-    assert d.scale_top_z_mm < g.psi_axis_height_mm-g.ring_radius_mm
+    assert d.scale_top_z_mm < 0.0
+    assert d.axis_point[2] == pytest.approx(0.0)
     assert d.scale_center[2] == pytest.approx(
         0.5*(d.scale_bottom_z_mm+d.scale_top_z_mm)
     )

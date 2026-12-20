@@ -127,8 +127,8 @@ def test_mechanical_table_ring_mount_without_triangular_plates_washers_and_colum
     assert len(scene.solids["support_bracket"]) == 0
     assert len(scene.solids["press_column"]) == 4 * (32 * 3)
     column_points = np.concatenate(scene.solids["press_column"], axis=0)
-    assert np.isclose(float(column_points[:, 2].min()), -40.0)
-    assert np.isclose(float(column_points[:, 2].max()), 451.0)
+    assert np.isclose(float(column_points[:, 2].min()), 95.0)
+    assert np.isclose(float(column_points[:, 2].max()), 586.0)
     assert len(scene.solids["sample_carrier_disk"]) == 0
     assert len(scene.solids["sample_carrier_washer_lower"]) == 96 * 4
     assert len(scene.solids["sample_carrier_washer_upper"]) == 96 * 3
@@ -140,38 +140,38 @@ def test_mechanical_table_ring_mount_without_triangular_plates_washers_and_colum
     ):
         assert _finite_polygons(scene.solids[key])
 
-    # In the nominal reconstruction: lower platform [-40,-20], tabletop
-    # [-20,-10], lower washer [-10,-4], upper washer [-4,0].
+    # Calibrated LAB datum: cylinder top Z=0; lower platform [95,115],
+    # tabletop [115,125], lower washer [125,131], upper washer [131,135].
     base_top = scene.solids["support_base_plate"][0]
     table_bottom = scene.solids["support_upper_plate"][0]
     table_top = scene.solids["support_upper_plate"][1]
-    assert np.allclose(base_top[:, 2], -20.0)
-    assert np.allclose(table_bottom[:, 2], -20.0)
-    assert np.allclose(table_top[:, 2], -10.0)
+    assert np.allclose(base_top[:, 2], 115.0)
+    assert np.allclose(table_bottom[:, 2], 115.0)
+    assert np.allclose(table_top[:, 2], 125.0)
 
     # The lower platform is 107.5 x 120 mm and the ring mounting body begins
     # at its top face. The inner lower semicircle is a cut-out, not a solid
-    # bridge: the bottom of the bore remains open at y=0, z=4 mm.
+    # bridge: the bottom of the bore remains open at y=0 in the shifted LAB datum.
     lower_platform_points = np.concatenate(scene.solids["support_base_plate"], axis=0)
     assert np.isclose(float(np.ptp(lower_platform_points[:, 0])), 107.5)
     assert np.isclose(float(np.ptp(lower_platform_points[:, 1])), 120.0)
-    assert np.isclose(float(lower_platform_points[:, 2].min()), -40.0)
-    assert np.isclose(float(lower_platform_points[:, 2].max()), -20.0)
+    assert np.isclose(float(lower_platform_points[:, 2].min()), 95.0)
+    assert np.isclose(float(lower_platform_points[:, 2].max()), 115.0)
     ring_points = np.concatenate(scene.solids["ring_face"], axis=0)
-    assert np.isclose(float(ring_points[:, 2].min()), -20.0)
-    assert np.isclose(float(ring_points[:, 2].max()), 120.0)
-    assert np.any(np.all(np.isclose(ring_points, np.asarray((50.25, 0.0, 4.0))), axis=1))
+    assert np.isclose(float(ring_points[:, 2].min()), 115.0)
+    assert np.isclose(float(ring_points[:, 2].max()), 255.0)
+    assert np.any(np.all(np.isclose(ring_points, np.asarray((50.25, 0.0, 139.0))), axis=1))
 
     lower_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_lower"])
     upper_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_upper"])
-    assert np.isclose(lower_washer_top_z, -4.0)
-    assert np.isclose(upper_washer_top_z, 0.0)
+    assert np.isclose(lower_washer_top_z, 131.0)
+    assert np.isclose(upper_washer_top_z, 135.0)
 
     # The upper washer is a solid seating disk: its top is triangulated to the
     # centre point rather than built as an annulus around a through-hole.
     upper_top_faces = [
         poly for poly in scene.solids["sample_carrier_washer_upper"]
-        if poly.shape == (3, 3) and np.allclose(poly[:, 2], 0.0)
+        if poly.shape == (3, 3) and np.allclose(poly[:, 2], 135.0)
     ]
     assert len(upper_top_faces) == 96
     assert all(
@@ -179,11 +179,13 @@ def test_mechanical_table_ring_mount_without_triangular_plates_washers_and_colum
         for poly in upper_top_faces
     )
 
-    # The washer stack is concentric with the sample-seat datum and omega axis
-    # in the zero pose, not merely close to it in screen coordinates.
+    # The washer stack is concentric with the sample-seat datum; the omega axis
+    # belongs to the graduated cylinder and is intentionally a separate Z=0 line.
     from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
     reference = nominal_points(geometry)
-    assert np.allclose(reference["omega_axis_point"], reference["sample_seat"])
+    assert np.allclose(reference["omega_axis_point"][:2], (0.0, 0.0))
+    assert reference["omega_axis_point"][2] == 0.0
+    assert not np.allclose(reference["omega_axis_point"], reference["sample_seat"])
     washer_points = np.concatenate(scene.solids["sample_carrier_washer_lower"], axis=0)
     assert np.allclose(washer_points[:, :2].mean(axis=0), reference["sample_seat"][:2], atol=1e-10)
 
@@ -209,11 +211,12 @@ def test_washer_dimensions_drive_rendered_diameters_and_heights_independently():
     assert np.isclose(np.linalg.norm(lower[:, :2], axis=1).max(), 16.0)
     assert np.isclose(np.linalg.norm(upper[:, :2], axis=1).max(), 22.0)
     # The platform and tabletop remain fixed in LAB. The larger 12 mm
-    # washer stack raises the actual sample-seat plane to Z=+2 mm.
-    assert np.isclose(float(lower[:, 2].min()), -10.0)
-    assert np.isclose(float(lower[:, 2].max()), -3.0)
-    assert np.isclose(float(upper[:, 2].min()), -3.0)
-    assert np.isclose(float(upper[:, 2].max()), 2.0)
+    # washer stack raises the actual sample-seat plane to Z=137.0 mm
+    # (the default 10 mm washer stack seats at Z=135.0 mm).
+    assert np.isclose(float(lower[:, 2].min()), 125.0)
+    assert np.isclose(float(lower[:, 2].max()), 132.0)
+    assert np.isclose(float(upper[:, 2].min()), 132.0)
+    assert np.isclose(float(upper[:, 2].max()), 137.0)
 
 
 def test_press_columns_are_controlled_by_the_json_geometry_switch_only():
@@ -363,7 +366,7 @@ def test_changing_upper_washer_height_does_not_move_ring_or_support_structure():
 
     base_upper = np.concatenate(base.solids["sample_carrier_washer_upper"], axis=0)
     taller_upper = np.concatenate(taller.solids["sample_carrier_washer_upper"], axis=0)
-    assert np.isclose(float(base_upper[:, 2].min()), -4.0)
-    assert np.isclose(float(base_upper[:, 2].max()), 0.0)
-    assert np.isclose(float(taller_upper[:, 2].min()), -4.0)
-    assert np.isclose(float(taller_upper[:, 2].max()), 5.0)
+    assert np.isclose(float(base_upper[:, 2].min()), 131.0)
+    assert np.isclose(float(base_upper[:, 2].max()), 135.0)
+    assert np.isclose(float(taller_upper[:, 2].min()), 131.0)
+    assert np.isclose(float(taller_upper[:, 2].max()), 140.0)

@@ -244,9 +244,7 @@ def test_incident_beam_height_is_consistent_across_orthographic_and_3d_views():
     import numpy as np
 
     geometry = InstrumentGeometry(
-        psi_axis_height_mm=91.0,
-        ring_radius_mm=67.0,
-        incident_beam_height_offset_mm=23.0,
+        incident_beam_height_above_omega_surface_mm=23.0,
     )
     beam_z = float(incident_beam_point(geometry)[2])
 
@@ -279,7 +277,7 @@ def test_incident_beam_height_is_consistent_across_orthographic_and_3d_views():
     # C (plan/X-Y): height is not representable in this projection, so the
     # view explicitly reports the offset instead of silently appearing to move.
     plan = make_panel_figure(geometry, "c")
-    assert any("ΔZ пучка = +23.0 мм" in text.get_text() for text in plan.axes[0].texts)
+    assert any("hω пучка = 23.0 мм над цилиндром ω" in text.get_text() for text in plan.axes[0].texts)
     plan.clear()
 
     # D (3D): the beam remains at its LAB height and contributes to scene bounds.

@@ -44,6 +44,7 @@ from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
 from roc_mcs.gui.components.compact_mode_button import CompactModeButton
 from roc_mcs.gui.components.icon_provider import svg_icon
+from roc_mcs.gui.components.settings_dialog import SettingField, SettingPage, SettingsDialog
 from roc_mcs.gui.components.paste_aware_spinbox import (
     PasteAwareDoubleSpinBox as QDoubleSpinBox,
     PasteAwareIntSpinBox as QSpinBox,
@@ -61,14 +62,18 @@ PARAMETER_GROUP_KEYS = (
     "kinematics", "incident_beam", "angular_pose", "receiving_ring", "table", "specimen", "specimen_placement", "omega_stage"
 )
 
+SETTINGS_DIALOG_GROUP_KEYS = (
+    "kinematics", "incident_beam", "receiving_ring", "table", "omega_stage"
+)
+
 PARAMETER_GROUPS = (
     (
         "УСТАНОВКА И ПОЛОЖЕНИЕ ОСЕЙ", True,
         (
             ("ring_to_sample_mm", "D1 · посадка—ось ψ", 1, 2000, 1, 1, " мм",
              "Горизонтальная проекция от номинального центра посадки до оси ψ. 67 мм — оценка по масштабу вида сверху; прямой размер D1 на сборочном листе не проставлен. Уточнить контрольным промером."),
-            ("psi_axis_height_mm", "D2 · Z оси ψ (LAB)", 1, 1000, 1, 1, " мм",
-             "Абсолютная LAB-координата Z горизонтальной оси ψ, проходящей через центр приёмного кольца. Изменение толщины шайб не перемещает эту ось."),
+            ("psi_axis_height_mm", "D2 · высота оси ψ над цилиндром ω", 1, 1000, 1, 1, " мм",
+             "Абсолютная высота горизонтальной оси ψ и центра приёмного кольца над верхней поверхностью цилиндра со шкалами. Новый LAB-датум: верхняя поверхность цилиндра ω = Z=0. Текущие 195 мм реконструированы так, чтобы при лабораторно измеренной высоте пучка 145 мм сохранить номинальное попадание луча в образец; D2 нужно подтвердить отдельным промером."),
             ("ring_radius_mm", "D3 · радиус кольца (Ø120)", 5, 1000, 1, 1, " мм",
              "Физический наружный радиус приёмного кольца: Ø120 мм по сборочному чертежу. Это размер самого кольца, а не зависимая высота шайб. При номинальном стеке 6+4 мм нижняя касательная совпадает с номинальной плоскостью посадки."),
             ("psi_bearing_deg", "βψ · азимут оси (установка)", -180, 180, 0.1, 2, "°",
@@ -82,8 +87,8 @@ PARAMETER_GROUPS = (
     (
         "ПАДАЮЩИЙ ПУЧОК", True,
         (
-            ("incident_beam_height_offset_mm", "ΔZ · высота пучка", -500, 500, 0.5, 1, " мм",
-             "Вертикальное смещение неподвижной линии падающего пучка относительно фиксированной номинальной плоскости Z0 = D2 − D3 = psi_axis_height_mm − ring_radius_mm. При штатном стеке шайб 6+4 мм она совпадает с верхом верхней шайбы. Это LAB-датум: изменение толщины шайб перемещает фактическую плоскость образца, но НЕ двигает пучок. Положительное ΔZ поднимает пучок."),
+            ("incident_beam_height_above_omega_surface_mm", "Высота пучка над цилиндром ω · промер", -500, 1000, 0.5, 1, " мм",
+             "Лабораторный промер: 14,5 см от верхней плоскости цилиндра со шкалами до горизонтальной оси падающего пучка. Хранится непосредственно как h_beam_ω=145,0 мм; не зависит от высоты кольца, столика или шайб."),
         ),
     ),
     (
@@ -116,7 +121,7 @@ PARAMETER_GROUPS = (
             ("support_plate_thickness_mm", "Толщина нижней платформы · 20", 0.1, 100, 0.1, 1, " мм",
              "Толщина нижней плиты 20 мм читается на боковом разрезе сборочного чертежа."),
             ("support_platform_top_below_psi_axis_mm", "Ось ψ → верх нижней платформы · оценка", 1, 300, 0.5, 1, " мм",
-             "Независимый монтажный датум: расстояние по вертикали от центра оси ψ вниз до верхней поверхности красной нижней платформы. Текущее значение 80 мм сохраняет штатную реконструкцию (R=60 + столик 10 + стек шайб 10 мм), но отдельной размерной выноской на чертеже не задано. Важно: это значение НЕ пересчитывается при изменении толщины шайб."),
+             "Независимый монтажный датум: расстояние по вертикали от центра оси ψ вниз до верхней поверхности красной нижней платформы. Значение 80 мм сохраняет реконструированный монтажный узел; отдельной размерной выноской на чертеже не задано. Важно: это значение НЕ пересчитывается при изменении толщины шайб. При D2=195 мм верх платформы находится на Z=115 мм."),
             ("table_width_mm", "Ширина столика · 95", 1, 200, 0.5, 1, " мм",
              "Размер 95 мм на виде сверху; поперёк продольной оси столика."),
             ("table_length_mm", "Длина столика · 100", 1, 200, 0.5, 1, " мм",
@@ -164,10 +169,51 @@ PARAMETER_GROUPS = (
              "Пользователь измерил внешний диаметр цилиндра со шкалами: Ø260 мм; в геометрии задан радиус 130 мм. Уточнить границы измеренной цилиндрической поверхности при контрольном осмотре."),
             ("omega_stage_height_mm", "Высота корпуса", 1, 500, 1, 1, " мм",
              "Условная высота корпуса вертикальной ступени."),
-            ("omega_stage_top_clearance_mm", "Зазор под платформой", 0, 500, 0.5, 1, " мм",
-             "Расстояние от верхней плоскости корпуса ω до нижней поверхности красной опорной платформы. Минимум рассчитывается аналитически по полной огибающей ψ для всего стека: столик + верхняя + нижняя платформы; учитываются радиус корпуса и эксцентриситет оси ω."),
+            ("omega_stage_top_clearance_mm", "Фактический зазор до платформы · расчёт", 0, 500, 0.5, 1, " мм",
+             "Рассчитывается автоматически как D2 − расстояние до верха нижней платформы − толщина нижней плиты. Верхняя поверхность цилиндра ω закреплена в Z=0; это поле не является независимым регулятором."),
         ),
     ),
+)
+
+
+_SETTINGS_PAGE_DESCRIPTIONS = {
+    "kinematics": "Геометрические датумы и установочное положение осей. Эти значения относятся к конструкции прибора, а не к моторной позе.",
+    "incident_beam": "Положение неподвижной оси падающего пучка в LAB. Высота отсчитывается от верхней поверхности цилиндра со шкалами.",
+    "receiving_ring": "Размеры приёмного кольца. Значения, не указанные на сборочном чертеже, помечены как оценки.",
+    "table": "Постоянные размеры платформ, столика и шайб. Изменение толщины шайб влияет на высоту посадки образца, но не перемещает металлическую сборку.",
+    "omega_stage": "Габарит корпуса вертикальной ступени ω. Его верхняя плоскость является LAB Z=0; ось ω проходит через центр цилиндра.",
+}
+
+
+def _build_instrument_settings_pages() -> tuple[SettingPage, ...]:
+    pages: list[SettingPage] = []
+    for key, (title, _expanded, specs) in zip(PARAMETER_GROUP_KEYS, PARAMETER_GROUPS):
+        if key not in SETTINGS_DIALOG_GROUP_KEYS:
+            continue
+        fields = [
+            SettingField(
+                field_key, label, low, high, step, decimals, suffix, tooltip,
+                read_only=(field_key == "omega_stage_top_clearance_mm"),
+            )
+            for field_key, label, low, high, step, decimals, suffix, tooltip in specs
+        ]
+        if key == "table":
+            fields.append(SettingField(
+                "show_press_columns", "Показывать четыре стойки пневмопресса",
+                kind="boolean",
+                tooltip=("Показывает или скрывает только вертикальные стойки пресса в 3D-сцене. "
+                         "Геометрию несущих деталей и кинематику не меняет."),
+            ))
+        pages.append(SettingPage(
+            key=key, title=title, fields=tuple(fields),
+            description=_SETTINGS_PAGE_DESCRIPTIONS.get(key, ""),
+        ))
+    return tuple(pages)
+
+
+INSTRUMENT_SETTINGS_PAGES = _build_instrument_settings_pages()
+INSTRUMENT_SETTINGS_KEYS = tuple(
+    field.key for page in INSTRUMENT_SETTINGS_PAGES for field in page.fields
 )
 
 
@@ -198,6 +244,8 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._last_diffraction_result: str | None = None
         self._calculating_diffraction = False
         self._sections: dict[str, CollapsibleSection] = {}
+        self._settings_dialog: SettingsDialog | None = None
+        self._settings_button: QToolButton | None = None
         self._section_info_sections: list[CollapsibleSection] = []
         self._mono_asymmetry_spin: QDoubleSpinBox | None = None
         self._mono_asymmetry_mode_button: CompactModeButton | None = None
@@ -288,6 +336,15 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.theme_button.setAccessibleName("Переключить светлую или тёмную тему")
         self.theme_button.clicked.connect(self._toggle_theme)
         header.addWidget(self.theme_button)
+        self._settings_button = QToolButton(central)
+        self._settings_button.setObjectName("instrumentKinematicsSettingsButton")
+        self._settings_button.setAutoRaise(True)
+        self._settings_button.setIconSize(QSize(16, 16))
+        self._settings_button.setFixedSize(28, 28)
+        self._settings_button.setToolTip("Настройки установки и фиксированной геометрии")
+        self._settings_button.setAccessibleName("Открыть настройки геометрии установки")
+        self._settings_button.clicked.connect(self._open_instrument_settings)
+        header.addWidget(self._settings_button)
         root.addLayout(header)
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal, central)
@@ -306,6 +363,91 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.main_splitter.setSizes([self._sidebar_width, 1120])
         self.main_splitter.splitterMoved.connect(lambda *_: self._schedule_ui_preferences_save())
 
+    def _settings_dialog_value_keys(self) -> tuple[str, ...]:
+        return INSTRUMENT_SETTINGS_KEYS
+
+    def _open_instrument_settings(self) -> None:
+        """Open fixed-instrument settings with atomic preview and rollback."""
+        if self._settings_dialog is not None and self._settings_dialog.isVisible():
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        snapshot = InstrumentGeometry(**asdict(self.geometry_model))
+        values = {key: getattr(snapshot, key) for key in INSTRUMENT_SETTINGS_KEYS}
+        dialog = SettingsDialog(
+            "Настройки геометрии установки",
+            INSTRUMENT_SETTINGS_PAGES,
+            values,
+            on_apply=self._apply_instrument_settings_preview,
+            on_cancel=lambda: self._restore_instrument_settings_snapshot(snapshot),
+            theme=self._theme,
+            theme_palette=theme_colors(self._theme),
+            parent=self,
+        )
+        self._settings_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._settings_dialog = None
+            dialog.deleteLater()
+
+    def _apply_instrument_settings_preview(self, values: dict) -> tuple[bool, str]:
+        """Validate and render one settings preview before committing it."""
+        self._refresh_timer.stop()
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        derived_keys = {"omega_stage_top_clearance_mm"}
+        try:
+            for key, value in values.items():
+                if key in derived_keys:
+                    continue
+                if key not in INSTRUMENT_SETTINGS_KEYS:
+                    raise ValueError(f"Неизвестный параметр настроек: {key}")
+                setattr(candidate, key, value)
+            candidate.sync_mechanical_datums()
+            candidate.validate()
+            # Workspace updates are transactional: all matplotlib panels and
+            # the VTK scene are prepared before any view is committed.
+            self.workspace.update_geometry(candidate)
+        except Exception as exc:
+            return False, f"Не применено: {type(exc).__name__}: {exc}"
+
+        self.geometry_model = candidate
+        self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self._pending_auto_center_feedback = None
+        self._sync_parameter_controls(candidate)
+        self._mark_diffraction_result_stale("изменена фиксированная геометрия установки")
+        self._update_diagnostics()
+        self.status_label.setText("Предпросмотр настроек применён")
+        self.status_label.setToolTip(
+            "Изменения уже видны в четырёх видах, окно настроек остаётся открытым. "
+            "Отмена восстановит состояние до открытия окна."
+        )
+        return True, "Применено к сцене. Окно остаётся открытым; «Отмена» вернёт исходную геометрию."
+
+    def _restore_instrument_settings_snapshot(self, snapshot: InstrumentGeometry) -> None:
+        """Restore the geometry captured when the settings dialog was opened."""
+        self._refresh_timer.stop()
+        if asdict(self.geometry_model) == asdict(snapshot):
+            return
+        candidate = InstrumentGeometry(**asdict(snapshot))
+        try:
+            self.workspace.update_geometry(candidate)
+        except Exception as exc:
+            self.status_label.setText("Не удалось восстановить исходную сцену настроек")
+            self.status_label.setToolTip(f"{type(exc).__name__}: {exc}")
+            QMessageBox.critical(
+                self, "Ошибка отмены настроек",
+                "Не удалось вернуть предыдущую геометрию. Текущая сцена оставлена без дальнейших изменений.\n\n"
+                + str(exc),
+            )
+            return
+        self.geometry_model = candidate
+        self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self._sync_parameter_controls(candidate)
+        self._update_diagnostics()
+        self.status_label.setText("Предпросмотр настроек отменён; исходная геометрия восстановлена")
+        self.status_label.setToolTip("Восстановлена конфигурация, которая была активна при открытии окна настроек.")
+
     def _build_parameter_sidebar(self) -> None:
         scroll = QScrollArea(self.main_splitter)
         self.sidebar_scroll = scroll
@@ -323,6 +465,8 @@ class InstrumentKinematicsWindow(QMainWindow):
         scroll.setWidget(body)
 
         for section_key, (title, expanded, specs) in zip(PARAMETER_GROUP_KEYS, PARAMETER_GROUPS):
+            if section_key in SETTINGS_DIALOG_GROUP_KEYS:
+                continue
             section = CollapsibleSection(title, expanded=expanded, parent=body)
             self._sections[section_key] = section
             section.expandedChanged.connect(self._schedule_ui_preferences_save)
@@ -2070,6 +2214,11 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._beam_enabled_checkbox.blockSignals(True)
                 self._beam_enabled_checkbox.setChecked(bool(geometry.beam_envelope_enabled))
                 self._beam_enabled_checkbox.blockSignals(False)
+            if self._settings_dialog is not None:
+                self._settings_dialog.set_values({
+                    key: getattr(geometry, key)
+                    for key in self._settings_dialog_value_keys()
+                })
             if hasattr(self, "_detector_enabled_checkbox"):
                 self._detector_enabled_checkbox.blockSignals(True)
                 self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
@@ -2240,8 +2389,8 @@ class InstrumentKinematicsWindow(QMainWindow):
             f"ось LAB = ({slide_direction[0]:+.3f}, {slide_direction[1]:+.3f}, "
             f"{slide_direction[2]:+.3f}), азимут {slide_bearing:+.2f}°; "
             f"Δr=({slide_vector[0]:+.2f}, {slide_vector[1]:+.2f}, {slide_vector[2]:+.2f}) мм\n"
-            f"Линия пучка: Z_LAB={beam_point[2]:+.2f} мм; "
-            f"ΔZ относительно номинальной плоскости Z0=D2−D3={self.geometry_model.incident_beam_height_offset_mm:+.2f} мм\n"
+            f"LAB: верх цилиндра ω = Z=0; ось ω проходит через его центр; +X || падающему пучку\n"
+            f"Высота пучка над верхом цилиндра ω: h_beam_ω={beam_point[2]:.2f} мм\n"
             f"Смещение номинальной точки столика от положения ψ=0: ΔS=({delta_psi[0]:+.2f}, "
             f"{delta_psi[1]:+.2f}, {delta_psi[2]:+.2f}) мм; |ΔS|={delta_psi_norm:.2f} мм\n"
             f"ΔZ продольного звена: {dz:+.3e} мм\n"
@@ -2255,7 +2404,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             + "Посадка образца и жёсткие связи проверены."
         )
         self.status_label.setText(
-            f"ΔZ = {dz:+.2e} мм   |   βψ[уст.] = {self.geometry_model.psi_bearing_deg:+.1f}°   "
+            f"LAB Z=0: верх цилиндра ω   |   ΔZ звена = {dz:+.2e} мм   |   βψ[уст.] = {self.geometry_model.psi_bearing_deg:+.1f}°   "
             f"|   ω[привод] = {self.geometry_model.omega_deg:+.1f}°   "
             f"|   ψ[привод] = {self.geometry_model.psi_deg:+.1f}°"
         )
@@ -2320,7 +2469,10 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._refresh_views()
             self.geometry_model.validate()
             path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(asdict(self.geometry_model), ensure_ascii=False, indent=2) + "\n"
+            payload_data = asdict(self.geometry_model)
+            payload_data.pop("incident_beam_height_offset_mm", None)
+            payload_data["lab_coordinate_system"] = "omega_scale_cylinder_top_surface_v1"
+            payload = json.dumps(payload_data, ensure_ascii=False, indent=2) + "\n"
             fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -2518,6 +2670,13 @@ class InstrumentKinematicsWindow(QMainWindow):
             tooltip = f"Переключить приложение на {target_label} тему"
             self.theme_button.setToolTip(tooltip)
             self.theme_button.setAccessibleName(tooltip)
+            if self._settings_button is not None:
+                self._settings_button.setIcon(svg_icon(
+                    ICON_DIR / "setting_icon.svg", color=colors["text"], widget=self._settings_button
+                ))
+                self._settings_button.setToolTip("Настройки фиксированной геометрии установки")
+            if self._settings_dialog is not None:
+                self._settings_dialog.apply_theme(requested, palette=colors)
         except Exception as exc:
             # A theme-render failure is non-fatal and does not alter geometry.
             self.status_label.setText("Не удалось применить тему")

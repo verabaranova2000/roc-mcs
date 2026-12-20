@@ -251,12 +251,10 @@ def recommended_omega_stage_top_clearance_mm(g) -> float:
 
 
 def omega_stage_top_z(g) -> float:
-    """LAB Z of the fixed omega-housing top, below the complete support stack."""
-    seat_z = sample_seat_z_lab_mm(g)
-    depth = support_assembly_dimensions(g).stack_depth_below_seat_mm
-    return seat_z - depth - float(g.omega_stage_top_clearance_mm)
+    """LAB Z of the upper face of the graduated omega cylinder (the datum)."""
+    return 0.0
 
 
 def omega_stage_bottom_z(g) -> float:
-    """LAB Z of the fixed omega-housing bottom."""
+    """LAB Z of the lower face of the omega cylinder, below the Z=0 datum."""
     return omega_stage_top_z(g) - float(g.omega_stage_height_mm)

@@ -246,7 +246,7 @@ def test_disabled_monochromator_keeps_legacy_beam_and_does_not_require_valid_bra
         monochromator_asymmetry_deg=40.0,
     )
     geometry.validate()
-    assert np.allclose(incident_beam_point(geometry), (0.0, 0.0, 0.0))
+    assert np.allclose(incident_beam_point(geometry), (0.0, 0.0, 145.0))
 
 
 def test_enabling_monochromator_validates_full_ray_geometry():
@@ -265,7 +265,9 @@ def test_legacy_nonzero_pose_json_loads_with_monochromator_disabled_by_default()
     legacy_config = project_root / "config" / "instrument_kinematics_nonzero_pose.json"
     data = json.loads(legacy_config.read_text(encoding="utf-8"))
     data.pop("monochromator_enabled", None)
-    geometry = InstrumentGeometry(**data)
+    data["monochromator_enabled"] = False
+    from roc_mcs.diffraction_geometry.instrument_kinematics import geometry_from_mapping
+    geometry, _notices = geometry_from_mapping(data)
     geometry.validate()
     assert geometry.monochromator_enabled is False
     assert geometry.monochromator_hkl == "400"

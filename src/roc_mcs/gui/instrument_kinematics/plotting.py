@@ -1679,7 +1679,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
               f"Пунктир: траектория центра образца при изменении ψ; сама ось ψ не поворачивается\n"
               f"βψ={g.psi_bearing_deg:+.1f}° (установка) · ω={g.omega_deg:+.1f}° · ψ={g.psi_deg:+.1f}° (мотор)\n"
               f"Поперечный ход каретки: s⊥={g.carrier_transverse_offset_mm:+.2f} мм\n"
-              f"Пучок: ΔZ={g.incident_beam_height_offset_mm:+.1f} мм; Z_LAB={beam_point[2]:+.1f} мм\n"
+              f"Пучок: hω={g.incident_beam_height_above_omega_surface_mm:.1f} мм над цилиндром ω; Z_LAB={beam_point[2]:+.1f} мм\n"
               f"{mono_caption}",
               transform=ax.transAxes, fontsize=(5.2 if g.detector_enabled else 5.8),
               color=style["muted"], va="top")
@@ -1878,9 +1878,9 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     else:
         ax_c.set_xlim(min(-cspan*1.2,c_u.min()-10), c_u.max()+10)
     ax_c.set_ylim(c_v.min()-10,c_v.max()+10)
-    if abs(g.incident_beam_height_offset_mm) > 1e-9:
+    if abs(g.incident_beam_height_above_omega_surface_mm) > 1e-9:
         ax_c.text(0.98, 0.035,
-                  f"ΔZ пучка = {g.incident_beam_height_offset_mm:+.1f} мм (высота не отображается в XY)",
+                  f"hω пучка = {g.incident_beam_height_above_omega_surface_mm:.1f} мм над цилиндром ω (высота не отображается в XY)",
                   transform=ax_c.transAxes, fontsize=5.8, color=style["beam"],
                   ha="right", va="bottom")
 
@@ -2109,6 +2109,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         _setup_2d(ax, "A  ·  ВИД СБОКУ  (X–Z)",
                   "−X на листе; +X вдоль $\\vec{k}_i$", "Z, мм", style=style)
         _draw_housing_2d(ax, g, "side", style=style)
+        ax.axhline(0.0, color=style["muted"], linewidth=0.65, linestyle=(0, (3, 3)), alpha=0.85, zorder=1)
+        ax.text(0.015, 0.018, "верх цилиндра ω · LAB Z=0", transform=ax.transAxes,
+                fontsize=5.5, color=style["muted"], va="bottom")
         (_draw_beam_2d(ax, "side", g, style=style) if monochromator_trace is None else None)
         _draw_silicon_monochromator_2d(ax, g, monochromator_trace, "side", style=style)
         _draw_detector_2d(ax, g, "side", style=style)
@@ -2144,6 +2147,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
         ax = fig.add_subplot(111)
         _setup_2d(ax, "B  ·  ВИД ПО ОСИ ПУЧКА  (Y–Z)", "Y, мм", "Z, мм", style=style)
         _draw_housing_2d(ax, g, "end", style=style)
+        ax.axhline(0.0, color=style["muted"], linewidth=0.65, linestyle=(0, (3, 3)), alpha=0.85, zorder=1)
+        ax.text(0.015, 0.018, "верх цилиндра ω · LAB Z=0", transform=ax.transAxes,
+                fontsize=5.5, color=style["muted"], va="bottom")
         (_draw_beam_2d(ax, "end", g, style=style) if monochromator_trace is None else None)
         _draw_silicon_monochromator_2d(ax, g, monochromator_trace, "end", style=style)
         _draw_detector_2d(ax, g, "end", style=style)
@@ -2213,9 +2219,9 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
                                   "plan", pad_fraction=0.10, min_pad=12.0)
         if monochromator_trace is None:
             _include_incident_beam_2d(ax, g, view="plan")
-        if abs(g.incident_beam_height_offset_mm) > 1e-9:
+        if abs(g.incident_beam_height_above_omega_surface_mm) > 1e-9:
             ax.text(0.98, 0.035,
-                    f"ΔZ пучка = {g.incident_beam_height_offset_mm:+.1f} мм (высота не отображается в XY)",
+                    f"hω пучка = {g.incident_beam_height_above_omega_surface_mm:.1f} мм над цилиндром ω (высота не отображается в XY)",
                     transform=ax.transAxes, fontsize=5.8, color=style["beam"],
                     ha="right", va="bottom")
         ax.set_title("Траектория центра кольца при внешнем вращении ω", fontsize=7.0,

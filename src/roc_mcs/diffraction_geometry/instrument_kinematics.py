@@ -20,6 +20,8 @@ import numpy as np
 
 from .kinematics import rotation_matrix
 
+LAB_COORDINATE_SYSTEM_ID = "omega_scale_cylinder_top_surface_v1"
+
 _EPS = 1.0e-12
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
 
@@ -31,7 +33,7 @@ class InstrumentGeometry:
     # ring axial width gives an almost flush ring/table plan relationship.
     # The assembly drawing does not dimension D1 directly; keep it editable.
     ring_to_sample_mm: float = 67.0
-    psi_axis_height_mm: float = 60.0
+    psi_axis_height_mm: float = 195.0
     ring_radius_mm: float = 60.0
     psi_bearing_deg: float = 0.0
 
@@ -66,12 +68,10 @@ class InstrumentGeometry:
     specimen_y_mm: float = 8.0
     specimen_z_mm: float = 20.0
 
-    # Fixed LAB beam height is measured from the nominal seating reference
-    # plane Z0=psi_axis_height_mm-ring_radius_mm.  It matches the actual seat
-    # for the nominal washer stack; changing washer thickness does not move
-    # the incident beam in LAB.
-    # Keep this field in its historical positional slot for API compatibility.
-    incident_beam_height_offset_mm: float = 0.0
+    # Deprecated legacy field. A non-None value is converted once in
+    # __post_init__ from the old D2-D3 seating datum into the new LAB datum.
+    # It is kept in its historical positional slot for Python API compatibility.
+    incident_beam_height_offset_mm: float | None = None
 
     # Optional single-crystal Si Bragg monochromator. It is a display/model
     # layer only: when disabled, the historical fixed +X beam is unchanged.
@@ -273,6 +273,25 @@ class InstrumentGeometry:
     # but is not a separately dimensioned factory value; verify by measurement.
     support_platform_top_below_psi_axis_mm: float = 80.0
 
+    # Canonical LAB datum: Z=0 is the upper face of the graduated omega
+    # cylinder. The incident beam height is measured directly above that face.
+    # 145 mm is the user's laboratory measurement (14.5 cm).
+    incident_beam_height_above_omega_surface_mm: float = 145.0
+
+    def sync_mechanical_datums(self) -> None:
+        """Synchronize derived mechanical datum values in canonical LAB.
+
+        The top face of the omega scale cylinder is always Z=0. Therefore the
+        physical free gap between that face and the lower face of the red
+        support plate is H_psi - S_platform - t_plate. It is derived, not an
+        independent placement control.
+        """
+        self.omega_stage_top_clearance_mm = (
+            float(self.psi_axis_height_mm)
+            - float(self.support_platform_top_below_psi_axis_mm)
+            - float(self.support_plate_thickness_mm)
+        )
+
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
 
@@ -283,6 +302,27 @@ class InstrumentGeometry:
         installed tube's physical anode spot (0.4 x 12 mm). The effective
         source projection is always derived from ``tube_takeoff_angle_deg``.
         """
+        # Convert legacy direct-constructor calls before normalizing the new
+        # derived clearance. In the previous convention the cylinder top was
+        # Z_old = H - S - t_plate - clearance, and the beam was at
+        # H - R + delta. Shift the whole LAB datum by -Z_old so cylinder top
+        # becomes exactly Z=0 without changing the old physical coordinates.
+        if self.incident_beam_height_offset_mm is not None:
+            old_h = float(self.psi_axis_height_mm)
+            old_r = float(self.ring_radius_mm)
+            old_top = (
+                old_h
+                - float(self.support_platform_top_below_psi_axis_mm)
+                - float(self.support_plate_thickness_mm)
+                - float(self.omega_stage_top_clearance_mm)
+            )
+            shift = -old_top
+            old_beam = old_h - old_r + float(self.incident_beam_height_offset_mm)
+            self.psi_axis_height_mm = old_h + shift
+            self.incident_beam_height_above_omega_surface_mm = old_beam + shift
+            self.incident_beam_height_offset_mm = None
+        self.sync_mechanical_datums()
+
         fixed_tpx3 = {
             "detector_hub_radius_mm": 12.0,
             "detector_hub_height_mm": 6.0,
@@ -322,8 +362,9 @@ class InstrumentGeometry:
             self.monochromator_line_source = "oxford_xcalibur"
 
     def validate(self) -> None:
+        self.sync_mechanical_datums()
         for name, value in asdict(self).items():
-            if isinstance(value, bool) or isinstance(value, str):
+            if value is None or isinstance(value, bool) or isinstance(value, str):
                 continue
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name}: значение должно быть конечным")
@@ -497,7 +538,7 @@ class InstrumentGeometry:
         if self.monochromator_enabled:
             # Validate the full ray construction before a GUI update is committed.
             from .silicon_monochromator import trace_silicon_bragg_monochromator
-            beam_z = self.psi_axis_height_mm - self.ring_radius_mm + self.incident_beam_height_offset_mm
+            beam_z = float(self.incident_beam_height_above_omega_surface_mm)
             trace_silicon_bragg_monochromator(
                 beam_point=(0.0, 0.0, beam_z),
                 hkl=self.monochromator_hkl,
@@ -522,8 +563,6 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
     to a safe default
     here, while direct interactive edits below the new minimum are rejected.
     """
-    from .instrument_support_geometry import recommended_omega_stage_top_clearance_mm
-
     if not isinstance(data, dict):
         raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
     payload = dict(data)
@@ -605,16 +644,55 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
             "старое положение узла сохранено, а дальнейшее изменение шайб "
             "будет менять только высоту посадки образца."
         )
-    geometry = InstrumentGeometry(**payload)
-    minimum = recommended_omega_stage_top_clearance_mm(geometry)
-    if geometry.omega_stage_top_clearance_mm < minimum - 1.0e-9:
-        old_value = float(geometry.omega_stage_top_clearance_mm)
-        geometry.omega_stage_top_clearance_mm = minimum
+    # Coordinate-datum migration. All configurations without the explicit
+    # marker use the former convention in which the omega cylinder top had a
+    # generally non-zero Z. Translate mechanical geometry once so its cylinder
+    # top is Z=0. Preserve the old drawing on open; the new 145 mm measured beam
+    # value is only installed in the new marked nominal configuration.
+    coordinate_system = payload.pop("lab_coordinate_system", None)
+    legacy_coordinate_system = coordinate_system != LAB_COORDINATE_SYSTEM_ID
+    if legacy_coordinate_system:
+        old_h = float(payload.get("psi_axis_height_mm", 60.0))
+        old_r = float(payload.get("ring_radius_mm", InstrumentGeometry.ring_radius_mm))
+        old_support = float(payload["support_platform_top_below_psi_axis_mm"])
+        old_plate = float(payload.get("support_plate_thickness_mm", InstrumentGeometry.support_plate_thickness_mm))
+        old_clearance = float(payload.get("omega_stage_top_clearance_mm", 20.5))
+        old_offset = float(payload.get("incident_beam_height_offset_mm", 0.0) or 0.0)
+        old_cylinder_top = old_h - old_support - old_plate - old_clearance
+        datum_shift = -old_cylinder_top
+        old_beam_z = old_h - old_r + old_offset
+        payload["psi_axis_height_mm"] = old_h + datum_shift
+        payload["incident_beam_height_above_omega_surface_mm"] = old_beam_z + datum_shift
+        payload.pop("incident_beam_height_offset_mm", None)
         notices.append(
-            f"Устаревший зазор ω {old_value:.1f} мм заменён на {minimum:.1f} мм: "
-            "добавлены две опорные платформы и проверка полного поворота ψ. "
-            "Проверьте зазор после загрузки конфигурации."
+            f"Система LAB перенесена на верхнюю поверхность цилиндра ω: "
+            f"старый датум смещён на {datum_shift:+.3f} мм; взаимная геометрия "
+            "механических деталей и старое положение пучка сохранены."
         )
+    else:
+        payload.pop("incident_beam_height_offset_mm", None)
+
+    geometry = InstrumentGeometry(**payload)
+    if legacy_coordinate_system:
+        # Old projects could place the scale cylinder with zero or insufficient
+        # clearance under the support plate. That arrangement is physically
+        # invalid. With the cylinder top now fixed at Z=0, repair only these
+        # legacy files by lifting the complete support/psi assembly enough to
+        # recover the documented recommended reserve. Canonical marked files
+        # are never silently moved; their invalid geometry is rejected below.
+        from .instrument_support_geometry import recommended_omega_stage_top_clearance_mm
+        recommended = recommended_omega_stage_top_clearance_mm(geometry)
+        actual = float(geometry.omega_stage_top_clearance_mm)
+        if actual < recommended - 1.0e-9:
+            lift = recommended - actual
+            geometry.psi_axis_height_mm += lift
+            geometry.sync_mechanical_datums()
+            notices.append(
+                "Исправлен недостаточный зазор в старом проекте: цилиндр ω сохранён "
+                "на LAB Z=0, узел опоры и ось ψ подняты на "
+                f"{lift:.3f} мм для получения рекомендуемого зазора "
+                f"{recommended:.1f} мм на полном ходе ψ."
+            )
     geometry.validate()
     return geometry, tuple(notices)
 
@@ -748,18 +826,16 @@ def _rotate_about_line(points: np.ndarray, axis_point: np.ndarray,
 
 
 def incident_beam_point(g: InstrumentGeometry) -> np.ndarray:
-    """Return a reference point on the fixed incident beam in LAB coordinates.
+    """Return a point on the fixed incident beam in canonical LAB coordinates.
 
-    ``incident_beam_height_offset_mm`` is measured from the nominal seat
-    reference plane Z0 = psi_axis_height_mm - ring_radius_mm (the upper face of
-    the default washer stack in the nominal reconstruction). This is a fixed
-    LAB datum: changing washer thickness moves the actual specimen seat, not
-    the incident beam. The beam is parallel to +X and fixed under psi/omega.
+    LAB Z=0 is the upper plane of the graduated omega cylinder. +X is the
+    horizontal direction parallel to the incident beam; +Z is vertical. The
+    beam height is an independent directly measured quantity above this plane
+    and is unaffected by ring, table, or washer dimensions.
     """
     g.validate()
-    nominal_sample_seat_z = float(g.psi_axis_height_mm - g.ring_radius_mm)
     return np.array(
-        (0.0, 0.0, nominal_sample_seat_z + float(g.incident_beam_height_offset_mm)),
+        (0.0, 0.0, float(g.incident_beam_height_above_omega_surface_mm)),
         dtype=float,
     )
 
@@ -767,8 +843,9 @@ def incident_beam_point(g: InstrumentGeometry) -> np.ndarray:
 def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
     """Reference geometry in the carrier frame before motor rotations.
 
-    LAB: +X is the incident-beam propagation direction; +Z is vertical.
-    The table-arm reference line is parallel to the nominal horizontal psi axis.
+    LAB: +X is horizontal and parallel to the incident beam; +Z is vertical.
+    Z=0 is the upper face of the graduated omega cylinder. Its vertical axis
+    passes through the cylinder centre and intersects this plane at omega_axis_point.
     The sample-seat point lies on the upper face of the washer stack. The
     table and lower platform are fixed below the psi axis by the independent
     mechanical datum; changing washer thickness changes only the seat height.
@@ -788,10 +865,9 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
     # The arm line is a horizontal kinematic reference through the current
     # sample-seat level. It is not a separate rendered bracket or gusset.
     ring_attachment = sample_seat + L * psi_axis
-    # The omega axis is a vertical LAB line. Represent it at its intersection
-    # with the fixed LAB Z=0 plane; choosing a point at the current sample-seat
-    # height would move the finite axis glyph along the same infinite line
-    # whenever a washer height changed, even though the physical axis did not.
+    # The omega axis is the actual vertical rotation axis of the graduated
+    # cylinder, not the sample/table/washer axis. The cylinder's upper face is
+    # the LAB Z=0 datum, so this point is its physical centre on that face.
     omega_axis_point = np.array(
         (g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm, 0.0), dtype=float
     )
@@ -1158,12 +1234,15 @@ def self_test() -> None:
     # the legacy fixed +X central line.
     from .sample_alignment import auto_center_transverse_offset
     reachable = auto_center_transverse_offset(InstrumentGeometry(
-        psi_deg=30.0, incident_beam_height_offset_mm=10.0,
+        # The calibrated nominal pose places the specimen centre on the
+        # measured 145 mm incident-beam plane at psi=0; this is a deterministic
+        # reachable CLI/self-test case independent of xraylib.
+        psi_deg=0.0, incident_beam_height_above_omega_surface_mm=145.0,
     ))
     assert reachable.success and reachable.offset_mm is not None
     assert reachable.chord_fraction is not None and reachable.chord_fraction >= 0.999
     unreachable = auto_center_transverse_offset(InstrumentGeometry(
-        psi_deg=30.0, incident_beam_height_offset_mm=0.0,
+        psi_deg=30.0, incident_beam_height_above_omega_surface_mm=300.0,
         carrier_transverse_offset_mm=7.25,
     ))
     assert not unreachable.success and unreachable.offset_mm is None

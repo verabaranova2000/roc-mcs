@@ -256,6 +256,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "transverse_slide_axis": [], "transverse_slide_offset": [],
         "sample_outline": [], "diffraction_plane": [],
         "diffraction_plane_primary": [], "diffracted_beam": [],
+        "lab_x_datum": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
@@ -753,7 +754,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     model_stage_height = stage_top - model_stage_bottom
     # The model's omega_stage_height_mm is explicitly an unknown schematic
     # envelope. Reconstruct the visible housing at the photo's approximate
-    # height/diameter ratio, keeping its top datum fixed at the sample seat.
+    # height/diameter ratio, keeping its top datum fixed at LAB Z=0: the upper
+    # surface of the graduated omega cylinder and the reference plane for +X.
     # The lower detector drum and its support are shifted in the render layer
     # only, so the two separate angular stages remain visually separated.
     stage_height = max(
@@ -915,9 +917,16 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     ))
     add_line("omega", omega_axis)
     add_line("psi", psi_axis)
+    # The canonical LAB +X direction is parallel to the incident beam and
+    # lies in the upper plane of the graduated omega cylinder (Z=0). A tiny
+    # rendering-only lift prevents z-fighting with the cylinder's top face.
+    lab_x_span = max(1.55 * float(geometry.omega_stage_radius_mm), 220.0)
+    lab_x_datum = np.asarray(((-lab_x_span, 0.0, 0.12), (lab_x_span, 0.0, 0.12)))
+    add_line("lab_x_datum", lab_x_datum)
     labels.extend((
         (omega_axis[1], "ω · LAB Z", "omega"),
         (psi_axis[1], f"ψ · LAB {math.degrees(math.atan2(st.psi_axis_direction[1], st.psi_axis_direction[0])):+.1f}°", "psi"),
+        (lab_x_datum[1], "LAB +X · Z=0", "muted"),
     ))
 
     # Horizontal prismatic carrier motion.  This is a kinematic reference
@@ -1298,7 +1307,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     caption = (
         f"βψ={geometry.psi_bearing_deg:+.2f}°  ·  ω={geometry.omega_deg:+.2f}°  ·  "
         f"ψ={geometry.psi_deg:+.2f}°  ·  s⊥={geometry.carrier_transverse_offset_mm:+.2f} мм\n"
-        f"Пучок: ΔZ={geometry.incident_beam_height_offset_mm:+.2f} мм  ·  LAB +X"
+        f"LAB Z=0: верх цилиндра ω  ·  hпучка={geometry.incident_beam_height_above_omega_surface_mm:.2f} мм  ·  LAB +X"
     )
     if monochromator_trace is not None:
         from roc_mcs.diffraction_geometry.silicon_monochromator import format_silicon_hkl
@@ -1533,7 +1542,7 @@ class InstrumentKinematicsVTKScene:
             "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
             "transverse_slide_axis": 0.9, "transverse_slide_offset": 1.55,
             "monochromator": 1.45, "muted": 1.0,
-            "sample_outline": 1.15, "diffraction_plane": 1.25,
+            "sample_outline": 1.15, "lab_x_datum": 0.8, "diffraction_plane": 1.25,
             "diffraction_plane_primary": 2.25, "diffracted_beam": 1.45,
         }
         main_line_colors = {

@@ -262,43 +262,66 @@ def test_sample_yaw_remains_fully_supported_for_square_base():
     assert np.all(xy[:, 0] <= +0.5*g.table_length_mm + 1e-12)
     assert np.all(np.abs(xy[:, 1]) <= 0.5*g.table_width_mm + 1e-12)
 
-def test_omega_housing_top_is_referenced_to_bottom_of_complete_support_stack():
+def test_omega_housing_top_is_the_lab_zero_surface_of_the_graduated_cylinder():
     g = InstrumentGeometry(
-        psi_axis_height_mm=91.0,
+        psi_axis_height_mm=120.5,
         ring_radius_mm=67.0,
         table_thickness_mm=4.0,
-        omega_stage_top_clearance_mm=20.0,
     )
-    _, upper = omega_stage_bounds(g)
-    expected_platform_top_z = g.psi_axis_height_mm - g.support_platform_top_below_psi_axis_mm
-    # The omega housing is fixed below the independent lower-platform datum;
-    # washer thickness changes sample-seat height, not the housing datum.
-    stack_depth = (g.washer_lower_thickness_mm + g.washer_upper_thickness_mm
-                   + g.table_thickness_mm + g.support_plate_thickness_mm)
-    assert upper[2] == pytest.approx(expected_platform_top_z - g.support_plate_thickness_mm - 20.0)
+    lower, upper = omega_stage_bounds(g)
+    assert upper[2] == pytest.approx(0.0)
+    assert lower[2] == pytest.approx(-g.omega_stage_height_mm)
+    assert g.omega_stage_top_clearance_mm == pytest.approx(
+        g.psi_axis_height_mm - g.support_platform_top_below_psi_axis_mm
+        - g.support_plate_thickness_mm
+    )
+
+
+def test_omega_axis_is_the_centreline_of_the_graduated_cylinder_not_the_sample_washers():
+    from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
+
+    geometry = InstrumentGeometry(
+        omega_eccentricity_x_mm=3.25,
+        omega_eccentricity_y_mm=-1.75,
+    )
+    low, high = omega_stage_bounds(geometry)
+    reference = nominal_points(geometry)
+    axis = reference["omega_axis_point"]
+    cylinder_xy = 0.5 * (low[:2] + high[:2])
+    assert axis == pytest.approx((3.25, -1.75, 0.0))
+    assert axis[:2] == pytest.approx(cylinder_xy)
+    assert high[2] == pytest.approx(0.0)
+    assert low[2] == pytest.approx(-geometry.omega_stage_height_mm)
+    assert reference["omega_axis_direction"] == pytest.approx((0.0, 0.0, 1.0))
+    # The sample-seat/washer stack is a distinct, elevated datum. The physical
+    # omega axis remains the centreline of the scale cylinder, never that stack.
+    assert reference["sample_seat"][2] > axis[2]
+    assert not np.allclose(reference["sample_seat"], axis)
 
 
 def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
-    g = InstrumentGeometry(omega_stage_top_clearance_mm=0.0)
+    # In the canonical convention the cylinder top is fixed at Z=0;
+    # lowering H_psi brings the support plate into its keep-out envelope.
+    g = InstrumentGeometry(psi_axis_height_mm=110.0)
     with pytest.raises(ValueError, match="полного поворота ψ"):
         g.validate()
 
 
-def test_incident_beam_height_is_a_lab_fixed_offset_from_nominal_sample_seat():
+def test_incident_beam_height_is_fixed_above_the_omega_cylinder_surface():
     g = InstrumentGeometry(
-        psi_axis_height_mm=91.0,
-        ring_radius_mm=67.0,
-        incident_beam_height_offset_mm=12.5,
+        incident_beam_height_above_omega_surface_mm=145.0,
         psi_deg=0.0,
         omega_deg=0.0,
     )
-    expected_z = 91.0 - 67.0 + 12.5
-    assert np.allclose(incident_beam_point(g), (0.0, 0.0, expected_z))
+    assert np.allclose(incident_beam_point(g), (0.0, 0.0, 145.0))
 
-    # Motor motion changes the table/specimen pose, not the fixed incident beam.
+    # Motor pose, ring dimensions and the complete specimen washer stack do
+    # not redefine the beam datum or move the beam.
     g.psi_deg = 38.0
     g.omega_deg = -27.0
-    assert np.allclose(incident_beam_point(g), (0.0, 0.0, expected_z))
+    g.ring_radius_mm = 72.0
+    g.washer_upper_thickness_mm += 5.0
+    assert np.allclose(incident_beam_point(g), (0.0, 0.0, 145.0))
 
 
 def test_upper_seating_disk_is_not_constrained_by_lower_washer_bore():
@@ -320,8 +343,8 @@ def test_upper_seating_disk_is_not_constrained_by_lower_washer_bore():
         invalid_lower.validate()
 
 
-def test_incident_beam_height_offset_must_be_finite():
-    g = InstrumentGeometry(incident_beam_height_offset_mm=float("nan"))
+def test_incident_beam_height_above_omega_surface_must_be_finite():
+    g = InstrumentGeometry(incident_beam_height_above_omega_surface_mm=float("nan"))
     with pytest.raises(ValueError, match="конечным"):
         g.validate()
 
@@ -350,7 +373,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "beam_envelope_enabled", "beam_input_width_mm", "beam_input_height_mm",
         "beam_profile_azimuth_deg", "beam_meridional_half_divergence_mrad",
         "beam_sagittal_half_divergence_mrad", "beam_observed_detector_dx_px",
-        "carrier_transverse_offset_mm",
+        "carrier_transverse_offset_mm", "incident_beam_height_above_omega_surface_mm",
         "diffraction_enabled", "diffraction_material_id", "diffraction_a_A",
         "diffraction_b_A", "diffraction_c_A", "diffraction_alpha_deg",
         "diffraction_beta_deg", "diffraction_gamma_deg", "diffraction_h",
@@ -374,7 +397,8 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
     geometry = InstrumentGeometry(*existing_defaults)
-    assert geometry.incident_beam_height_offset_mm == 0.0
+    assert geometry.incident_beam_height_offset_mm is None
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
     assert geometry.monochromator_enabled is False
     assert geometry.monochromator_hkl == "400"
 
@@ -394,8 +418,12 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
         "r", encoding="utf-8"
     ) as stream:
         legacy_data = json.load(stream)
+    legacy_data["monochromator_enabled"] = False
 
-    geometry = InstrumentGeometry(**legacy_data)
+    from roc_mcs.diffraction_geometry.instrument_kinematics import geometry_from_mapping
+    # The marker is part of the serialized coordinate convention and must be
+    # consumed by the loader, not passed to the dataclass constructor.
+    geometry, notices = geometry_from_mapping(legacy_data)
     # This configuration enables the optional xraylib monochromator. The
     # source-parameter migration itself is independent of that runtime library.
     geometry.monochromator_enabled = False
@@ -404,6 +432,11 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
     assert geometry.beam_input_width_mm == pytest.approx(8.25)
     assert geometry.beam_input_height_mm == pytest.approx(14.08)
     assert geometry.beam_observed_detector_dx_px == pytest.approx(17.0)
+    assert notices == ()
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
+    assert notices == ()
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
+    assert notices == ()
 
 
 @pytest.mark.parametrize(
@@ -459,6 +492,7 @@ def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geome
     )
 
     payload = asdict(InstrumentGeometry())
+    payload["lab_coordinate_system"] = "omega_scale_cylinder_top_surface_v1"
     payload.pop("tube_takeoff_angle_deg")
     before = {key: value for key, value in payload.items() if key != "monochromator_focus_short_mm"}
     geometry, notices = geometry_from_mapping(payload)
@@ -470,3 +504,42 @@ def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geome
     for key, value in before.items():
         if key in after:
             assert after[key] == value
+
+
+def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_height():
+    """The supplied nominal preset keeps the specimen centred on the measured beam."""
+    import json
+    from pathlib import Path
+
+    from roc_mcs.diffraction_geometry.instrument_kinematics import geometry_from_mapping
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+        omega_stage_top_z, sample_seat_z_lab_mm, support_platform_top_z_lab_mm,
+    )
+
+    project_root = Path(__file__).resolve().parents[2]
+    payload = json.loads(
+        (project_root / "config" / "instrument_kinematics_nominal.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    # This geometry test does not require the optional xraylib mono trace.
+    payload["monochromator_enabled"] = False
+    geometry, notices = geometry_from_mapping(payload)
+
+    assert not notices
+    assert payload["lab_coordinate_system"] == "omega_scale_cylinder_top_surface_v1"
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
+    assert incident_beam_point(geometry) == pytest.approx((0.0, 0.0, 145.0))
+    assert omega_stage_top_z(geometry) == pytest.approx(0.0)
+    assert support_platform_top_z_lab_mm(geometry) == pytest.approx(115.0)
+    assert sample_seat_z_lab_mm(geometry) == pytest.approx(135.0)
+
+    nominal = nominal_points(geometry)
+    assert nominal["omega_axis_point"] == pytest.approx((0.0, 0.0, 0.0))
+    assert nominal["omega_axis_direction"] == pytest.approx((0.0, 0.0, 1.0))
+
+    # At the shipped motor pose the configured specimen centre is aligned
+    # with the independently measured incident-beam line to within 0.1 mm.
+    st = state(geometry)
+    assert np.linalg.norm(st.sample_center - incident_beam_point(geometry)) < 0.1
+    assert np.linalg.norm(st.sample_center - st.omega_axis_point) > 100.0

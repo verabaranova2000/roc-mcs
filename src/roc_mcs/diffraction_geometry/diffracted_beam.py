@@ -268,8 +268,7 @@ def detector_target_for_ray(
     angle = math.degrees(math.atan2(float(radial[1]), float(radial[0])))
     # Keep the same canonical angular range as the motor controls.
     angle = (angle + 180.0) % 360.0 - 180.0
-    beam_z = (float(geometry.psi_axis_height_mm) - float(geometry.ring_radius_mm)
-              + float(geometry.incident_beam_height_offset_mm))
+    beam_z = float(incident_beam_point(geometry)[2])
     vertical = float(hit[2] - beam_z)
     in_editor_range = -100.0 - 1.0e-9 <= vertical <= 100.0 + 1.0e-9
     message = "Центральный луч попадает в центр активной матрицы при указанной позе детектора."
@@ -349,8 +348,7 @@ def _target_detector_footprint(
         gamma = math.radians(float(detector_pose_deg[0]))
         axis_xy = np.asarray((geometry.omega_eccentricity_x_mm,
                               geometry.omega_eccentricity_y_mm), dtype=np.float64)
-        beam_z = (float(geometry.psi_axis_height_mm) - float(geometry.ring_radius_mm)
-                  + float(geometry.incident_beam_height_offset_mm))
+        beam_z = float(incident_beam_point(geometry)[2])
         active_center = np.asarray((
             axis_xy[0] + float(geometry.detector_distance_mm) * math.cos(gamma),
             axis_xy[1] + float(geometry.detector_distance_mm) * math.sin(gamma),
