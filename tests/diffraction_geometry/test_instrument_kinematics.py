@@ -270,12 +270,12 @@ def test_omega_housing_top_is_referenced_to_bottom_of_complete_support_stack():
         omega_stage_top_clearance_mm=20.0,
     )
     _, upper = omega_stage_bounds(g)
-    expected_seat_z = g.psi_axis_height_mm - g.ring_radius_mm
-    # The washer stand-off, tabletop and lower support plate are below the
-    # sample-seat datum. Clearance is measured below their complete stack.
+    expected_platform_top_z = g.psi_axis_height_mm - g.support_platform_top_below_psi_axis_mm
+    # The omega housing is fixed below the independent lower-platform datum;
+    # washer thickness changes sample-seat height, not the housing datum.
     stack_depth = (g.washer_lower_thickness_mm + g.washer_upper_thickness_mm
                    + g.table_thickness_mm + g.support_plate_thickness_mm)
-    assert upper[2] == pytest.approx(expected_seat_z - stack_depth - 20.0)
+    assert upper[2] == pytest.approx(expected_platform_top_z - g.support_plate_thickness_mm - 20.0)
 
 
 def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
@@ -369,7 +369,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "press_column_diameter_mm", "show_press_columns", "washer_lower_outer_diameter_mm",
         "washer_upper_outer_diameter_mm", "washer_bore_diameter_mm",
         "washer_lower_thickness_mm", "washer_upper_thickness_mm", "ring_web_width_mm",
-        "ring_gusset_thickness_mm",
+        "ring_gusset_thickness_mm", "support_platform_top_below_psi_axis_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]

@@ -66,8 +66,10 @@ class InstrumentGeometry:
     specimen_y_mm: float = 8.0
     specimen_z_mm: float = 20.0
 
-    # Fixed LAB beam height is an offset from the nominal sample-seat plane
-    # (upper face of the washer stack) at psi=0.
+    # Fixed LAB beam height is measured from the nominal seating reference
+    # plane Z0=psi_axis_height_mm-ring_radius_mm.  It matches the actual seat
+    # for the nominal washer stack; changing washer thickness does not move
+    # the incident beam in LAB.
     # Keep this field in its historical positional slot for API compatibility.
     incident_beam_height_offset_mm: float = 0.0
 
@@ -261,13 +263,15 @@ class InstrumentGeometry:
     washer_bore_diameter_mm: float = 18.0
     washer_lower_thickness_mm: float = 6.0
     washer_upper_thickness_mm: float = 4.0
-    # Legacy key retained for old project files. The former rectangular web
-    # is no longer rendered; the ring now has a rectangular lower mounting
-    # body and two side gussets.
+    # Legacy keys retained so older project JSON files still load. Neither
+    # field controls rendered geometry; the former auxiliary plates are absent.
     ring_web_width_mm: float = 33.5
-    # Gusset plate thickness is not dimensioned in the supplied assembly
-    # drawing; 4 mm is an editable visual reconstruction estimate.
     ring_gusset_thickness_mm: float = 4.0
+    # Independent mechanical datum: vertical distance from the horizontal
+    # psi-axis centre down to the TOP face of the red lower support platform.
+    # 80 mm preserves the nominal reconstruction (R=60 + washers 6+4 + table 10)
+    # but is not a separately dimensioned factory value; verify by measurement.
+    support_platform_top_below_psi_axis_mm: float = 80.0
 
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
@@ -395,7 +399,7 @@ class InstrumentGeometry:
             "press_column_pitch_mm", "press_column_height_mm", "press_column_diameter_mm",
             "washer_lower_outer_diameter_mm", "washer_upper_outer_diameter_mm",
             "washer_bore_diameter_mm", "washer_lower_thickness_mm", "washer_upper_thickness_mm",
-            "ring_web_width_mm", "ring_gusset_thickness_mm",
+            "ring_web_width_mm", "support_platform_top_below_psi_axis_mm",
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
@@ -404,6 +408,18 @@ class InstrumentGeometry:
         for name in positive:
             if float(getattr(self, name)) <= 0.0:
                 raise ValueError(f"{name}: размер должен быть положительным")
+        seat_drop = (
+            float(self.support_platform_top_below_psi_axis_mm)
+            - float(self.table_thickness_mm)
+            - float(self.washer_lower_thickness_mm)
+            - float(self.washer_upper_thickness_mm)
+        )
+        if seat_drop <= 0.0:
+            raise ValueError(
+                "Верхняя плоскость образца должна оставаться ниже оси ψ: "
+                "уменьшите суммарную толщину столика/шайб или увеличьте "
+                "support_platform_top_below_psi_axis_mm."
+            )
         for name in ("beam_meridional_half_divergence_mrad", "beam_sagittal_half_divergence_mrad"):
             value = float(getattr(self, name))
             if value < 0.0 or value > 20.0:
@@ -571,6 +587,24 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
             + "; ".join(migrated_dimensions)
             + ". Проверьте оценочную привязку D1 по месту."
         )
+
+    # Older configurations placed the lower platform by moving it with the
+    # washer stack. Convert that one-time legacy arrangement into an explicit
+    # independent axis-to-platform datum AFTER all known schematic-dimension
+    # upgrades, so the migration uses the final values and preserves the
+    # pre-update LAB position exactly.
+    if "support_platform_top_below_psi_axis_mm" not in payload:
+        payload["support_platform_top_below_psi_axis_mm"] = (
+            float(payload.get("ring_radius_mm", InstrumentGeometry.ring_radius_mm))
+            + float(payload.get("table_thickness_mm", InstrumentGeometry.table_thickness_mm))
+            + float(payload.get("washer_lower_thickness_mm", InstrumentGeometry.washer_lower_thickness_mm))
+            + float(payload.get("washer_upper_thickness_mm", InstrumentGeometry.washer_upper_thickness_mm))
+        )
+        notices.append(
+            "Добавлен независимый вертикальный датум нижней платформы: "
+            "старое положение узла сохранено, а дальнейшее изменение шайб "
+            "будет менять только высоту посадки образца."
+        )
     geometry = InstrumentGeometry(**payload)
     minimum = recommended_omega_stage_top_clearance_mm(geometry)
     if geometry.omega_stage_top_clearance_mm < minimum - 1.0e-9:
@@ -716,10 +750,11 @@ def _rotate_about_line(points: np.ndarray, axis_point: np.ndarray,
 def incident_beam_point(g: InstrumentGeometry) -> np.ndarray:
     """Return a reference point on the fixed incident beam in LAB coordinates.
 
-    ``incident_beam_height_offset_mm`` is measured from the sample-seat plane
-    (the upper face of the washer stack) at the reference pose ``psi = 0``.
-    The beam is parallel to +X and remains fixed in LAB while the table and
-    specimen move under the instrument's psi/omega kinematics.
+    ``incident_beam_height_offset_mm`` is measured from the nominal seat
+    reference plane Z0 = psi_axis_height_mm - ring_radius_mm (the upper face of
+    the default washer stack in the nominal reconstruction). This is a fixed
+    LAB datum: changing washer thickness moves the actual specimen seat, not
+    the incident beam. The beam is parallel to +X and fixed under psi/omega.
     """
     g.validate()
     nominal_sample_seat_z = float(g.psi_axis_height_mm - g.ring_radius_mm)
@@ -734,20 +769,30 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
 
     LAB: +X is the incident-beam propagation direction; +Z is vertical.
     The table-arm reference line is parallel to the nominal horizontal psi axis.
-    The sample-seat point lies on the upper face of the washer stack.
+    The sample-seat point lies on the upper face of the washer stack. The
+    table and lower platform are fixed below the psi axis by the independent
+    mechanical datum; changing washer thickness changes only the seat height.
     """
     g.validate()
-    L, H, R = g.ring_to_sample_mm, g.psi_axis_height_mm, g.ring_radius_mm
+    L, H = g.ring_to_sample_mm, g.psi_axis_height_mm
     beta = math.radians(g.psi_bearing_deg)
     psi_axis = _unit((math.cos(beta), math.sin(beta), 0.0))
     table_width_axis = _unit(np.cross(_Z, psi_axis))
-    sample_seat = np.array((0.0, 0.0, H - R), dtype=float)
-    # The ring centre and table attachment must lie on the same horizontal
-    # azimuth direction as the psi axis. Rotating only the axis vector while
-    # keeping the ring at (L,0,H) would introduce a false vertical arm component.
-    ring_center = sample_seat + L * psi_axis + R * _Z
-    ring_attachment = ring_center - R * _Z
-    omega_axis_point = sample_seat + np.array(
+    from .instrument_support_geometry import sample_seat_z_lab_mm
+    sample_seat = np.array((0.0, 0.0, sample_seat_z_lab_mm(g)), dtype=float)
+    # The receiving-ring centre and its horizontal axis are fixed by D2.
+    # The top of the washer stack is a separate, variable sample-seat datum:
+    # changing a shim raises/lowers the sample but does not translate the ring
+    # or the ring/table support structure.
+    ring_center = np.array((L * psi_axis[0], L * psi_axis[1], H), dtype=float)
+    # The arm line is a horizontal kinematic reference through the current
+    # sample-seat level. It is not a separate rendered bracket or gusset.
+    ring_attachment = sample_seat + L * psi_axis
+    # The omega axis is a vertical LAB line. Represent it at its intersection
+    # with the fixed LAB Z=0 plane; choosing a point at the current sample-seat
+    # height would move the finite axis glyph along the same infinite line
+    # whenever a washer height changed, even though the physical axis did not.
+    omega_axis_point = np.array(
         (g.omega_eccentricity_x_mm, g.omega_eccentricity_y_mm, 0.0), dtype=float
     )
     return {

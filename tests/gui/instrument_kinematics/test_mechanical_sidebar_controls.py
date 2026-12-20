@@ -30,7 +30,7 @@ def test_sidebar_exposes_editable_washer_dimensions_in_table_and_support_group()
         "support_plate_length_mm",
         "support_plate_width_mm",
         "support_plate_thickness_mm",
-        "ring_gusset_thickness_mm",
+        "support_platform_top_below_psi_axis_mm",
         "washer_lower_outer_diameter_mm",
         "washer_bore_diameter_mm",
         "washer_lower_thickness_mm",
@@ -38,6 +38,7 @@ def test_sidebar_exposes_editable_washer_dimensions_in_table_and_support_group()
         "washer_upper_thickness_mm",
     ):
         assert key in table_group
+    assert "ring_gusset_thickness_mm" not in table_group
     assert 'spin.setObjectName(f"instrumentParameter_{key}")' in source
 
 

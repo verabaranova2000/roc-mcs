@@ -4,15 +4,16 @@ The upper sample table is modelled as 100 x 95 mm; the separate lower
 support platform is 107.5 x 120 mm and 20 mm thick.  The 95 mm plan dimension,
 72 mm press-column pitch, 33.5 mm ring axial thickness, 20 mm lower-plate
 thickness, 107.5 mm lower-assembly dimension and Ø120 mm ring envelope are
-read from the supplied assembly drawing.  The ring's inner radial width,
-washer dimensions, press-column diameter and gusset thickness are not
-specified by part-detail drawings in the supplied archive and remain explicit
-editable reconstruction estimates.
+read from the supplied assembly drawing.  The ring's inner radial width, washer dimensions and press-column diameter
+are not specified by part-detail drawings in the supplied archive and remain
+explicit editable reconstruction estimates. No auxiliary triangular side
+plates are included in the current reconstruction.
 
 The receiving-ring lower half is represented by a rectangular mounting body
 whose upper edge has a semicircular cut-out matching the inner ring radius.
-It meets the lower platform at its top face.  Two separate triangular side
-gussets brace the ring to that platform, following the annotated photograph.
+It meets the lower platform directly at its top face.  The ring and lower
+platform are located from an independent mechanical datum below the psi axis;
+washer thickness changes only the sample-seat height, not the metal structure.
 All coordinates are in mm.
 """
 from __future__ import annotations
@@ -26,6 +27,31 @@ CLEARANCE_ROUNDING_STEP_MM = 0.5
 RECOMMENDED_CLEARANCE_RESERVE_MM = 2.5
 
 
+def support_platform_top_z_lab_mm(g) -> float:
+    """LAB Z of the upper face of the fixed lower support platform.
+
+    The datum is independent of washer dimensions: the support structure is
+    attached to the receiving-ring assembly, while the washer stack sits on
+    the tabletop and changes only the sample-seat height.
+    """
+    return float(g.psi_axis_height_mm) - float(g.support_platform_top_below_psi_axis_mm)
+
+
+def sample_seat_z_lab_mm(g) -> float:
+    """LAB Z of the upper face of the upper washer / specimen seating plane."""
+    return (
+        support_platform_top_z_lab_mm(g)
+        + float(g.table_thickness_mm)
+        + float(g.washer_lower_thickness_mm)
+        + float(g.washer_upper_thickness_mm)
+    )
+
+
+def sample_seat_drop_below_psi_axis_mm(g) -> float:
+    """Positive vertical distance from the horizontal psi axis to the seat."""
+    return float(g.psi_axis_height_mm) - sample_seat_z_lab_mm(g)
+
+
 @dataclass(frozen=True)
 class SupportAssemblyDimensions:
     """Physical support dimensions consumed by the renderer and clearance model."""
@@ -37,8 +63,7 @@ class SupportAssemblyDimensions:
     plate_thickness_mm: float
     stack_depth_below_seat_mm: float
     sample_carrier_radius_mm: float
-    bracket_thickness_mm: float
-    bracket_ring_angle_deg: float
+    support_platform_top_below_psi_axis_mm: float
     platform_chamfer_mm: float
     disk_edge_recess_mm: float
     disk_depth_bias_mm: float
@@ -46,12 +71,10 @@ class SupportAssemblyDimensions:
     ring_web_length_mm: float
     ring_web_width_mm: float
     ring_web_thickness_mm: float
-    # Actual lower ring mounting body and its two photographed side gussets.
+    # Lower ring mounting body, which meets the lower platform directly.
     ring_mount_width_mm: float
     ring_mount_bottom_z_mm: float
     ring_mount_axial_thickness_mm: float
-    ring_gusset_thickness_mm: float
-    ring_gusset_base_width_mm: float
     press_column_pitch_mm: float
     press_column_height_mm: float
     press_column_diameter_mm: float
@@ -67,8 +90,10 @@ def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
 
     The green upper table is 100 x 95 mm.  The red lower support platform is
     modelled separately: 107.5 mm in the table-arm direction and 120 mm
-    transversely, matching the receiving-ring mounting envelope.  Its top
-    face meets the lower rectangular part of the ring at the same Z plane.
+    transversely, matching the receiving-ring mounting envelope. Its top face
+    is a fixed offset below the psi axis and also meets the lower ring body.
+    The washer stack is above the tabletop, so changing washer thickness does
+    not move the table, lower platform, ring, or omega-stage clearance datum.
     """
     table_l = float(g.table_length_mm)
     table_w = float(g.table_width_mm)
@@ -89,9 +114,11 @@ def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
             washer_lower_t + washer_upper_t + table_t + plate_t
         ),
         sample_carrier_radius_mm=0.5 * float(g.washer_lower_outer_diameter_mm),
-        # Gusset thickness is not dimensioned on the assembly drawing.
-        bracket_thickness_mm=float(g.ring_gusset_thickness_mm),
-        bracket_ring_angle_deg=140.0,
+        # The independent platform datum is a reconstruction estimate; it is
+        # not separately dimensioned on the supplied assembly drawing.
+        support_platform_top_below_psi_axis_mm=float(
+            g.support_platform_top_below_psi_axis_mm
+        ),
         platform_chamfer_mm=max(2.0, 0.05 * min(table_l, table_w)),
         disk_edge_recess_mm=washer_lower_t,
         disk_depth_bias_mm=0.02,
@@ -103,8 +130,6 @@ def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
         ring_mount_width_mm=2.0 * float(g.ring_radius_mm),
         ring_mount_bottom_z_mm=mount_bottom_z,
         ring_mount_axial_thickness_mm=float(g.ring_axial_thickness_mm),
-        ring_gusset_thickness_mm=float(g.ring_gusset_thickness_mm),
-        ring_gusset_base_width_mm=0.58 * float(g.ring_radius_mm),
         press_column_pitch_mm=float(g.press_column_pitch_mm),
         press_column_height_mm=float(g.press_column_height_mm),
         press_column_diameter_mm=float(g.press_column_diameter_mm),
@@ -149,8 +174,11 @@ def _rectangle_swept_lower_z(
     else:
         v_nearest = v_high
 
+    # The sample-seat-to-axis drop is not necessarily the physical ring
+    # radius once washer thicknesses differ from the nominal reconstruction.
+    # The swept surface lies this drop plus its own depth below the seat.
     orbit_radius = math.hypot(
-        float(g.ring_radius_mm) + float(depth_below_seat),
+        sample_seat_drop_below_psi_axis_mm(g) + float(depth_below_seat),
         float(half_width),
     )
     if abs(v_nearest) >= orbit_radius:
@@ -164,12 +192,12 @@ def exact_minimum_omega_stage_top_clearance_mm(g) -> float:
     """Unrounded minimum clearance for a complete 360° psi sweep.
 
     The checked envelope includes the lower support platform, upper table
-    and the rectangular lower ring-mounting body.  The gussets remain within
-    the bounding envelope of those connected parts.  Press columns extend
+    and the rectangular lower ring-mounting body. No triangular side plates
+    are generated in this reconstruction. Press columns extend
     above the table and do not contribute to the lower omega-stage envelope.
     """
     dims = support_assembly_dimensions(g)
-    seat_z = float(g.psi_axis_height_mm) - float(g.ring_radius_mm)
+    seat_z = sample_seat_z_lab_mm(g)
     half_table = 0.5 * dims.upper_platform_length_mm
     half_plate = 0.5 * dims.base_platform_length_mm
     half_width = 0.5 * max(dims.base_platform_width_mm, dims.upper_platform_width_mm)
@@ -224,7 +252,7 @@ def recommended_omega_stage_top_clearance_mm(g) -> float:
 
 def omega_stage_top_z(g) -> float:
     """LAB Z of the fixed omega-housing top, below the complete support stack."""
-    seat_z = float(g.psi_axis_height_mm) - float(g.ring_radius_mm)
+    seat_z = sample_seat_z_lab_mm(g)
     depth = support_assembly_dimensions(g).stack_depth_below_seat_mm
     return seat_z - depth - float(g.omega_stage_top_clearance_mm)
 

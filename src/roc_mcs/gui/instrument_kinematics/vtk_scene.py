@@ -417,46 +417,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             (float(notch_y[index + 1]), float(notch_z[index + 1])),
         )
 
-    # Two distinct triangular side holders from the annotated installation
-    # photo.  They sit on the sample-facing side of the ring and land on the
-    # lower platform top.  Their thickness is intentionally an editable
-    # reconstruction estimate, not a quoted drawing dimension.
-    gusset_t = support_dims.ring_gusset_thickness_mm
-    ring_front_x = ring_x - half_t
-    gusset_y_outer = 0.82 * outer
-    gusset_y_inner = 0.42 * outer
-    gusset_tip_z = ring_center_z - math.sqrt(
-        max(0.0, outer * outer - gusset_y_outer * gusset_y_outer)
-    )
-    for side in (-1.0, +1.0):
-        triangle_profile = (
-            (side * outer, mount_bottom_z),
-            (side * gusset_y_inner, mount_bottom_z),
-            (side * gusset_y_outer, gusset_tip_z),
-        )
-        x_front = ring_front_x - gusset_t
-        x_back = ring_front_x
-        # Use the direct local x coordinates here: the gussets are on the
-        # outside of the ring's front axial face and extend toward the table.
-        front_face = np.asarray([
-            ring_origin + x_front * ring_u + yv * ring_v + zv * ring_n
-            for yv, zv in triangle_profile
-        ], dtype=float)
-        back_face = np.asarray([
-            ring_origin + x_back * ring_u + yv * ring_v + zv * ring_n
-            for yv, zv in triangle_profile
-        ], dtype=float)
-        add_solid("support_bracket", transform_points(front_face, geometry))
-        add_solid("support_bracket", transform_points(back_face[::-1], geometry))
-        for index in range(3):
-            nxt = (index + 1) % 3
-            side_face = np.asarray((
-                front_face[index], front_face[nxt],
-                back_face[nxt], back_face[index],
-            ), dtype=float)
-            add_solid("support_bracket", transform_points(side_face, geometry))
-        outline = np.vstack((front_face, front_face[0]))
-        add_line("support_bracket_edges", transform_points(outline, geometry))
+    # No triangular gusset plates are generated.  The lower ring mounting body
+    # meets the red lower support platform directly at their shared plane.
 
     # Main support surfaces. The specimen is seated on the washer stack, not
     # tabletop and is intentionally omitted to prevent z-fighting.  The two
@@ -464,7 +426,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # upper platform (green outline in the sketch) rests on the lower platform
     # attached to the receiving ring (red outline).  Their vertical faces are
     # exactly contiguous with the existing table slab: no geometry overlaps
-    # and no new kinematic degree of freedom is introduced.
+    # and no new kinematic degree of freedom is introduced. Their LAB positions
+    # are anchored to the independent psi-axis/platform datum, not washer height.
     seat = q["sample_seat"]
     support_u = q["table_arm_direction"]
     support_v = q["table_width_axis"]
@@ -638,10 +601,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     )
 
     # The rectangular lower ring body now begins exactly on the lower
-    # platform's upper plane (see the ring-profile mesh above).  There is no
-    # detached bridge or end flange; the lower body and the 107.5 mm platform
-    # share the mounting plane, while the two triangular gussets brace both
-    # sides of the connection.
+    # platform's upper plane (see the ring-profile mesh above). There is no
+    # detached bridge, end flange, or added gusset: the lower body and the
+    # 107.5 mm platform share one mounting plane directly.
 
     # Four pneumatic-press tie columns. Their centres follow the 72 mm square
     # pitch from the top view. The complete visible span is reconstructed from
@@ -655,8 +617,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             for y_offset in (-pitch_half, pitch_half):
                 add_press_column(x_offset, y_offset)
 
-    # Two separate annular washers stand on the tabletop. Their upper face
-    # defines the sample-seat plane (0 mm); the specimen underside is omitted
+    # Two separate washers stand on the fixed tabletop. The upper face of
+    # the upper washer defines the variable sample-seat plane; in the nominal
+    # 6+4 mm stack its LAB Z is 0 mm. The specimen underside is omitted
     # from the renderer, so the shared contact plane does not z-fight.
     lower_bottom = table_top_z
     lower_top = table_top_z + float(support_dims.washer_lower_thickness_mm)
@@ -1411,7 +1374,7 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_body": "#9BA9B0", "detector_face": "#C7D0D4",
             "machine_fastener": "#59676D",
             "support_base_plate": "#87969D", "support_upper_plate": "#D4DDE1",
-            "support_bracket": "#8D9BA1", "support_ring_web": "#9AA8AE",
+            "support_ring_web": "#9AA8AE",
             "support_fastener": "#59676D", "press_column": "#AAB7BD",
             "sample_carrier_disk": "#A8B6BC",
             "sample_carrier_washer_lower": "#424B50",
@@ -1429,7 +1392,7 @@ def _vtk_mechanical_palette(theme: str) -> dict[str, str]:
             "detector_body": "#75858E", "detector_face": "#AAB7BE",
             "machine_fastener": "#46545D",
             "support_base_plate": "#65757D", "support_upper_plate": "#AAB8BF",
-            "support_bracket": "#65767F", "support_ring_web": "#75858D",
+            "support_ring_web": "#75858D",
             "support_fastener": "#46545D", "press_column": "#9AA8AE",
             "sample_carrier_disk": "#899AA3",
             "sample_carrier_washer_lower": "#303A40",
@@ -1531,7 +1494,6 @@ class InstrumentKinematicsVTKScene:
             "detector_marker": (0.46, 0.52, 0.20),
             "support_base_plate": (0.30, 0.66, 0.24),
             "support_upper_plate": (0.32, 0.64, 0.28),
-            "support_bracket": (0.30, 0.66, 0.24),
             "support_ring_web": (0.32, 0.66, 0.26),
             "press_column": (0.36, 0.58, 0.36),
             "sample_carrier_disk": (0.36, 0.62, 0.22),
@@ -1567,7 +1529,7 @@ class InstrumentKinematicsVTKScene:
             "detector_zero": 1.5, "detector_zero_pointer": 1.8,
             "psi": 1.55, "arm": 2.2, "omega": 1.55,
             "beam": 1.65, "kalpha2": 1.55, "detector_metal": 1.0,
-            "support_plate_edges": 1.05, "support_bracket_edges": 1.0,
+            "support_plate_edges": 1.05,
             "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
             "transverse_slide_axis": 0.9, "transverse_slide_offset": 1.55,
             "monochromator": 1.45, "muted": 1.0,

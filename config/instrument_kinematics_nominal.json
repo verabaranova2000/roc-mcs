@@ -102,6 +102,7 @@
   "support_plate_length_mm": 107.5,
   "support_plate_width_mm": 120.0,
   "support_plate_thickness_mm": 20.0,
+  "support_platform_top_below_psi_axis_mm": 80.0,
   "press_column_pitch_mm": 72.0,
   "press_column_height_mm": 491.0,
   "press_column_diameter_mm": 10.0,

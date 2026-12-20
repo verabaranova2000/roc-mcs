@@ -34,15 +34,15 @@ def test_default_support_reconstruction_is_stack_contiguous_and_minimum_is_analy
     assert dims.upper_platform_width_mm == pytest.approx(95.0)
     assert dims.ring_mount_width_mm == pytest.approx(120.0)
     assert dims.ring_mount_bottom_z_mm == pytest.approx(-20.0)
-    assert dims.ring_gusset_thickness_mm == pytest.approx(4.0)
+    assert dims.support_platform_top_below_psi_axis_mm == pytest.approx(80.0)
     assert dims.base_platform_width_mm > geometry.table_width_mm
     assert dims.upper_platform_width_mm < dims.base_platform_width_mm
     assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(18.0)
     assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(20.5)
     assert geometry.omega_stage_top_clearance_mm >= minimum_omega_stage_top_clearance_mm(geometry)
     assert omega_stage_top_z(geometry) == pytest.approx(
-        geometry.psi_axis_height_mm - geometry.ring_radius_mm
-        - dims.stack_depth_below_seat_mm - geometry.omega_stage_top_clearance_mm
+        geometry.psi_axis_height_mm - geometry.support_platform_top_below_psi_axis_mm
+        - geometry.support_plate_thickness_mm - geometry.omega_stage_top_clearance_mm
     )
 
 
@@ -71,8 +71,13 @@ def test_previous_schematic_geometry_defaults_migrate_without_changing_motor_pos
         omega_deg=-11.35,
         psi_deg=-17.65,
     ))
+    legacy.pop("support_platform_top_below_psi_axis_mm")
     migrated, notices = geometry_from_mapping(legacy)
     assert migrated.ring_to_sample_mm == pytest.approx(67.0)
+    assert migrated.support_platform_top_below_psi_axis_mm == pytest.approx(80.0)
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import sample_seat_z_lab_mm, support_platform_top_z_lab_mm
+    assert sample_seat_z_lab_mm(migrated) == pytest.approx(0.0)
+    assert support_platform_top_z_lab_mm(migrated) == pytest.approx(-20.0)
     assert migrated.psi_axis_height_mm == pytest.approx(60.0)
     assert migrated.ring_radius_mm == pytest.approx(60.0)
     assert migrated.omega_stage_radius_mm == pytest.approx(130.0)
@@ -97,7 +102,8 @@ def test_clearance_envelope_covers_a_full_psi_sweep_with_eccentric_axis():
     beta = math.radians(geometry.psi_bearing_deg)
     u = np.asarray((math.cos(beta), math.sin(beta), 0.0))
     v = np.asarray((-math.sin(beta), math.cos(beta), 0.0))
-    seat_z = geometry.psi_axis_height_mm - geometry.ring_radius_mm
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import sample_seat_z_lab_mm
+    seat_z = sample_seat_z_lab_mm(geometry)
     psi_axis = np.asarray((geometry.ring_to_sample_mm * u[0],
                            geometry.ring_to_sample_mm * u[1],
                            geometry.psi_axis_height_mm))
