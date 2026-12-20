@@ -1,16 +1,15 @@
-"""Reusable compact, searchable settings dialog with live-preview transactions.
+"""Reusable compact, searchable settings dialog with staged apply semantics.
 
-The component is application-agnostic: callers provide pages/fields and two
-callbacks. Apply previews by committing to the caller's live model while the
-dialog remains open; rejecting the dialog calls the rollback callback. Apply &
-Close leaves the last successful preview committed.
+Apply commits to the caller's live model while the dialog remains open. Closing
+with the window X or Escape keeps the last applied state; the explicit Cancel
+button restores the snapshot captured when the dialog opened.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
@@ -19,6 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .dialog_chrome import install_dialog_titlebar
+from .icon_provider import resource_svg_icon
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,7 @@ class SettingPage:
     title: str
     fields: tuple[SettingField, ...]
     description: str = ""
+    icon_name: str = ""
 
 
 _FALLBACK_PALETTES: dict[str, dict[str, str]] = {
@@ -95,7 +96,6 @@ class SettingsDialog(QDialog):
         self._on_apply = on_apply
         self._on_cancel = on_cancel
         self._rollback_done = False
-        self._accepted_commit = False
         self._theme = (str(theme).lower() if theme else _resolve_theme(parent))
         if self._theme not in _FALLBACK_PALETTES:
             self._theme = "dark"
@@ -106,8 +106,8 @@ class SettingsDialog(QDialog):
         self._page_widgets: list[QWidget] = []
         self.setObjectName("ReusableSettingsDialog")
         self.setModal(True)
-        self.resize(820, 620)
-        self.setMinimumSize(720, 520)
+        self.resize(640, 440)
+        self.setMinimumSize(560, 360)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -117,16 +117,16 @@ class SettingsDialog(QDialog):
 
         body = QWidget(self)
         body_layout = QHBoxLayout(body)
-        body_layout.setContentsMargins(10, 10, 10, 10)
-        body_layout.setSpacing(10)
+        body_layout.setContentsMargins(6, 6, 6, 6)
+        body_layout.setSpacing(6)
         root.addWidget(body, 1)
 
         nav_host = QWidget(body)
         nav_host.setObjectName("settingsNavigation")
-        nav_host.setFixedWidth(205)
+        nav_host.setFixedWidth(158)
         nav_layout = QVBoxLayout(nav_host)
         nav_layout.setContentsMargins(0, 0, 0, 0)
-        nav_layout.setSpacing(7)
+        nav_layout.setSpacing(3)
         self.search_edit = QLineEdit(nav_host)
         self.search_edit.setObjectName("settingsSearch")
         self.search_edit.setPlaceholderText("Поиск настроек…")
@@ -136,7 +136,8 @@ class SettingsDialog(QDialog):
         nav_layout.addWidget(self.search_edit)
         self.navigation = QListWidget(nav_host)
         self.navigation.setObjectName("settingsPageNavigation")
-        self.navigation.setSpacing(2)
+        self.navigation.setSpacing(0)
+        self.navigation.setIconSize(QSize(16, 16))
         self.navigation.setUniformItemSizes(True)
         self.navigation.setAccessibleName("Категории настроек установки")
         self.navigation.setToolTip("Выберите раздел настроек; переход между разделами — стрелками ↑ и ↓")
@@ -150,6 +151,11 @@ class SettingsDialog(QDialog):
         for page in self._pages:
             item = QListWidgetItem(page.title)
             item.setData(Qt.ItemDataRole.UserRole, page.key)
+            if page.icon_name:
+                item.setIcon(resource_svg_icon(
+                    page.icon_name, size=16, color=self._theme_palette["muted"]
+                ))
+            item.setToolTip(page.description or page.title)
             self.navigation.addItem(item)
             self._page_items.append(item)
             page_widget = self._build_page(page)
@@ -167,9 +173,11 @@ class SettingsDialog(QDialog):
         footer = QWidget(self)
         footer.setObjectName("settingsFooter")
         footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(14, 9, 14, 10)
-        footer_layout.setSpacing(8)
-        self.status_label = QLabel("Изменения применяются к модели только по кнопке «Применить».", footer)
+        footer_layout.setContentsMargins(7, 4, 7, 4)
+        footer_layout.setSpacing(5)
+        self.status_label = QLabel(
+            "Применить — обновить сцену; закрыть — сохранить применённое; отмена — вернуть исходное.", footer
+        )
         self.status_label.setObjectName("settingsStatus")
         self.status_label.setWordWrap(True)
         footer_layout.addWidget(self.status_label, 1)
@@ -177,17 +185,13 @@ class SettingsDialog(QDialog):
         self.cancel_button.setObjectName("settingsCancelButton")
         self.apply_button = QPushButton("Применить", footer)
         self.apply_button.setObjectName("settingsApplyButton")
-        self.apply_close_button = QPushButton("Применить и закрыть", footer)
-        self.apply_close_button.setObjectName("settingsApplyCloseButton")
-        self.apply_close_button.setDefault(True)
+        self.apply_button.setDefault(True)
         footer_layout.addWidget(self.cancel_button)
         footer_layout.addWidget(self.apply_button)
-        footer_layout.addWidget(self.apply_close_button)
         root.addWidget(footer)
 
-        self.cancel_button.clicked.connect(self.reject)
+        self.cancel_button.clicked.connect(self.cancel_and_close)
         self.apply_button.clicked.connect(self.apply_preview)
-        self.apply_close_button.clicked.connect(self.apply_and_close)
         self.set_values(values)
         self.apply_theme(self._theme)
 
@@ -200,8 +204,8 @@ class SettingsDialog(QDialog):
 
         outer = QWidget(self.stack)
         layout = QVBoxLayout(outer)
-        layout.setContentsMargins(5, 1, 2, 1)
-        layout.setSpacing(7)
+        layout.setContentsMargins(2, 0, 1, 0)
+        layout.setSpacing(2)
         title = QLabel(page.title, outer)
         title.setObjectName("settingsPageTitle")
         layout.addWidget(title)
@@ -222,9 +226,9 @@ class SettingsDialog(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         contents = QWidget(scroll)
         form = QFormLayout(contents)
-        form.setContentsMargins(0, 2, 9, 8)
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(9)
+        form.setContentsMargins(0, 0, 2, 2)
+        form.setHorizontalSpacing(4)
+        form.setVerticalSpacing(1)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
@@ -232,11 +236,11 @@ class SettingsDialog(QDialog):
             row = QWidget(contents)
             row.setObjectName("settingsFieldRow")
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(7, 4, 7, 4)
-            row_layout.setSpacing(12)
+            row_layout.setContentsMargins(2, 1, 2, 1)
+            row_layout.setSpacing(4)
             label = QLabel(field.label, row)
             label.setObjectName("settingsFieldLabel")
-            label.setMinimumWidth(210)
+            label.setMinimumWidth(128)
             label.setWordWrap(True)
             label.setToolTip(field.tooltip)
             row_layout.addWidget(label, 1)
@@ -255,7 +259,7 @@ class SettingsDialog(QDialog):
                 editor.setAccelerated(True)
                 editor.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
                 editor.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                editor.setFixedWidth(142)
+                editor.setFixedWidth(100)
                 editor.setSuffix(field.suffix)
                 editor.setReadOnly(bool(field.read_only))
                 if field.read_only:
@@ -265,7 +269,7 @@ class SettingsDialog(QDialog):
             form.addRow(row)
             self._editors[field.key] = editor
             self._rows[field.key] = row
-        form.setContentsMargins(0, 2, 9, 8)
+        form.setContentsMargins(0, 0, 2, 2)
         scroll.setWidget(contents)
         layout.addWidget(scroll, 1)
         return outer
@@ -295,23 +299,26 @@ class SettingsDialog(QDialog):
             success, message = self._on_apply(self.values())
         except Exception as exc:  # defensive UI boundary; caller keeps model atomic
             success, message = False, f"{type(exc).__name__}: {exc}"
-        self.status_label.setText(message or ("Параметры применены; окно остаётся открытым." if success else "Не удалось применить параметры."))
+        self.status_label.setText(message or (
+            "Параметры применены; окно остаётся открытым." if success
+            else "Не удалось применить параметры."
+        ))
         self.status_label.setProperty("settingsState", "success" if success else "error")
         self._refresh_status_style()
         return bool(success)
 
-    def apply_and_close(self) -> None:
-        if self.apply_preview():
-            self._accepted_commit = True
-            super().accept()
-
-    def reject(self) -> None:  # noqa: N802 - Qt override
-        if not self._accepted_commit and not self._rollback_done:
+    def cancel_and_close(self) -> None:
+        """Explicit Cancel rolls back every applied preview to the opening snapshot."""
+        if not self._rollback_done:
             self._rollback_done = True
             try:
                 self._on_cancel()
             except Exception as exc:
                 self.status_label.setText(f"Не удалось полностью отменить предпросмотр: {exc}")
+        super().reject()
+
+    def reject(self) -> None:  # noqa: N802 - Qt override
+        """Window close/Escape preserves the most recently applied configuration."""
         super().reject()
 
     def apply_theme(self, theme: str, palette: Mapping[str, str] | None = None) -> None:
@@ -339,28 +346,32 @@ class SettingsDialog(QDialog):
         self.setPalette(qt_palette)
         self.setAutoFillBackground(True)
         self.setProperty("rocMcsTheme", self._theme)
+        for item, page in zip(self._page_items, self._pages):
+            if page.icon_name:
+                item.setIcon(resource_svg_icon(page.icon_name, size=16, color=c["muted"]))
         self.setStyleSheet(self._chrome_style_sheet + f"""
             QDialog#ReusableSettingsDialog {{ background:{c['window']}; color:{c['text']}; }}
             QWidget#settingsNavigation {{ background:{c['base']}; border:1px solid {c['border']}; border-radius:7px; }}
-            QLineEdit#settingsSearch {{ background:{c['alternate']}; color:{c['text']}; border:1px solid {c['border']}; border-radius:5px; padding:6px 8px; }}
-            QListWidget#settingsPageNavigation {{ background:transparent; color:{c['text']}; border:0; outline:0; padding:3px; }}
-            QListWidget#settingsPageNavigation::item {{ min-height:30px; padding:4px 8px; border-radius:5px; }}
+            QLabel#dialogTitleLabel {{ font-size:11.5px; }}
+            QLineEdit#settingsSearch {{ background:{c['alternate']}; color:{c['text']}; border:1px solid {c['border']}; border-radius:5px; padding:3px 6px; font-size:10px; min-height:18px; }}
+            QListWidget#settingsPageNavigation {{ background:transparent; color:{c['text']}; border:0; outline:0; padding:1px; font-size:10px; }}
+            QListWidget#settingsPageNavigation::item {{ min-height:22px; padding:1px 5px; border-radius:5px; }}
             QListWidget#settingsPageNavigation::item:hover {{ background:{c['hover']}; }}
             QListWidget#settingsPageNavigation::item:selected {{ background:{c['highlight']}; color:{c['highlight_text']}; font-weight:600; }}
-            QLabel#settingsPageTitle {{ color:{c['text']}; font-size:15px; font-weight:650; }}
-            QLabel#settingsPageDescription {{ color:{c['muted']}; font-size:11px; }}
-            QWidget#settingsFieldRow {{ background:{c['base']}; border:1px solid {c['border']}; border-radius:5px; }}
-            QLabel#settingsFieldLabel {{ color:{c['text']}; font-size:11px; }}
-            QDoubleSpinBox, QCheckBox {{ color:{c['text']}; background:{c['alternate']}; border:1px solid {c['border']}; border-radius:4px; padding:4px 6px; min-height:22px; }}
+            QLabel#settingsPageTitle {{ color:{c['text']}; font-size:11.5px; font-weight:650; }}
+            QLabel#settingsPageDescription {{ color:{c['muted']}; font-size:9px; }}
+            QWidget#settingsFieldRow {{ background:transparent; border:0; border-bottom:1px solid {c['border']}; border-radius:0; }}
+            QLabel#settingsFieldLabel {{ color:{c['text']}; font-size:9.5px; }}
+            QDoubleSpinBox, QCheckBox {{ color:{c['text']}; background:{c['alternate']}; border:1px solid {c['border']}; border-radius:4px; padding:1px 4px; min-height:18px; font-size:9.5px; }}
             QDoubleSpinBox:read-only {{ color:{c['muted']}; background:{c['window']}; }}
             QWidget#settingsFooter {{ background:{c['window']}; border-top:1px solid {c['border']}; }}
-            QLabel#settingsStatus {{ color:{c['muted']}; font-size:10px; }}
+            QLabel#settingsStatus {{ color:{c['muted']}; font-size:9px; }}
             QLabel#settingsStatus[settingsState="success"] {{ color:#4b9b74; }}
             QLabel#settingsStatus[settingsState="error"] {{ color:#c65c5c; }}
-            QPushButton {{ color:{c['button_text']}; background:{c['button']}; border:1px solid {c['border']}; border-radius:5px; padding:6px 11px; min-width:70px; }}
+            QPushButton {{ color:{c['button_text']}; background:{c['button']}; border:1px solid {c['border']}; border-radius:5px; padding:3px 8px; min-width:60px; font-size:9.5px; }}
             QPushButton:hover {{ background:{c['hover']}; }}
-            QPushButton#settingsApplyCloseButton {{ background:{c['highlight']}; color:{c['highlight_text']}; font-weight:600; }}
-            QPushButton#settingsApplyCloseButton:hover {{ border-color:{c['highlight']}; }}
+            QPushButton#settingsApplyButton {{ background:{c['highlight']}; color:{c['highlight_text']}; font-weight:600; }}
+            QPushButton#settingsApplyButton:hover {{ border-color:{c['highlight']}; }}
         """)
         self._refresh_status_style()
 

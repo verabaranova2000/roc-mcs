@@ -243,7 +243,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     translucent: dict[str, list[np.ndarray]] = {
         "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
         "diffracted_illuminated": [], "diffracted_beam": [],
-        "diffracted_detector": [],
+        "diffracted_shadow_beam": [], "diffracted_shadow_contact": [],
+        "diffracted_detector": [], "diffracted_detector_shadow": [],
     }
     lines: dict[str, list[np.ndarray]] = {
         "housing": [], "housing_seam": [], "omega_scale_minor": [],
@@ -256,7 +257,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "transverse_slide_axis": [], "transverse_slide_offset": [],
         "sample_outline": [], "diffraction_plane": [],
         "diffraction_plane_primary": [], "diffracted_beam": [],
-        "lab_x_datum": [],
+        "diffracted_shadow": [], "lab_x_datum": [],
     }
     markers: list[tuple[np.ndarray, str, float]] = []
     labels: list[tuple[np.ndarray, str, str]] = []
@@ -1037,24 +1038,46 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # A diffracted bundle is displayed only for a current pose satisfying the
     # elastic Ewald condition; the calculation panel separately reports the
     # recommended target pose and detector angle.
-    diffracted_beam = _current_diffracted_beam(
-        geometry, monochromator_trace, beam_envelope
+    # Use the exact opaque surfaces assembled for this scene.  The shared
+    # ray-clipping routine also serves the Matplotlib views, which build the
+    # same parts from the domain geometry rather than VTK actors.
+    occluder_materials = (
+        "ring_face", "table", "support_base_plate", "support_upper_plate",
+        "press_column", "sample_carrier_disk", "sample_carrier_washer_lower",
+        "sample_carrier_washer_upper", "omega_housing", "omega_rotor",
+        "omega_flange", "omega_scale_band",
     )
+    occluder_polygons = tuple(
+        polygon for material in occluder_materials
+        for polygon in solids.get(material, ())
+    )
+    diffracted_beam = _current_diffracted_beam(
+        geometry, monochromator_trace, beam_envelope,
+        occluder_polygons=occluder_polygons,
+    )
+    if diffracted_beam is not None and diffracted_beam.shadowed_ray_fraction > 0.0:
+        diffraction_warning += (
+            f"\nЗатенение элементами установки: "
+            f"{100.0 * diffracted_beam.shadowed_ray_fraction:.1f}% площади огибающей. "
+            "Зелёный — доступный пучок; оранжево-красный — перекрытая часть и её "
+            "гипотетический след без препятствия."
+        )
     if diffracted_beam is not None:
         for face in diffracted_beam.illuminated_faces_lab_mm:
             add_translucent("diffracted_illuminated", face)
         for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
             add_translucent("diffracted_beam", face)
-        if len(diffracted_beam.detector_active_intersection_lab_mm) >= 3:
-            add_translucent("diffracted_detector",
-                            diffracted_beam.detector_active_intersection_lab_mm)
-        for polygon in (diffracted_beam.outgoing_source_polygon_lab_mm,
-                        diffracted_beam.outgoing_detector_polygon_lab_mm,
-                        diffracted_beam.detector_active_intersection_lab_mm):
-            if len(polygon) >= 3:
-                add_line("diffracted_beam", np.vstack((polygon, polygon[0])))
-        for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
-            add_line("diffracted_beam", np.vstack((face, face[0])))
+        for face in diffracted_beam.outgoing_shadow_beam_side_faces_lab_mm:
+            add_translucent("diffracted_shadow_beam", face)
+        for face in diffracted_beam.outgoing_shadow_contact_faces_lab_mm:
+            add_translucent("diffracted_shadow_contact", face)
+        for polygon in diffracted_beam.detector_visible_polygons_lab_mm:
+            add_translucent("diffracted_detector", polygon)
+        for polygon in diffracted_beam.detector_shadow_polygons_lab_mm:
+            add_translucent("diffracted_detector_shadow", polygon)
+        if len(diffracted_beam.outgoing_source_polygon_lab_mm) >= 3:
+            source_outline = diffracted_beam.outgoing_source_polygon_lab_mm
+            add_line("diffracted_beam", np.vstack((source_outline, source_outline[0])))
 
     # Detector assembly is a separate kinematic object around LAB Z. Every
     # supporting block and sensor surface uses detector_assembly_geometry().
@@ -1522,11 +1545,16 @@ class InstrumentKinematicsVTKScene:
             "beam": 0.11, "kalpha2": 0.11, "sensor": 0.42,
             "diffraction_plane": 0.22,
             "diffracted_illuminated": 0.28, "diffracted_beam": 0.15,
-            "diffracted_detector": 0.40,
+            "diffracted_detector": 0.40, "diffracted_detector_shadow": 0.48,
+            "diffracted_shadow_beam": 0.17, "diffracted_shadow_contact": 0.78,
         }
         for material, polygons in data.translucent.items():
             if polygons:
-                color = colors.get(material, colors["beam"])
+                color_key = "diffracted_shadow" if material in {
+                    "diffracted_shadow_beam", "diffracted_shadow_contact",
+                    "diffracted_detector_shadow"
+                } else material
+                color = colors.get(color_key, colors["beam"])
                 actors.append(self._poly_actor(
                     polygons, color, opacity=opacity[material],
                     ambient=0.55, diffuse=0.40, specular=0.02,
@@ -1544,12 +1572,14 @@ class InstrumentKinematicsVTKScene:
             "monochromator": 1.45, "muted": 1.0,
             "sample_outline": 1.15, "lab_x_datum": 0.8, "diffraction_plane": 1.25,
             "diffraction_plane_primary": 2.25, "diffracted_beam": 1.45,
+            "diffracted_shadow": 1.35,
         }
         main_line_colors = {
             "sample_outline": colors["text"],
             "diffraction_plane": colors["diffraction_plane"],
             "diffraction_plane_primary": colors["diffraction_plane"],
             "diffracted_beam": colors["diffracted_beam"],
+            "diffracted_shadow": colors["diffracted_shadow"],
         }
         for material, paths in data.lines.items():
             if paths:

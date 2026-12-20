@@ -24,6 +24,7 @@ from scipy.spatial import ConvexHull, QhullError
 from .instrument_kinematics import InstrumentGeometry, incident_beam_point, state
 
 _EPS = 1.0e-10
+DEFAULT_OCCLUSION_RESOLUTION = 14
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +56,13 @@ class DiffractedBeamGeometry:
     detector_active_intersection_lab_mm: np.ndarray
     detector_target: DetectorRayTarget
     note: str
+    # Visible segments terminate at the first opaque instrument surface.
+    # The shadow continuation is retained separately as a counterfactual cue.
+    outgoing_shadow_beam_side_faces_lab_mm: tuple[np.ndarray, ...] = ()
+    detector_visible_polygons_lab_mm: tuple[np.ndarray, ...] = ()
+    detector_shadow_polygons_lab_mm: tuple[np.ndarray, ...] = ()
+    shadowed_ray_fraction: float = 0.0
+    outgoing_shadow_contact_faces_lab_mm: tuple[np.ndarray, ...] = ()
 
 
 def _unit(vector: Iterable[float], name: str) -> np.ndarray:
@@ -537,6 +545,8 @@ def build_diffracted_beam_geometry(
     incident_ray_origin_lab_mm: Iterable[float] | None = None,
     incident_rays: tuple[np.ndarray, np.ndarray] | None = None,
     detector_pose_deg: tuple[float, float] | None = None,
+    occluder_polygons_lab_mm: Iterable[np.ndarray] | None = None,
+    occlusion_resolution: int = DEFAULT_OCCLUSION_RESOLUTION,
 ) -> DiffractedBeamGeometry:
     """Clip the finite incident bundle by the sample and project its output.
 
@@ -545,6 +555,9 @@ def build_diffracted_beam_geometry(
     direction and clipped exactly against the finite rectangular specimen.
     If no polygon is supplied, the current central incident ray is intersected
     with the sample and used as a point-source fallback (no finite-area claim).
+    Opaque instrument polygons split the outgoing beam at their first
+    intersection; the counterfactual continuation and detector shadow remain
+    visible in a separate warning colour.
     """
     geometry.validate()
     st = state(geometry)
@@ -669,6 +682,65 @@ def build_diffracted_beam_geometry(
     ) if len(source_polygon) >= 3 else (
         np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), ()
     )
+
+    shadow_side_faces: tuple[np.ndarray, ...] = ()
+    shadow_contact_faces: tuple[np.ndarray, ...] = ()
+    detector_visible_polygons: tuple[np.ndarray, ...] = (
+        (np.asarray(active_intersection, dtype=np.float64),)
+        if len(active_intersection) >= 3 else ()
+    )
+    # The display copy sits 0.025 mm in front of the active-window face to
+    # avoid z-fighting; detector_active_intersection remains the exact plane.
+    display_detector_angle = (
+        float(detector_pose_deg[0]) if detector_pose_deg is not None
+        else (float(target.detector_angle_deg) if target.detector_angle_deg is not None else None)
+    )
+    if len(active_intersection) >= 3 and display_detector_angle is not None:
+        display_gamma = math.radians(display_detector_angle)
+        display_radial = np.asarray((math.cos(display_gamma), math.sin(display_gamma), 0.0))
+        detector_visible_polygons = (
+            np.asarray(active_intersection, dtype=np.float64) - 0.025 * display_radial[None, :],
+        )
+    detector_shadow_polygons: tuple[np.ndarray, ...] = ()
+    shadowed_ray_fraction = 0.0
+    if len(source_polygon) >= 3 and occluder_polygons_lab_mm is not None:
+        if detector_pose_deg is None:
+            if target.reachable and target.hit_lab_mm is not None and target.detector_angle_deg is not None:
+                detector_azimuth = float(target.detector_angle_deg)
+                detector_center = np.asarray(target.hit_lab_mm, dtype=np.float64)
+            else:
+                detector_center = None
+        else:
+            detector_azimuth = float(detector_pose_deg[0])
+            gamma = math.radians(detector_azimuth)
+            axis_xy = np.asarray((geometry.omega_eccentricity_x_mm,
+                                  geometry.omega_eccentricity_y_mm), dtype=np.float64)
+            detector_center = np.asarray((
+                axis_xy[0] + float(geometry.detector_distance_mm) * math.cos(gamma),
+                axis_xy[1] + float(geometry.detector_distance_mm) * math.sin(gamma),
+                float(incident_beam_point(geometry)[2]) + float(detector_pose_deg[1]),
+            ), dtype=np.float64)
+        if detector_center is not None:
+            from .instrument_occlusion import split_parallel_beam_by_occluders
+
+            split = split_parallel_beam_by_occluders(
+                source_polygon, outgoing,
+                detector_center_lab_mm=detector_center,
+                detector_azimuth_deg=detector_azimuth,
+                detector_matrix_size_mm=float(geometry.detector_matrix_size_mm),
+                occluder_polygons_lab_mm=occluder_polygons_lab_mm,
+                resolution=occlusion_resolution,
+            )
+            if int(split["ray_count"]) > 0:
+                visible_faces = tuple(split["visible_faces"])
+                if visible_faces:
+                    side_faces = visible_faces
+                shadow_side_faces = tuple(split["shadow_faces"])
+                shadow_contact_faces = tuple(split["shadow_contact_faces"])
+                detector_visible_polygons = tuple(split["visible_detector"])
+                detector_shadow_polygons = tuple(split["shadow_detector"])
+                shadowed_ray_fraction = float(split["occluded_fraction"])
+
     if finite_profile and volume > 0.0:
         note = (
             "Показана геометрическая огибающая дифракции от части конечного пучка, "
@@ -685,12 +757,22 @@ def build_diffracted_beam_geometry(
         )
     if target.reachable and not target.within_vertical_editor_range:
         note += " Требуемое вертикальное смещение матрицы превышает диапазон редактора."
+    if shadowed_ray_fraction > 0.0:
+        note += (
+            f" Препятствия установки перекрывают около "
+            f"{100.0 * shadowed_ray_fraction:.1f}% площади геометрической огибающей; "
+            "зелёным показан путь до первого препятствия, оранжево-красным — "
+            "недостижимое продолжение и его след без затенения."
+        )
     return DiffractedBeamGeometry(
         np.asarray(vertices_for_projection, dtype=np.float64), tuple(faces),
         np.asarray(source_center, dtype=np.float64), float(volume), bool(finite_profile),
         outgoing, np.asarray(source_polygon, dtype=np.float64),
         np.asarray(detector_polygon, dtype=np.float64), tuple(side_faces),
         np.asarray(active_intersection, dtype=np.float64), target, note,
+        tuple(shadow_side_faces), tuple(detector_visible_polygons),
+        tuple(detector_shadow_polygons), float(shadowed_ray_fraction),
+        tuple(shadow_contact_faces),
     )
 
 

@@ -47,7 +47,7 @@ _PLOT_THEMES = {
         "detector_metal": "#7d8a93", "detector_scale": "#8c9aa3",
         "diffraction_plane": "#d97706",
         "diffracted_beam": "#0f9f92", "diffracted_volume": "#e58a2b",
-        "diffracted_detector": "#0f9f92",
+        "diffracted_detector": "#0f9f92", "diffracted_shadow": "#d45b35",
     },
     "dark": {
         "canvas": "#11151b", "text": "#d8e0ec", "muted": "#9eafc3",
@@ -62,7 +62,7 @@ _PLOT_THEMES = {
         "detector_metal": "#a5b5c2", "detector_scale": "#63788b",
         "diffraction_plane": "#f5c15d",
         "diffracted_beam": "#54d4c2", "diffracted_volume": "#f0a04b",
-        "diffracted_detector": "#54d4c2",
+        "diffracted_detector": "#54d4c2", "diffracted_shadow": "#ff8b67",
     },
 }
 
@@ -127,7 +127,8 @@ def _current_diffraction_sections(g: InstrumentGeometry):
 
 
 def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
-                              beam_envelope: BeamEnvelope | None = None):
+                              beam_envelope: BeamEnvelope | None = None,
+                              occluder_polygons=None):
     """Best-effort current-pose Ewald beam; never draw a target-pose fiction."""
     if not bool(getattr(g, "diffraction_enabled", False)):
         return None
@@ -163,6 +164,9 @@ def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
             (float(g.detector_angle_deg), float(g.detector_vertical_offset_mm))
             if g.detector_enabled else None
         )
+        if occluder_polygons is None:
+            from roc_mcs.diffraction_geometry.instrument_occlusion import build_instrument_occluder_polygons
+            occluder_polygons = build_instrument_occluder_polygons(g)
         return build_diffracted_beam_geometry(
             g, exit_direction,
             incident_profile_polygon_lab_mm=profile,
@@ -170,6 +174,7 @@ def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
             incident_ray_origin_lab_mm=incident_origin,
             incident_rays=incident_rays,
             detector_pose_deg=detector_pose,
+            occluder_polygons_lab_mm=occluder_polygons,
         )
     except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
         return None
@@ -1241,12 +1246,20 @@ def _draw_mechanical_solid_mesh_3d(
             add_face(face, style["diffracted_volume"], 0.34, 0.35,
                      style["diffracted_volume"])
         for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
-            add_face(face, style["diffracted_beam"], 0.13, 0.30,
+            add_face(face, style["diffracted_beam"], 0.13, 0.18,
                      style["diffracted_beam"])
-        if len(diffracted_beam.detector_active_intersection_lab_mm) >= 3:
-            add_face(diffracted_beam.detector_active_intersection_lab_mm,
-                     style["diffracted_detector"], 0.42, 0.8,
+        for face in diffracted_beam.outgoing_shadow_beam_side_faces_lab_mm:
+            add_face(face, style["diffracted_shadow"], 0.16, 0.18,
+                     style["diffracted_shadow"])
+        for face in diffracted_beam.outgoing_shadow_contact_faces_lab_mm:
+            add_face(face, style["diffracted_shadow"], 0.78, 0.48,
+                     style["diffracted_shadow"])
+        for polygon in diffracted_beam.detector_visible_polygons_lab_mm:
+            add_face(polygon, style["diffracted_detector"], 0.42, 0.20,
                      style["diffracted_detector"])
+        for polygon in diffracted_beam.detector_shadow_polygons_lab_mm:
+            add_face(polygon, style["diffracted_shadow"], 0.48, 0.20,
+                     style["diffracted_shadow"])
 
     # The incidence patch is a surface decal. A 0.05 mm graphics-only normal
     # offset prevents z-fighting with the specimen face; model coordinates and
@@ -1266,19 +1279,12 @@ def _draw_mechanical_solid_mesh_3d(
         collection.set_zorder(4.0)
         ax.add_collection3d(collection)
     if diffracted_beam is not None:
-        for polygon in (diffracted_beam.outgoing_source_polygon_lab_mm,
-                        diffracted_beam.outgoing_detector_polygon_lab_mm,
-                        diffracted_beam.detector_active_intersection_lab_mm):
-            if len(polygon) >= 3:
-                closed = np.vstack((polygon, polygon[:1]))
-                ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
-                        color=style["diffracted_beam"], linewidth=1.05,
-                        alpha=0.96, zorder=20)
-        for face in diffracted_beam.outgoing_beam_side_faces_lab_mm:
-            closed = np.vstack((face, face[:1]))
+        source_outline = diffracted_beam.outgoing_source_polygon_lab_mm
+        if len(source_outline) >= 3:
+            closed = np.vstack((source_outline, source_outline[:1]))
             ax.plot(closed[:, 0], closed[:, 1], closed[:, 2],
-                    color=style["diffracted_beam"], linewidth=0.65,
-                    alpha=0.70, zorder=18)
+                    color=style["diffracted_beam"], linewidth=1.05,
+                    alpha=0.96, zorder=20)
 
     if len(screw_points):
         ax.scatter(screw_points[:, 0], screw_points[:, 1], screw_points[:, 2],
@@ -1606,7 +1612,9 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
         np.vstack((diffracted_beam.illuminated_vertices_lab_mm,
                    diffracted_beam.outgoing_source_polygon_lab_mm,
                    diffracted_beam.outgoing_detector_polygon_lab_mm,
-                   diffracted_beam.detector_active_intersection_lab_mm))
+                   diffracted_beam.detector_active_intersection_lab_mm,
+                   *diffracted_beam.detector_visible_polygons_lab_mm,
+                   *diffracted_beam.detector_shadow_polygons_lab_mm))
         if diffracted_beam is not None else np.empty((0, 3), dtype=float)
     )
     all_pts = np.vstack((ring_pts, table, specimen, endpoints, psi_locus,

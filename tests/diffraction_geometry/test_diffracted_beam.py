@@ -145,3 +145,53 @@ def test_laue_beam_clips_table_shadow_and_returns_detector_recommendation():
     assert beam.detector_target.detector_angle_deg is not None
     assert beam.detector_target.detector_vertical_offset_mm is not None
     assert beam.detector_target.within_vertical_editor_range
+
+
+def test_diffracted_beam_model_exposes_obstacle_contact_and_shadow_detector_patch():
+    geometry = InstrumentGeometry(
+        psi_axis_height_mm=200.0,
+        detector_enabled=True,
+        detector_distance_mm=200.0,
+        detector_angle_deg=30.0,
+        detector_vertical_offset_mm=0.0,
+        beam_envelope_enabled=True,
+        beam_input_width_mm=4.0,
+        beam_input_height_mm=4.0,
+    )
+    profile = np.asarray((
+        (-20.0, -2.0, 143.0), (-20.0, +2.0, 143.0),
+        (-20.0, +2.0, 147.0), (-20.0, -2.0, 147.0),
+    ), dtype=float)
+    direction = np.asarray((math.cos(math.radians(30.0)),
+                            math.sin(math.radians(30.0)), 0.0))
+    unblocked = build_diffracted_beam_geometry(
+        geometry, direction, incident_profile_polygon_lab_mm=profile,
+        incident_direction_lab=(1.0, 0.0, 0.0),
+    )
+    assert len(unblocked.outgoing_source_polygon_lab_mm) >= 3
+
+    # A large opaque plane 20 mm downstream of the outgoing source polygon.
+    reference = np.asarray((0.0, 0.0, 1.0))
+    axis_u = np.cross(direction, reference)
+    axis_u /= np.linalg.norm(axis_u)
+    axis_v = np.cross(direction, axis_u)
+    centre = unblocked.illuminated_centroid_lab_mm + 20.0 * direction
+    blocker = np.asarray([
+        centre - 100.0 * axis_u - 100.0 * axis_v,
+        centre + 100.0 * axis_u - 100.0 * axis_v,
+        centre + 100.0 * axis_u + 100.0 * axis_v,
+        centre - 100.0 * axis_u + 100.0 * axis_v,
+    ])
+    blocked = build_diffracted_beam_geometry(
+        geometry, direction, incident_profile_polygon_lab_mm=profile,
+        incident_direction_lab=(1.0, 0.0, 0.0),
+        occluder_polygons_lab_mm=(blocker,), occlusion_resolution=10,
+    )
+
+    assert blocked.shadowed_ray_fraction == pytest.approx(1.0, abs=1e-9)
+    assert blocked.outgoing_beam_side_faces_lab_mm
+    assert blocked.outgoing_shadow_beam_side_faces_lab_mm
+    assert blocked.outgoing_shadow_contact_faces_lab_mm
+    assert not blocked.detector_visible_polygons_lab_mm
+    assert blocked.detector_shadow_polygons_lab_mm
+    assert "площади геометрической огибающей" in blocked.note
