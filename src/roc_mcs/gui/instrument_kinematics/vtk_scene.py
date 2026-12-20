@@ -288,43 +288,175 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             if face_id not in skip_faces:
                 add_solid(material, vertices[list(face)])
 
-    # Receiving ring: cylindrical walls and both annular end faces, using the
-    # same basis and dimensions as the established 3D view.
+    # The receiving ring is not a closed annulus.  The drawing markup and
+    # installation photos show an upper annular arch joined to a rectangular
+    # lower body whose top edge contains a semicircular cut-out.  The lower
+    # body reaches the top face of the red support platform; its axial width
+    # is the drawing's 33.5 mm ring thickness.
+    support_dims = support_assembly_dimensions(geometry)
     ring_u = q["psi_axis_direction"]
     ring_v = q["table_width_axis"]
+    ring_n = q["table_normal"]
+    ring_origin = q["sample_seat"]
     ring_center = q["ring_center"]
-    theta = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
+    ring_x = float(np.dot(ring_center - ring_origin, ring_u))
+    ring_center_z = float(np.dot(ring_center - ring_origin, ring_n))
     outer = float(geometry.ring_radius_mm)
     inner = outer - float(geometry.ring_radial_width_mm)
-    half_t = 0.5 * float(geometry.ring_axial_thickness_mm)
-    for radius in (outer, inner):
-        for index, angle in enumerate(theta):
-            next_angle = theta[(index + 1) % len(theta)]
+    half_t = 0.5 * support_dims.ring_mount_axial_thickness_mm
+    mount_half_width = 0.5 * support_dims.ring_mount_width_mm
+    mount_bottom_z = support_dims.ring_mount_bottom_z_mm
 
-            def ring_point(a, axial):
-                return ring_center + axial * ring_u + radius * (
-                    math.cos(a) * np.asarray((0.0, 0.0, 1.0)) + math.sin(a) * ring_v
-                )
+    def ring_profile_point(axial: float, y_value: float, z_value: float) -> np.ndarray:
+        return (
+            ring_origin + (ring_x + float(axial)) * ring_u
+            + float(y_value) * ring_v + float(z_value) * ring_n
+        )
 
-            face = np.asarray((
-                ring_point(angle, -half_t), ring_point(next_angle, -half_t),
-                ring_point(next_angle, half_t), ring_point(angle, half_t),
+    def add_ring_profile_face(axial: float, profile_points) -> None:
+        face = np.asarray([
+            ring_profile_point(axial, y_value, z_value)
+            for y_value, z_value in profile_points
+        ], dtype=float)
+        add_solid("ring_face", transform_points(face, geometry))
+
+    def add_ring_profile_wall(profile_start, profile_end) -> None:
+        y0, z0 = profile_start
+        y1, z1 = profile_end
+        wall = np.asarray((
+            ring_profile_point(-half_t, y0, z0),
+            ring_profile_point(-half_t, y1, z1),
+            ring_profile_point(+half_t, y1, z1),
+            ring_profile_point(+half_t, y0, z0),
+        ), dtype=float)
+        add_solid("ring_face", transform_points(wall, geometry))
+
+    # Upper half: annular arch with cylindrical inner/outer walls.  Each
+    # profile strip is a convex quad, so VTK receives no self-intersecting
+    # n-gons at the ring bore.
+    arch_angles = np.linspace(0.0, math.pi, 65)
+    outer_arc = [
+        (outer * math.cos(float(a)), ring_center_z + outer * math.sin(float(a)))
+        for a in arch_angles
+    ]
+    inner_arc = [
+        (inner * math.cos(float(a)), ring_center_z + inner * math.sin(float(a)))
+        for a in arch_angles
+    ]
+    for axial in (-half_t, +half_t):
+        for index in range(len(arch_angles) - 1):
+            add_ring_profile_face(axial, (
+                outer_arc[index], outer_arc[index + 1],
+                inner_arc[index + 1], inner_arc[index],
             ))
-            add_solid("ring_face", transform_points(face, geometry))
-    for axial in (-half_t, half_t):
-        for index, angle in enumerate(theta):
-            next_angle = theta[(index + 1) % len(theta)]
+    for index in range(len(arch_angles) - 1):
+        add_ring_profile_wall(outer_arc[index], outer_arc[index + 1])
+        add_ring_profile_wall(inner_arc[index], inner_arc[index + 1])
+    # Radial end faces at the two spring-line ends of the arch.
+    for side in (-1.0, +1.0):
+        y_outer, y_inner = side * outer, side * inner
+        end_wall = np.asarray((
+            ring_profile_point(-half_t, y_outer, ring_center_z),
+            ring_profile_point(-half_t, y_inner, ring_center_z),
+            ring_profile_point(+half_t, y_inner, ring_center_z),
+            ring_profile_point(+half_t, y_outer, ring_center_z),
+        ), dtype=float)
+        add_solid("ring_face", transform_points(end_wall, geometry))
 
-            def annulus_point(a, radius):
-                return ring_center + axial * ring_u + radius * (
-                    math.cos(a) * np.asarray((0.0, 0.0, 1.0)) + math.sin(a) * ring_v
-                )
-
-            face = np.asarray((
-                annulus_point(angle, inner), annulus_point(next_angle, inner),
-                annulus_point(next_angle, outer), annulus_point(angle, outer),
+    # Lower rectangular mount: its top boundary is the LOWER semicircle of
+    # the ring bore.  It is tessellated as strips below the circular cut-out.
+    notch_y = np.linspace(-inner, inner, 65)
+    notch_z = [
+        ring_center_z - math.sqrt(max(0.0, inner * inner - float(y) * float(y)))
+        for y in notch_y
+    ]
+    for axial in (-half_t, +half_t):
+        # Left and right rectangular shoulders outside the semicircular notch.
+        add_ring_profile_face(axial, (
+            (-mount_half_width, mount_bottom_z),
+            (-inner, mount_bottom_z),
+            (-inner, ring_center_z),
+            (-mount_half_width, ring_center_z),
+        ))
+        add_ring_profile_face(axial, (
+            (inner, mount_bottom_z),
+            (mount_half_width, mount_bottom_z),
+            (mount_half_width, ring_center_z),
+            (inner, ring_center_z),
+        ))
+        for index in range(len(notch_y) - 1):
+            add_ring_profile_face(axial, (
+                (float(notch_y[index]), mount_bottom_z),
+                (float(notch_y[index + 1]), mount_bottom_z),
+                (float(notch_y[index + 1]), float(notch_z[index + 1])),
+                (float(notch_y[index]), float(notch_z[index])),
             ))
-            add_solid("ring_face", transform_points(face, geometry))
+    # Side and bottom walls of the lower block, including the concave bore
+    # surface.  These make the rectangular mounting body a closed solid.
+    add_ring_profile_wall(
+        (-mount_half_width, mount_bottom_z),
+        (+mount_half_width, mount_bottom_z),
+    )
+    add_ring_profile_wall(
+        (-mount_half_width, mount_bottom_z),
+        (-mount_half_width, ring_center_z),
+    )
+    add_ring_profile_wall(
+        (+mount_half_width, mount_bottom_z),
+        (+mount_half_width, ring_center_z),
+    )
+    add_ring_profile_wall(
+        (-mount_half_width, ring_center_z), (-inner, ring_center_z),
+    )
+    add_ring_profile_wall(
+        (+inner, ring_center_z), (+mount_half_width, ring_center_z),
+    )
+    for index in range(len(notch_y) - 1):
+        add_ring_profile_wall(
+            (float(notch_y[index]), float(notch_z[index])),
+            (float(notch_y[index + 1]), float(notch_z[index + 1])),
+        )
+
+    # Two distinct triangular side holders from the annotated installation
+    # photo.  They sit on the sample-facing side of the ring and land on the
+    # lower platform top.  Their thickness is intentionally an editable
+    # reconstruction estimate, not a quoted drawing dimension.
+    gusset_t = support_dims.ring_gusset_thickness_mm
+    ring_front_x = ring_x - half_t
+    gusset_y_outer = 0.82 * outer
+    gusset_y_inner = 0.42 * outer
+    gusset_tip_z = ring_center_z - math.sqrt(
+        max(0.0, outer * outer - gusset_y_outer * gusset_y_outer)
+    )
+    for side in (-1.0, +1.0):
+        triangle_profile = (
+            (side * outer, mount_bottom_z),
+            (side * gusset_y_inner, mount_bottom_z),
+            (side * gusset_y_outer, gusset_tip_z),
+        )
+        x_front = ring_front_x - gusset_t
+        x_back = ring_front_x
+        # Use the direct local x coordinates here: the gussets are on the
+        # outside of the ring's front axial face and extend toward the table.
+        front_face = np.asarray([
+            ring_origin + x_front * ring_u + yv * ring_v + zv * ring_n
+            for yv, zv in triangle_profile
+        ], dtype=float)
+        back_face = np.asarray([
+            ring_origin + x_back * ring_u + yv * ring_v + zv * ring_n
+            for yv, zv in triangle_profile
+        ], dtype=float)
+        add_solid("support_bracket", transform_points(front_face, geometry))
+        add_solid("support_bracket", transform_points(back_face[::-1], geometry))
+        for index in range(3):
+            nxt = (index + 1) % 3
+            side_face = np.asarray((
+                front_face[index], front_face[nxt],
+                back_face[nxt], back_face[index],
+            ), dtype=float)
+            add_solid("support_bracket", transform_points(side_face, geometry))
+        outline = np.vstack((front_face, front_face[0]))
+        add_line("support_bracket_edges", transform_points(outline, geometry))
 
     # Main support surfaces. The specimen is seated on the washer stack, not
     # tabletop and is intentionally omitted to prevent z-fighting.  The two
@@ -333,7 +465,6 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # attached to the receiving ring (red outline).  Their vertical faces are
     # exactly contiguous with the existing table slab: no geometry overlaps
     # and no new kinematic degree of freedom is introduced.
-    support_dims = support_assembly_dimensions(geometry)
     seat = q["sample_seat"]
     support_u = q["table_arm_direction"]
     support_v = q["table_width_axis"]
@@ -506,28 +637,11 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         support_dims.upper_platform_width_mm, table_bottom_z, table_top_z,
     )
 
-    # The ring's lower rectangular web is represented as one broad plate
-    # aligned to the ring axis, not as the former pair of triangular gussets.
-    # Its width is the drawing's 33.5 mm dimension along psi. A short upright
-    # end flange closes the joint against the ring's lower tangent.
-    if support_dims.ring_web_length_mm > 1.0e-9:
-        web_x0 = 0.5 * support_dims.upper_platform_length_mm
-        web_x1 = web_x0 + support_dims.ring_web_length_mm
-        web_half_w = 0.5 * support_dims.ring_web_width_mm
-        web = local_box_vertices(
-            web_x0, web_x1, -web_half_w, web_half_w,
-            base_bottom_z, base_top_z,
-        )
-        add_box("support_ring_web", web)
-        support_extent_points.append(web)
-        flange_half_depth = max(2.5, 0.5 * support_dims.ring_web_thickness_mm)
-        flange = local_box_vertices(
-            float(geometry.ring_to_sample_mm) - flange_half_depth,
-            float(geometry.ring_to_sample_mm) + flange_half_depth,
-            -web_half_w, web_half_w, base_top_z, 0.0,
-        )
-        add_box("support_ring_web", flange)
-        support_extent_points.append(flange)
+    # The rectangular lower ring body now begins exactly on the lower
+    # platform's upper plane (see the ring-profile mesh above).  There is no
+    # detached bridge or end flange; the lower body and the 107.5 mm platform
+    # share the mounting plane, while the two triangular gussets brace both
+    # sides of the connection.
 
     # Four pneumatic-press tie columns. Their centres follow the 72 mm square
     # pitch from the top view. The complete visible span is reconstructed from

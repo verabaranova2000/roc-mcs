@@ -7,7 +7,7 @@
   "omega_eccentricity_y_mm": 0.0,
   "omega_stage_radius_mm": 130.0,
   "omega_stage_height_mm": 42.0,
-  "omega_stage_top_clearance_mm": 16.5,
+  "omega_stage_top_clearance_mm": 20.5,
   "omega_deg": -11.35,
   "psi_deg": -17.65,
   "ring_radial_width_mm": 4.0,
@@ -99,8 +99,8 @@
   "monochromator_asymmetry_mode": "b",
   "tube_takeoff_angle_deg": 3.0,
   "table_length_mm": 100.0,
-  "support_plate_length_mm": 100.0,
-  "support_plate_width_mm": 100.0,
+  "support_plate_length_mm": 107.5,
+  "support_plate_width_mm": 120.0,
   "support_plate_thickness_mm": 20.0,
   "press_column_pitch_mm": 72.0,
   "press_column_height_mm": 491.0,
@@ -111,5 +111,6 @@
   "washer_bore_diameter_mm": 18.0,
   "washer_lower_thickness_mm": 6.0,
   "washer_upper_thickness_mm": 4.0,
-  "ring_web_width_mm": 33.5
+  "ring_web_width_mm": 33.5,
+  "ring_gusset_thickness_mm": 4.0
 }

@@ -113,14 +113,18 @@ def test_vtk_mechanical_palette_keeps_scale_drums_readable_in_both_themes():
     assert light["detector_zero_pointer"] != light["detector_zero"]
 
 
-def test_mechanical_table_web_washers_and_press_columns_follow_the_rigid_body():
+def test_mechanical_table_ring_mount_gussets_washers_and_columns_follow_rigid_body():
     geometry = InstrumentGeometry()
     scene = build_instrument_scene_data(geometry, "light")
 
     assert len(scene.solids["support_base_plate"]) == 10
     assert len(scene.solids["support_upper_plate"]) == 6
-    assert len(scene.solids["support_ring_web"]) == 12
-    assert len(scene.solids["support_bracket"]) == 0
+    # The former web/flange is gone. The ring is now an arch plus a notched
+    # rectangular lower mounting body, and the two photographed gussets are
+    # separate five-face triangular plates.
+    assert len(scene.solids["ring_face"]) > 400
+    assert len(scene.solids["support_ring_web"]) == 0
+    assert len(scene.solids["support_bracket"]) == 10
     assert len(scene.solids["press_column"]) == 4 * (32 * 3)
     column_points = np.concatenate(scene.solids["press_column"], axis=0)
     assert np.isclose(float(column_points[:, 2].min()), -40.0)
@@ -129,9 +133,9 @@ def test_mechanical_table_web_washers_and_press_columns_follow_the_rigid_body():
     assert len(scene.solids["sample_carrier_washer_lower"]) == 96 * 4
     assert len(scene.solids["sample_carrier_washer_upper"]) == 96 * 3
     assert len(scene.lines["support_plate_edges"]) == 4
-    assert len(scene.lines["support_bracket_edges"]) == 0
+    assert len(scene.lines["support_bracket_edges"]) == 2
     for key in (
-        "support_base_plate", "support_upper_plate", "support_ring_web",
+        "ring_face", "support_base_plate", "support_upper_plate", "support_bracket",
         "press_column", "sample_carrier_washer_lower", "sample_carrier_washer_upper",
     ):
         assert _finite_polygons(scene.solids[key])
@@ -144,6 +148,20 @@ def test_mechanical_table_web_washers_and_press_columns_follow_the_rigid_body():
     assert np.allclose(base_top[:, 2], -20.0)
     assert np.allclose(table_bottom[:, 2], -20.0)
     assert np.allclose(table_top[:, 2], -10.0)
+
+    # The lower platform is 107.5 x 120 mm and the ring mounting body begins
+    # at its top face. The inner lower semicircle is a cut-out, not a solid
+    # bridge: the bottom of the bore remains open at y=0, z=4 mm.
+    lower_platform_points = np.concatenate(scene.solids["support_base_plate"], axis=0)
+    assert np.isclose(float(np.ptp(lower_platform_points[:, 0])), 107.5)
+    assert np.isclose(float(np.ptp(lower_platform_points[:, 1])), 120.0)
+    assert np.isclose(float(lower_platform_points[:, 2].min()), -40.0)
+    assert np.isclose(float(lower_platform_points[:, 2].max()), -20.0)
+    ring_points = np.concatenate(scene.solids["ring_face"], axis=0)
+    assert np.isclose(float(ring_points[:, 2].min()), -20.0)
+    assert np.isclose(float(ring_points[:, 2].max()), 120.0)
+    assert np.any(np.all(np.isclose(ring_points, np.asarray((50.25, 0.0, 4.0))), axis=1))
+
     lower_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_lower"])
     upper_washer_top_z = max(float(poly[:, 2].max()) for poly in scene.solids["sample_carrier_washer_upper"])
     assert np.isclose(lower_washer_top_z, -4.0)
@@ -207,7 +225,7 @@ def test_press_columns_are_controlled_by_the_json_geometry_switch_only():
     from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
     for key in ("sample_seat", "ring_center", "omega_axis_point", "psi_axis_point"):
         assert np.allclose(nominal_points(enabled)[key], nominal_points(disabled)[key])
-    for key in ("support_base_plate", "support_upper_plate", "support_ring_web"):
+    for key in ("ring_face", "support_base_plate", "support_upper_plate", "support_bracket"):
         assert len(scene_enabled.solids[key]) == len(scene_disabled.solids[key])
 
 

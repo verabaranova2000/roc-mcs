@@ -508,13 +508,13 @@ def test_vtk_scene_primitives_reuse_the_validated_domain_geometry():
     assert np.all(np.isfinite(scene_ring_points))
     assert scene.solids["support_upper_plate"]
     assert scene.solids["sample"]  # five faces: tabletop-contacting underside is omitted
-    assert len(scene.solids["ring_face"]) == 384
+    assert len(scene.solids["ring_face"]) > 400  # segmented arch plus the notched mounting body
     assert np.allclose(np.min(scene_table_points, axis=0), np.min(expected_table, axis=0))
     assert np.allclose(np.max(scene_table_points, axis=0), np.max(expected_table, axis=0))
     assert np.allclose(np.min(scene_sample_points, axis=0), np.min(expected_sample, axis=0))
     assert np.allclose(np.max(scene_sample_points, axis=0), np.max(expected_sample, axis=0))
-    # The solid ring uses a denser, closed 96-facet mesh than the 181-point
-    # line paths used for annotations; the tessellation error is sub-0.1 mm.
+    # The ring arch and notched lower mounting body use a segmented solid mesh;
+    # tessellation remains within 0.1 mm of the analytical annotation paths.
     assert np.max(np.abs(np.min(scene_ring_points, axis=0) - np.min(expected_ring, axis=0))) < 0.1
     assert np.max(np.abs(np.max(scene_ring_points, axis=0) - np.max(expected_ring, axis=0))) < 0.1
     assert np.allclose(arm_endpoints(geometry)[0], state(geometry).sample_seat)

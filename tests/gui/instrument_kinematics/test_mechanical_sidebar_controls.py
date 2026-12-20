@@ -12,7 +12,7 @@ def _source() -> str:
     return WINDOW.read_text(encoding="utf-8")
 
 
-def test_sidebar_exposes_four_editable_washer_dimensions_in_table_and_support_group():
+def test_sidebar_exposes_editable_washer_dimensions_in_table_and_support_group():
     source = _source()
     tree = ast.parse(source)
     parameter_groups = next(
@@ -27,7 +27,12 @@ def test_sidebar_exposes_four_editable_washer_dimensions_in_table_and_support_gr
     table_group = group_source[table_start:next_group]
 
     for key in (
+        "support_plate_length_mm",
+        "support_plate_width_mm",
+        "support_plate_thickness_mm",
+        "ring_gusset_thickness_mm",
         "washer_lower_outer_diameter_mm",
+        "washer_bore_diameter_mm",
         "washer_lower_thickness_mm",
         "washer_upper_outer_diameter_mm",
         "washer_upper_thickness_mm",

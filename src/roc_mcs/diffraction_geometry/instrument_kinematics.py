@@ -44,7 +44,7 @@ class InstrumentGeometry:
     # omega housing and detector-scale reference envelope.
     omega_stage_radius_mm: float = 130.0
     omega_stage_height_mm: float = 42.0
-    omega_stage_top_clearance_mm: float = 16.5
+    omega_stage_top_clearance_mm: float = 20.5
 
     # Motor pose.
     omega_deg: float = 0.0
@@ -237,8 +237,11 @@ class InstrumentGeometry:
     # Source-grounded mechanical reconstruction (all lengths in mm).  These
     # fields are appended to preserve the positional API of older callers.
     table_length_mm: float = 100.0
-    support_plate_length_mm: float = 100.0
-    support_plate_width_mm: float = 100.0
+    # The lower red platform is longer than the upper sample table. The
+    # 107.5 mm callout is assigned to its longitudinal dimension; its
+    # transverse width follows the Ø120 receiving-ring mounting envelope.
+    support_plate_length_mm: float = 107.5
+    support_plate_width_mm: float = 120.0
     support_plate_thickness_mm: float = 20.0
     press_column_pitch_mm: float = 72.0
     # Full visible tie-column span is reconstructed from the vertical chain in
@@ -258,10 +261,13 @@ class InstrumentGeometry:
     washer_bore_diameter_mm: float = 18.0
     washer_lower_thickness_mm: float = 6.0
     washer_upper_thickness_mm: float = 4.0
-    # Width of the single rectangular ring-to-platform web across the ring
-    # plane. It is a visual reconstruction estimate, independent of the
-    # 33.5 mm ring axial thickness dimension.
+    # Legacy key retained for old project files. The former rectangular web
+    # is no longer rendered; the ring now has a rectangular lower mounting
+    # body and two side gussets.
     ring_web_width_mm: float = 33.5
+    # Gusset plate thickness is not dimensioned in the supplied assembly
+    # drawing; 4 mm is an editable visual reconstruction estimate.
+    ring_gusset_thickness_mm: float = 4.0
 
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
@@ -389,7 +395,7 @@ class InstrumentGeometry:
             "press_column_pitch_mm", "press_column_height_mm", "press_column_diameter_mm",
             "washer_lower_outer_diameter_mm", "washer_upper_outer_diameter_mm",
             "washer_bore_diameter_mm", "washer_lower_thickness_mm", "washer_upper_thickness_mm",
-            "ring_web_width_mm",
+            "ring_web_width_mm", "ring_gusset_thickness_mm",
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
@@ -845,27 +851,70 @@ def transverse_stage_axis(g: InstrumentGeometry) -> tuple[np.ndarray, np.ndarray
 
 
 def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
-    """Outer/inner loops on both ring faces and four axial edge connectors."""
+    """Physical ring outlines: upper arch, rectangular lower mount and bore.
+
+    The analytical ψ axis remains at the centre of the original Ø120 ring.
+    Only the rendered lower outline changes: the lower half is a rectangular
+    mounting body whose upper edge follows the lower semicircle of the bore.
+    """
     q = nominal_points(g)
     u = q["psi_axis_direction"]
     v = q["table_width_axis"]
-    theta = np.linspace(0.0, 2.0 * math.pi, samples)
+    n = q["table_normal"]
+    seat = q["sample_seat"]
+    centre = q["ring_center"]
+    ring_x = float(np.dot(centre - seat, u))
+    outer = float(g.ring_radius_mm)
+    inner = outer - float(g.ring_radial_width_mm)
+    centre_z = float(np.dot(centre - seat, n))
+    base_z = -(
+        float(g.washer_lower_thickness_mm) + float(g.washer_upper_thickness_mm)
+        + float(g.table_thickness_mm)
+    )
+    theta = np.linspace(0.0, math.pi, max(17, int(samples)))
     paths: list[np.ndarray] = []
-    for axial in (-0.5 * g.ring_axial_thickness_mm, 0.5 * g.ring_axial_thickness_mm):
-        face_center = q["ring_center"] + axial * u
-        for radius in (g.ring_radius_mm, g.ring_radius_mm - g.ring_radial_width_mm):
-            path = face_center + (
-                radius * np.cos(theta)[:, None] * _Z[None, :]
-                + radius * np.sin(theta)[:, None] * v[None, :]
-            )
-            paths.append(path)
-    for angle in (0.0, 90.0, 180.0, 270.0):
-        t = math.radians(angle)
-        radial = g.ring_radius_mm * (math.cos(t) * _Z + math.sin(t) * v)
-        paths.append(np.vstack((
-            q["ring_center"] - 0.5 * g.ring_axial_thickness_mm * u + radial,
-            q["ring_center"] + 0.5 * g.ring_axial_thickness_mm * u + radial,
-        )))
+    half_t = 0.5 * float(g.ring_axial_thickness_mm)
+    for axial in (-half_t, half_t):
+        face_origin = seat + (ring_x + axial) * u
+        # Exterior silhouette: semicircular crown, straight lower sides and
+        # the flat foot that is embedded in the lower support platform.
+        outer_arc = face_origin + (
+            outer * np.cos(theta)[:, None] * v[None, :]
+            + (centre_z + outer * np.sin(theta))[:, None] * n[None, :]
+        )
+        outer_profile = np.vstack((
+            outer_arc,
+            face_origin + (-outer * v + base_z * n),
+            face_origin + (+outer * v + base_z * n),
+            outer_arc[0],
+        ))
+        paths.append(outer_profile)
+        # The bore remains circular: its lower semicircle is the cut-out in
+        # the rectangular mounting body, not a solid plug.
+        bore_angles = np.linspace(0.0, 2.0 * math.pi, max(33, int(samples)))
+        bore = face_origin + (
+            inner * np.cos(bore_angles)[:, None] * v[None, :]
+            + (centre_z + inner * np.sin(bore_angles))[:, None] * n[None, :]
+        )
+        paths.append(bore)
+
+    # Axial silhouette connectors at the crown, both spring-line corners and
+    # both bottom corners. Keep the four inner cardinal connectors as visual
+    # witness edges of the circular cut-out.
+    for y_value, z_value in (
+        (0.0, centre_z + outer),
+        (-outer, centre_z), (+outer, centre_z),
+        (-outer, base_z), (+outer, base_z),
+    ):
+        point = seat + ring_x * u + y_value * v + z_value * n
+        paths.append(np.vstack((point - half_t * u, point + half_t * u)))
+    for y_value, z_value in (
+        (0.0, centre_z + inner),
+        (-inner, centre_z), (+inner, centre_z),
+        (0.0, centre_z - inner),
+    ):
+        point = seat + ring_x * u + y_value * v + z_value * n
+        paths.append(np.vstack((point - half_t * u, point + half_t * u)))
     return paths
 
 

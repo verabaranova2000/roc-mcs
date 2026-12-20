@@ -369,6 +369,7 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "press_column_diameter_mm", "show_press_columns", "washer_lower_outer_diameter_mm",
         "washer_upper_outer_diameter_mm", "washer_bore_diameter_mm",
         "washer_lower_thickness_mm", "washer_upper_thickness_mm", "ring_web_width_mm",
+        "ring_gusset_thickness_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
