@@ -19,6 +19,8 @@ from roc_mcs.gui.instrument_kinematics.scan_session import (
     as_geometry_dict,
     capture_detector_snapshot,
     rasterise_detector_footprint,
+    projected_occluder_shadow_mask,
+    orient_detector_mask_for_beam_side_view,
 )
 
 
@@ -65,6 +67,54 @@ def test_detector_mask_clips_to_active_matrix_and_shadow_has_precedence():
     assert np.all(np.isin(image, (0, 1, 2)))
 
 
+
+def test_projected_occluder_silhouette_produces_a_straight_pixel_limited_boundary():
+    detector_center = np.asarray((10.0, 0.0, 0.0))
+    detector_tangent = np.asarray((0.0, 1.0, 0.0))
+    detector_radial = np.asarray((1.0, 0.0, 0.0))
+    source = np.asarray((
+        (0.0, -2.0, -2.0), (0.0, 2.0, -2.0),
+        (0.0, 2.0, 2.0), (0.0, -2.0, 2.0),
+    ))
+    active = np.asarray((
+        (10.0, -2.0, -2.0), (10.0, 2.0, -2.0),
+        (10.0, 2.0, 2.0), (10.0, -2.0, 2.0),
+    ))
+    blocker = np.asarray((
+        (5.0, -1.0, -2.0), (5.0, 1.0, -2.0),
+        (5.0, 1.0, 2.0), (5.0, -1.0, 2.0),
+    ))
+    beam_mask = rasterise_detector_footprint(
+        (active,), (), detector_center_lab_mm=detector_center,
+        detector_tangent_lab=detector_tangent, matrix_size_mm=8.0, pixel_count=40,
+    ) > 0
+    shadow_mask, projected_count = projected_occluder_shadow_mask(
+        source, (1.0, 0.0, 0.0), (blocker,),
+        detector_center_lab_mm=detector_center,
+        detector_radial_lab=detector_radial,
+        detector_tangent_lab=detector_tangent,
+        matrix_size_mm=8.0, pixel_count=40,
+    )
+    shadow_mask &= beam_mask
+    assert projected_count == 2
+    # A planar blocker normal to the beam produces a perfectly straight,
+    # constant-width detector shadow; no coarse triangular ray-cell noise.
+    middle_rows = np.flatnonzero(beam_mask.any(axis=1))
+    row_counts = np.count_nonzero(shadow_mask[middle_rows], axis=1)
+    assert len(set(row_counts.tolist())) == 1
+    assert row_counts[0] == 10
+    assert np.count_nonzero(shadow_mask) == 200
+    assert np.count_nonzero(beam_mask & ~shadow_mask) == 200
+
+
+def test_beam_side_presentation_mirrors_columns_without_mutating_physical_mask():
+    image = np.asarray(((1, 0, 2), (0, 2, 1)), dtype=np.uint8)
+    original = image.copy()
+    displayed = orient_detector_mask_for_beam_side_view(image)
+    np.testing.assert_array_equal(displayed, np.fliplr(original))
+    np.testing.assert_array_equal(image, original)
+
+
 def _snapshot(sequence: int = 1, *, z: float = 145.0) -> DetectorScanSnapshot:
     geometry = InstrumentGeometry(
         detector_enabled=True, detector_distance_mm=200.0,
@@ -104,6 +154,9 @@ def test_snapshot_contains_full_validatable_geometry_and_physical_detector_metad
     assert snapshot.visible_pixel_count == 400
     assert snapshot.shadow_pixel_count == 300
     assert snapshot.configuration["detector_enabled"] is True
+    assert snapshot.metadata["detector_view_orientation"] == (
+        "mirror_columns_viewed_from_incident_beam_side"
+    )
     assert len(snapshot.configuration) >= 70
 
 
@@ -168,6 +221,11 @@ def test_duplicate_sequence_from_import_is_resequenced_without_losing_configurat
     assert session.next_sequence == 3
 
 
+def test_session_snapshots_are_always_returned_in_sequence_order():
+    session = ScanSession((_snapshot(4), _snapshot(2), _snapshot(6), _snapshot(1), _snapshot(3)))
+    assert [item.sequence for item in session.snapshots] == [1, 2, 3, 4, 6]
+
+
 def test_detector_height_alignment_uses_absolute_active_matrix_centre_z():
     lower = _snapshot(1, z=145.0)
     upper = _snapshot(2, z=147.75)
@@ -230,37 +288,50 @@ def test_export_replaces_target_only_after_archive_is_complete(tmp_path: Path, m
     assert list(tmp_path.glob(".existing.rscans.*.tmp")) == []
 
 
-def test_capture_uses_exact_3d_scene_detector_polygons_for_visible_and_shadow_masks(monkeypatch):
+def test_capture_uses_projected_scene_solids_for_exact_detector_shadow_mask(monkeypatch):
     geometry = InstrumentGeometry(detector_enabled=True, diffraction_enabled=True)
     detector = detector_assembly_geometry(geometry)
-    center = detector.active_center
-    tangent = detector.tangent
-    vertical = np.asarray((0.0, 0.0, 1.0))
+    center = np.asarray(detector.active_center, dtype=float)
+    tangent = np.asarray(detector.tangent, dtype=float)
+    radial = np.asarray(detector.radial, dtype=float)
+    outgoing = radial.copy()
+    source_center = center - 100.0 * outgoing
 
-    def rectangle(u0, u1, v0, v1):
+    def rectangle(origin, u0, u1, v0, v1):
+        up = np.asarray((0.0, 0.0, 1.0))
         return np.asarray((
-            center + u0*tangent + v0*vertical,
-            center + u1*tangent + v0*vertical,
-            center + u1*tangent + v1*vertical,
-            center + u0*tangent + v1*vertical,
+            origin + u0*tangent + v0*up,
+            origin + u1*tangent + v0*up,
+            origin + u1*tangent + v1*up,
+            origin + u0*tangent + v1*up,
         ), dtype=float)
 
+    source = rectangle(source_center, -2.0, 2.0, -2.0, 2.0)
+    active = rectangle(center, -2.0, 2.0, -2.0, 2.0)
+    blocker = rectangle(center - 50.0*outgoing, -1.0, 1.0, -2.0, 2.0)
     beam = SimpleNamespace(
-        detector_visible_polygons_lab_mm=(rectangle(-4.0, 0.0, -3.0, 3.0),),
-        detector_shadow_polygons_lab_mm=(rectangle(0.0, 4.0, -3.0, 3.0),),
+        detector_active_intersection_lab_mm=active,
+        outgoing_source_polygon_lab_mm=source,
+        outgoing_direction_lab=outgoing,
         shadowed_ray_fraction=0.25,
         note="Контрольный тест: часть огибающей перекрыта.",
     )
-    from roc_mcs.gui.instrument_kinematics import vtk_scene
-    monkeypatch.setattr(
-        vtk_scene, "build_instrument_scene_data",
-        lambda _geometry, theme="light": SimpleNamespace(diffracted_beam=beam),
+    scene_data = SimpleNamespace(
+        diffracted_beam=beam,
+        solids={"ring_face": (blocker,)},
     )
+    from roc_mcs.gui.instrument_kinematics import vtk_scene
+    monkeypatch.setattr(vtk_scene, "build_instrument_scene_data",
+                        lambda _geometry, theme="light": scene_data)
 
     snapshot = capture_detector_snapshot(geometry, sequence=1)
     assert snapshot.visible_pixel_count > 0
     assert snapshot.shadow_pixel_count > 0
-    assert snapshot.metadata["shadowed_ray_fraction"] == pytest.approx(0.25)
+    assert snapshot.metadata["shadowed_ray_fraction"] == pytest.approx(
+        snapshot.metadata["shadowed_pixel_fraction"]
+    )
+    assert snapshot.metadata["shadow_boundary_method"] == "projected_opaque_triangle_silhouette_v1"
+    assert snapshot.metadata["shadow_projected_triangle_count"] == 2
     assert snapshot.metadata["modelled_beam_available"] is True
-    assert snapshot.metadata["beam_note"] == beam.note
+    assert snapshot.metadata["beam_note"].startswith(beam.note)
     assert snapshot.metadata["detector_center_lab_mm"] == pytest.approx(center.tolist())

@@ -66,3 +66,24 @@ def test_all_scan_icons_are_packaged():
         icon = ICONS / name
         assert icon.is_file(), name
         assert "<svg" in icon.read_text(encoding="utf-8")
+
+
+
+def test_filmstrip_cards_append_left_to_right_without_stretch_or_reversal():
+    widgets = _source("scan_widgets.py")
+    assert "self.cards_layout.addWidget(card)" in widgets
+    assert "self.cards_layout.insertWidget(max(0, self.cards_layout.count()-1)" not in widgets
+    assert "self.cards_layout.addStretch(1)" not in widgets
+    assert "self.cards_layout.setAlignment(Qt.AlignmentFlag.AlignLeft" in widgets
+    assert "SCAN_FILMSTRIP_CARD_GAP_PX = 2" in widgets
+
+
+def test_scan_cards_fill_image_width_and_use_beam_side_orientation():
+    widgets = _source("scan_widgets.py")
+    session = (SRC / "scan_session.py").read_text(encoding="utf-8")
+    assert "SCAN_CARD_WIDTH_PX = 146" in widgets
+    assert "SCAN_CARD_PREVIEW_PX = 140" in widgets
+    assert "layout.setContentsMargins(2, 2, 2, 2)" in widgets
+    assert "orient_detector_mask_for_beam_side_view(snapshot.image)" in widgets
+    assert "np.fliplr(values)" in session
+    assert '"detector_view_orientation": "mirror_columns_viewed_from_incident_beam_side"' in session

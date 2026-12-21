@@ -6,6 +6,7 @@ import pytest
 from roc_mcs.diffraction_geometry.instrument_occlusion import (
     build_instrument_occluder_polygons,
     split_parallel_beam_by_occluders,
+    project_occluder_polygons_to_detector,
 )
 from roc_mcs.diffraction_geometry.instrument_kinematics import InstrumentGeometry
 
@@ -155,3 +156,36 @@ def test_actual_receiving_ring_face_blocks_parallel_ray_bundle():
     assert result["shadow_faces"]
     assert result["shadow_detector"]
     assert not result["visible_detector"]
+
+
+
+def test_projected_occluder_facets_are_clipped_to_source_detector_slab_and_projected_exactly():
+    source = _source_square()
+    blocker = np.asarray((
+        (5.0, -1.0, -2.0), (5.0, 1.0, -2.0),
+        (5.0, 1.0, 2.0), (5.0, -1.0, 2.0),
+    ), dtype=float)
+    projected = project_occluder_polygons_to_detector(
+        source, (1.0, 0.0, 0.0), (blocker,),
+        detector_center_lab_mm=(10.0, 0.0, 0.0),
+        detector_radial_lab=(1.0, 0.0, 0.0),
+    )
+    assert len(projected) == 2
+    assert all(np.allclose(poly[:, 0], 10.0, atol=1e-10) for poly in projected)
+
+    def area(poly):
+        u, v = poly[:, 1], poly[:, 2]
+        return 0.5 * abs(float(
+            np.dot(u, np.roll(v, -1)) - np.dot(v, np.roll(u, -1))
+        ))
+
+    # The two projected triangles exactly tile the 2 × 4 mm blocker silhouette.
+    assert sum(area(poly) for poly in projected) == pytest.approx(8.0, abs=1e-10)
+    # A surface behind the detector is clipped away and cannot cast a forward shadow.
+    behind = blocker.copy()
+    behind[:, 0] = 12.0
+    assert not project_occluder_polygons_to_detector(
+        source, (1.0, 0.0, 0.0), (behind,),
+        detector_center_lab_mm=(10.0, 0.0, 0.0),
+        detector_radial_lab=(1.0, 0.0, 0.0),
+    )

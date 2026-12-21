@@ -25,6 +25,7 @@ import zipfile
 import numpy as np
 
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
+from roc_mcs.diffraction_geometry.instrument_occlusion import project_occluder_polygons_to_detector
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry,
     LAB_COORDINATE_SYSTEM_ID,
@@ -152,6 +153,62 @@ def rasterise_detector_footprint(
     return image
 
 
+def orient_detector_mask_for_beam_side_view(image: np.ndarray) -> np.ndarray:
+    """Reflect columns for display while preserving the stored physical U axis.
+
+    Looking at the active detector face from the incident-beam side, the
+    laboratory/local-U convention is mirrored about the vertical image axis.
+    This is a presentation-only operation: callers must not mutate or replace
+    the immutable-by-convention source mask with the returned view.
+    """
+    values = np.asarray(image)
+    if values.ndim != 2:
+        raise ValueError("Маска детектора должна быть двумерной.")
+    return np.fliplr(values)
+
+
+def projected_occluder_shadow_mask(
+    source_polygon_lab_mm: np.ndarray,
+    outgoing_direction_lab: Iterable[float],
+    occluder_polygons_lab_mm: Iterable[np.ndarray],
+    *,
+    detector_center_lab_mm: Iterable[float],
+    detector_radial_lab: Iterable[float],
+    detector_tangent_lab: Iterable[float],
+    matrix_size_mm: float,
+    pixel_count: int = DETECTOR_PIXEL_COUNT,
+) -> tuple[np.ndarray, int]:
+    """Rasterise domain-level projected occluder silhouettes onto detector pixels.
+
+    Geometry and finite source-to-detector clipping live in
+    ``diffraction_geometry.instrument_occlusion``.  This GUI/session adapter
+    performs only the final detector-local pixel classification.
+    """
+    center = np.asarray(tuple(detector_center_lab_mm), dtype=np.float64)
+    radial = np.asarray(tuple(detector_radial_lab), dtype=np.float64)
+    tangent = np.asarray(tuple(detector_tangent_lab), dtype=np.float64)
+    size = int(pixel_count)
+    if size < 8 or size > 4096:
+        raise ValueError("Недопустимое разрешение матрицы детектора.")
+    shadow = np.zeros((size, size), dtype=bool)
+    polygons = project_occluder_polygons_to_detector(
+        source_polygon_lab_mm,
+        outgoing_direction_lab,
+        occluder_polygons_lab_mm,
+        detector_center_lab_mm=center,
+        detector_radial_lab=radial,
+    )
+    for polygon in polygons:
+        shadow |= _polygon_mask(
+            polygon,
+            detector_center_lab_mm=center,
+            detector_tangent_lab=tangent,
+            matrix_size_mm=matrix_size_mm,
+            pixel_count=size,
+        )
+    return shadow, len(polygons)
+
+
 @dataclass(slots=True)
 class DetectorScanSnapshot:
     """One reproducible, in-memory detector state."""
@@ -192,6 +249,10 @@ class DetectorScanSnapshot:
             raise ValueError("Метаданные снимка должны быть словарём.")
         self.configuration = _json_copy(self.configuration)
         self.metadata = _json_copy(self.metadata)
+        self.metadata.setdefault(
+            "detector_view_orientation",
+            "mirror_columns_viewed_from_incident_beam_side",
+        )
         # A scan is meaningful only in the same explicitly named LAB datum as
         # the live application. Never silently migrate an old/ambiguous datum
         # during import: that could make Z-alignment and restore scientifically wrong.
@@ -378,31 +439,52 @@ def capture_detector_snapshot(
     sequence: int,
     label: str | None = None,
 ) -> DetectorScanSnapshot:
-    """Capture the same geometrical detector footprints used by the 3D view."""
-    from .vtk_scene import build_instrument_scene_data
+    """Capture a detector footprint from exact projected opaque-mesh silhouettes."""
+    from .vtk_scene import OCCLUDER_MATERIAL_NAMES, build_instrument_scene_data
 
     geometry.validate()
     if not bool(geometry.detector_enabled):
         raise ScanCaptureError("Детектор выключен в текущей конфигурации.")
 
     detector = detector_assembly_geometry(geometry)
-    # This geometry-only builder is the source used by the live 3D panel. It
-    # returns the exact opaque solid faces and the resulting clipped detector
-    # polygons, including support parts not represented by the simplified
-    # analytic occluder fallback used by 2D plotting. Reuse its result verbatim.
+    # Use the same render-scene solids and diffraction solution as the live 3D
+    # view, but rasterise occlusion from projected CAD triangles rather than
+    # copying its coarse triangular ray-lattice approximation.
     scene_data = build_instrument_scene_data(geometry, theme="dark")
     diffracted = scene_data.diffracted_beam
+    image = np.zeros((DETECTOR_PIXEL_COUNT, DETECTOR_PIXEL_COUNT), dtype=np.uint8)
+    projected_occluder_count = 0
 
-    visible_polygons = () if diffracted is None else diffracted.detector_visible_polygons_lab_mm
-    shadow_polygons = () if diffracted is None else diffracted.detector_shadow_polygons_lab_mm
-    image = rasterise_detector_footprint(
-        visible_polygons,
-        shadow_polygons,
-        detector_center_lab_mm=detector.active_center,
-        detector_tangent_lab=detector.tangent,
-        matrix_size_mm=float(geometry.detector_matrix_size_mm),
-        pixel_count=DETECTOR_PIXEL_COUNT,
-    )
+    if diffracted is not None:
+        full_footprint = np.asarray(
+            diffracted.detector_active_intersection_lab_mm, dtype=np.float64,
+        )
+        if full_footprint.ndim == 2 and full_footprint.shape[1:] == (3,) and len(full_footprint) >= 3:
+            beam_mask = rasterise_detector_footprint(
+                (full_footprint,), (),
+                detector_center_lab_mm=detector.active_center,
+                detector_tangent_lab=detector.tangent,
+                matrix_size_mm=float(geometry.detector_matrix_size_mm),
+                pixel_count=DETECTOR_PIXEL_COUNT,
+            ) > 0
+            occluder_polygons = tuple(
+                polygon
+                for material in OCCLUDER_MATERIAL_NAMES
+                for polygon in scene_data.solids.get(material, ())
+            )
+            shadow_mask, projected_occluder_count = projected_occluder_shadow_mask(
+                diffracted.outgoing_source_polygon_lab_mm,
+                diffracted.outgoing_direction_lab,
+                occluder_polygons,
+                detector_center_lab_mm=detector.active_center,
+                detector_radial_lab=detector.radial,
+                detector_tangent_lab=detector.tangent,
+                matrix_size_mm=float(geometry.detector_matrix_size_mm),
+                pixel_count=DETECTOR_PIXEL_COUNT,
+            )
+            shadow_mask &= beam_mask
+            image[beam_mask] = 1
+            image[shadow_mask] = 2
 
     pitch = float(geometry.detector_matrix_size_mm) / DETECTOR_PIXEL_COUNT
     sample_center = np.asarray(state(geometry).sample_center, dtype=float)
@@ -411,6 +493,23 @@ def capture_detector_snapshot(
         else "Дифрагированный след не рассчитан для текущей конфигурации "
              "(дифракция выключена или расчёт для текущей позы недоступен)."
     )
+    shadowed_pixel_fraction = float(
+        np.count_nonzero(image == 2) / max(1, np.count_nonzero(image > 0))
+    )
+    if diffracted is not None and projected_occluder_count:
+        # The domain beam note may contain the older coarse-ray percentage.
+        # Remove only that appended estimate so the snapshot never reports a
+        # stale fraction next to the exact raster mask.
+        stale_estimate = " Препятствия установки перекрывают около "
+        if stale_estimate in note:
+            note = note.split(stale_estimate, 1)[0].rstrip()
+        note += (
+            f" Для снимка граница затенения получена прямой проекцией "
+            f"треугольных граней непрозрачных деталей на матрицу; по пиксельной "
+            f"маске перекрыто {100.0 * shadowed_pixel_fraction:.2f}% площади "
+            f"геометрического пятна. Классификация выполняется в центрах "
+            f"пикселей; остаточная дискретность не превышает одного пикселя."
+        )
     metadata = {
         "coordinate_system_id": LAB_COORDINATE_SYSTEM_ID,
         "coordinate_system_description": "LAB: top surface of omega graduated cylinder is Z=0; +Z upward; +X incident-beam direction.",
@@ -433,14 +532,16 @@ def capture_detector_snapshot(
         "incident_beam_height_above_omega_surface_mm": float(
             geometry.incident_beam_height_above_omega_surface_mm
         ),
-        "shadowed_ray_fraction": float(
-            diffracted.shadowed_ray_fraction if diffracted is not None else 0.0
-        ),
+        # This fraction agrees with the exact pixel footprint stored below.
+        # It is an area fraction on a uniform detector grid, not a sampled-ray
+        # count and not a photon-intensity fraction.
+        "shadowed_ray_fraction": shadowed_pixel_fraction,
         "visible_pixel_count": int(np.count_nonzero(image == 1)),
         "shadow_pixel_count": int(np.count_nonzero(image == 2)),
-        "shadowed_pixel_fraction": float(
-            np.count_nonzero(image == 2) / max(1, np.count_nonzero(image > 0))
-        ),
+        "shadowed_pixel_fraction": shadowed_pixel_fraction,
+        "shadow_boundary_method": "projected_opaque_triangle_silhouette_v1",
+        "shadow_projected_triangle_count": int(projected_occluder_count),
+        "detector_view_orientation": "mirror_columns_viewed_from_incident_beam_side",
         "beam_note": note,
         "signal_kind": "geometrical_footprint_not_measured_intensity",
         "modelled_beam_available": bool(diffracted is not None),

@@ -212,6 +212,135 @@ def build_instrument_occluder_polygons(geometry) -> tuple[np.ndarray, ...]:
     return tuple(np.asarray(poly, dtype=np.float64) for poly in result if len(poly) >= 3)
 
 
+def _clip_polygon_to_halfspace_3d(
+    polygon: np.ndarray,
+    normal: np.ndarray,
+    bound: float,
+    *,
+    keep_positive: bool,
+    tolerance: float = 1.0e-9,
+) -> np.ndarray:
+    """Clip a planar 3-D polygon by n·x >= bound or n·x <= bound."""
+    points = [np.asarray(point, dtype=np.float64) for point in np.asarray(polygon)]
+    if len(points) < 3:
+        return np.empty((0, 3), dtype=np.float64)
+    result: list[np.ndarray] = []
+    previous = points[-1]
+    previous_value = float(np.dot(previous, normal) - bound)
+    previous_inside = (previous_value >= -tolerance if keep_positive
+                       else previous_value <= tolerance)
+    for current in points:
+        current_value = float(np.dot(current, normal) - bound)
+        current_inside = (current_value >= -tolerance if keep_positive
+                          else current_value <= tolerance)
+        if current_inside != previous_inside:
+            denominator = previous_value - current_value
+            if abs(denominator) > 1.0e-15:
+                fraction = previous_value / denominator
+                result.append(previous + fraction * (current - previous))
+        if current_inside:
+            result.append(current)
+        previous, previous_value, previous_inside = current, current_value, current_inside
+
+    compact: list[np.ndarray] = []
+    for point in result:
+        if not compact or float(np.linalg.norm(point - compact[-1])) > 1.0e-9:
+            compact.append(point)
+    if len(compact) > 1 and float(np.linalg.norm(compact[0] - compact[-1])) <= 1.0e-9:
+        compact.pop()
+    return np.asarray(compact, dtype=np.float64) if len(compact) >= 3 else np.empty((0, 3), dtype=np.float64)
+
+
+def project_occluder_polygons_to_detector(
+    source_polygon_lab_mm: np.ndarray,
+    direction_lab: Iterable[float],
+    occluder_polygons_lab_mm: Iterable[np.ndarray],
+    *,
+    detector_center_lab_mm: Iterable[float],
+    detector_radial_lab: Iterable[float],
+) -> tuple[np.ndarray, ...]:
+    """Project opaque mesh facets onto a detector plane along a parallel beam.
+
+    Each face is triangulated, clipped to the finite slab bounded by the
+    outgoing source plane and detector plane, then projected parallel to the
+    beam direction.  The returned polygons are exact silhouettes of the
+    supplied planar mesh facets (up to floating-point tolerance).  Detector
+    bounds are intentionally not applied here; consumers may clip/rasterise
+    the polygons for their own active-area geometry.
+    """
+    source = np.asarray(source_polygon_lab_mm, dtype=np.float64)
+    if source.ndim != 2 or source.shape[1] != 3 or len(source) < 3:
+        return ()
+    direction = np.asarray(tuple(direction_lab), dtype=np.float64)
+    radial = np.asarray(tuple(detector_radial_lab), dtype=np.float64)
+    detector_center = np.asarray(tuple(detector_center_lab_mm), dtype=np.float64)
+    if (direction.shape != (3,) or radial.shape != (3,) or detector_center.shape != (3,)
+            or not np.isfinite(direction).all() or not np.isfinite(radial).all()
+            or not np.isfinite(detector_center).all()):
+        raise ValueError("Геометрия проекции препятствий содержит некорректные 3D-векторы.")
+    direction_norm = float(np.linalg.norm(direction))
+    radial_norm = float(np.linalg.norm(radial))
+    if direction_norm <= 1.0e-12 or radial_norm <= 1.0e-12:
+        raise ValueError("Направление пучка и нормаль детектора должны быть ненулевыми.")
+    direction = direction / direction_norm
+    radial = radial / radial_norm
+    denominator = float(np.dot(direction, radial))
+    if denominator <= 1.0e-10:
+        return ()
+
+    source_center = np.mean(source, axis=0)
+    source_plane_bound = float(np.dot(source_center, direction))
+    detector_plane_bound = float(np.dot(detector_center, radial))
+    projected: list[np.ndarray] = []
+
+    for face in (() if occluder_polygons_lab_mm is None else occluder_polygons_lab_mm):
+        points = np.asarray(face, dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 3:
+            continue
+        if not np.isfinite(points).all():
+            raise ValueError("Поверхность препятствия содержит нечисловые координаты.")
+        # Scene occluders are convex planar faces (triangles, quads and convex
+        # polygon caps); the fan is exact for these authored primitives.
+        for index in range(1, len(points) - 1):
+            triangle = points[[0, index, index + 1]]
+            if float(np.linalg.norm(np.cross(
+                triangle[1] - triangle[0], triangle[2] - triangle[0]
+            ))) <= 1.0e-12:
+                continue
+            clipped = _clip_polygon_to_halfspace_3d(
+                triangle, direction, source_plane_bound, keep_positive=True,
+            )
+            if len(clipped) < 3:
+                continue
+            clipped = _clip_polygon_to_halfspace_3d(
+                clipped, radial, detector_plane_bound, keep_positive=False,
+            )
+            if len(clipped) < 3:
+                continue
+
+            projected_points = []
+            valid = True
+            for point in clipped:
+                distance = float(np.dot(detector_center - point, radial) / denominator)
+                if distance < -1.0e-7:
+                    valid = False
+                    break
+                projected_points.append(point + max(0.0, distance) * direction)
+            if not valid or len(projected_points) < 3:
+                continue
+            polygon = np.asarray(projected_points, dtype=np.float64)
+            # Ignore edge-on facets: their projection has zero area and cannot
+            # occlude a finite detector area by themselves.
+            relative = polygon - polygon[0]
+            area_vector = np.zeros(3, dtype=np.float64)
+            for vertex_index in range(1, len(relative) - 1):
+                area_vector += np.cross(relative[vertex_index], relative[vertex_index + 1])
+            if float(np.linalg.norm(area_vector)) <= 1.0e-10:
+                continue
+            projected.append(polygon)
+    return tuple(projected)
+
+
 def _triangulate(polygons: Iterable[np.ndarray]) -> np.ndarray:
     triangles: list[np.ndarray] = []
     for polygon in polygons:

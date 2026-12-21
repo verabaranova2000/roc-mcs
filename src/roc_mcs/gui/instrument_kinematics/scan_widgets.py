@@ -18,7 +18,8 @@ from PyQt6.QtWidgets import (
 from roc_mcs.gui.components.icon_provider import svg_icon
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
-from .scan_session import DetectorScanSnapshot, ScanSession
+from .scan_session import (DetectorScanSnapshot, ScanSession,
+                           orient_detector_mask_for_beam_side_view)
 
 
 _COLOR_VISIBLE = QColor("#37c99a")
@@ -27,10 +28,11 @@ _COLOR_BACKGROUND = QColor("#101820")
 
 # Layout constants are kept together so the filmstrip can be tuned without
 # touching detector geometry or the session/serialization model.
-SCAN_CARD_WIDTH_PX = 174
-SCAN_CARD_PREVIEW_PX = 122
+SCAN_CARD_WIDTH_PX = 146
+SCAN_CARD_PREVIEW_PX = 140
+SCAN_FILMSTRIP_CARD_GAP_PX = 2
 SCAN_Z_ALIGN_DISPLAY_PX_PER_MM = 9.0
-SCAN_Z_ALIGN_MIN_COLUMN_SPACING_PX = 250
+SCAN_Z_ALIGN_MIN_COLUMN_SPACING_PX = 148
 
 
 def _timestamp_label(value: str) -> str:
@@ -42,11 +44,12 @@ def _timestamp_label(value: str) -> str:
 
 
 def scan_preview_pixmap(snapshot: DetectorScanSnapshot, *, size: int = 132) -> QPixmap:
-    """Colourise the categorical mask; it is not an intensity image."""
-    image = np.empty((*snapshot.image.shape, 3), dtype=np.uint8)
+    """Colourise the categorical mask using the beam-side viewing convention."""
+    detector_image = orient_detector_mask_for_beam_side_view(snapshot.image)
+    image = np.empty((*detector_image.shape, 3), dtype=np.uint8)
     image[:] = (16, 24, 32)
-    image[snapshot.image == 1] = (55, 201, 154)
-    image[snapshot.image == 2] = (231, 123, 84)
+    image[detector_image == 1] = (55, 201, 154)
+    image[detector_image == 2] = (231, 123, 84)
     qimage = QImage(
         image.data, image.shape[1], image.shape[0], int(image.strides[0]),
         QImage.Format.Format_RGB888,
@@ -68,18 +71,20 @@ class _ScanCard(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedWidth(SCAN_CARD_WIDTH_PX)
-        self.setMinimumHeight(174)
+        self.setMinimumHeight(188)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(3)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
         self.preview = QLabel(self)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setContentsMargins(0, 0, 0, 0)
+        self.preview.setFixedSize(SCAN_CARD_PREVIEW_PX, SCAN_CARD_PREVIEW_PX)
         self.preview.setPixmap(scan_preview_pixmap(snapshot, size=SCAN_CARD_PREVIEW_PX))
-        self.preview.setMinimumHeight(SCAN_CARD_PREVIEW_PX + 2)
         layout.addWidget(self.preview)
         self.title = QLabel(f"{snapshot.sequence:03d} · {snapshot.label}", self)
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title.setContentsMargins(0, 0, 0, 0)
         self.title.setWordWrap(True)
         self.title.setObjectName("instrumentScanCardTitle")
         layout.addWidget(self.title)
@@ -96,6 +101,7 @@ class _ScanCard(QFrame):
             "Двойной щелчок — восстановить полную конфигурацию."
         )
         self.details.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.details.setContentsMargins(0, 0, 0, 0)
         self.details.setObjectName("instrumentScanCardDetails")
         self.details.setWordWrap(True)
         layout.addWidget(self.details)
@@ -117,8 +123,8 @@ class _ScanCard(QFrame):
         self.setStyleSheet(
             f"QFrame#instrumentScanCard{{border:1px solid {border};border-radius:4px;"
             "background:palette(base);}}"
-            "QLabel#instrumentScanCardTitle{font-size:9px;font-weight:600;}"
-            "QLabel#instrumentScanCardDetails{font-size:8px;color:palette(mid); }"
+            "QLabel#instrumentScanCardTitle{font-size:8px;font-weight:600;}"
+            "QLabel#instrumentScanCardDetails{font-size:7px;color:palette(mid); }"
         )
 
 
@@ -157,7 +163,7 @@ class _ZAlignedView(QGraphicsView):
         image_size_mm = max(float(item.matrix_size_mm) for item in snapshots)
         tile_width = image_size_mm * display_px_per_mm
         tile_height = image_size_mm * display_px_per_mm
-        horizontal_step = max(SCAN_Z_ALIGN_MIN_COLUMN_SPACING_PX, tile_width + 92.0)
+        horizontal_step = max(SCAN_Z_ALIGN_MIN_COLUMN_SPACING_PX, tile_width + 14.0)
         z_values = [float(item.detector_z_mm) for item in snapshots]
         z_min = min(item.detector_z_min_mm for item in snapshots)
         z_max = max(item.detector_z_max_mm for item in snapshots)
@@ -501,9 +507,9 @@ class ScanFilmstripWidget(QWidget):
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.cards_host = QWidget(self.scroll)
         self.cards_layout = QHBoxLayout(self.cards_host)
-        self.cards_layout.setContentsMargins(4, 3, 4, 3)
-        self.cards_layout.setSpacing(7)
-        self.cards_layout.addStretch(1)
+        self.cards_layout.setContentsMargins(2, 2, 2, 2)
+        self.cards_layout.setSpacing(SCAN_FILMSTRIP_CARD_GAP_PX)
+        self.cards_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.scroll.setWidget(self.cards_host)
         self.z_view = _ZAlignedView(self.stack)
         self.stack_layout.addWidget(self.scroll)
@@ -542,12 +548,16 @@ class ScanFilmstripWidget(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
-        for snapshot in snapshots:
+        # ScanSession.snapshots is sequence-sorted.  Append in that order:
+        # there is deliberately no stretch item in this layout.  Previously
+        # refresh() removed the initial stretch, while insertWidget(count-1)
+        # still assumed it existed; this kept the first scan at the far right.
+        for snapshot in sorted(snapshots, key=lambda item: item.sequence):
             card = _ScanCard(snapshot, self.cards_host)
             card.selected.connect(self._select_scan)
             card.restore_requested.connect(self.restore_configuration_requested.emit)
             card.set_selected(snapshot.scan_id == self._selected_scan_id)
-            self.cards_layout.insertWidget(max(0, self.cards_layout.count()-1), card)
+            self.cards_layout.addWidget(card)
         if self.z_align_button.isChecked():
             self.z_view.set_snapshots(snapshots, self._theme)
         self._update_session_tooltip()

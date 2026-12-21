@@ -15,6 +15,16 @@ from typing import Any
 import numpy as np
 
 
+# Solid groups participating in outgoing-beam occlusion.  Kept as a shared
+# contract so 3D rendering and detector-scan rasterisation use identical faces.
+OCCLUDER_MATERIAL_NAMES = (
+    "ring_face", "table", "support_base_plate", "support_upper_plate",
+    "press_column", "sample_carrier_disk", "sample_carrier_washer_lower",
+    "sample_carrier_washer_upper", "omega_housing", "omega_rotor",
+    "omega_flange", "omega_scale_band",
+)
+
+
 # The supplied installation photo shows a substantially taller fixed housing
 # than the schematic 42 mm model envelope. This display-only aspect ratio is
 # deliberately isolated from InstrumentGeometry and all calculation modules.
@@ -1045,14 +1055,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # Use the exact opaque surfaces assembled for this scene.  The shared
     # ray-clipping routine also serves the Matplotlib views, which build the
     # same parts from the domain geometry rather than VTK actors.
-    occluder_materials = (
-        "ring_face", "table", "support_base_plate", "support_upper_plate",
-        "press_column", "sample_carrier_disk", "sample_carrier_washer_lower",
-        "sample_carrier_washer_upper", "omega_housing", "omega_rotor",
-        "omega_flange", "omega_scale_band",
-    )
     occluder_polygons = tuple(
-        polygon for material in occluder_materials
+        polygon for material in OCCLUDER_MATERIAL_NAMES
         for polygon in solids.get(material, ())
     )
     diffracted_beam = _current_diffracted_beam(
