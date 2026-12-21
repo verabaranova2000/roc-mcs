@@ -22,10 +22,10 @@ from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 from .scan_session import (DetectorScanSnapshot, ScanSession,
                            orient_detector_mask_for_beam_side_view)
+from .beam_appearance_model import normalize_beam_appearance
+from .scan_palette import detector_mask_to_rgb
 
 
-_COLOR_VISIBLE = QColor("#37c99a")
-_COLOR_SHADOW = QColor("#e77b54")
 _COLOR_BACKGROUND = QColor("#101820")
 
 # Layout constants are kept together so the filmstrip can be tuned without
@@ -45,13 +45,17 @@ def _timestamp_label(value: str) -> str:
         return str(value)
 
 
-def scan_preview_pixmap(snapshot: DetectorScanSnapshot, *, size: int = 132) -> QPixmap:
-    """Colourise the categorical mask using the beam-side viewing convention."""
+def scan_mask_rgb(snapshot: DetectorScanSnapshot) -> np.ndarray:
+    """Return RGB pixels using the capture-time palette and beam-side view."""
     detector_image = orient_detector_mask_for_beam_side_view(snapshot.image)
-    image = np.empty((*detector_image.shape, 3), dtype=np.uint8)
-    image[:] = (16, 24, 32)
-    image[detector_image == 1] = (55, 201, 154)
-    image[detector_image == 2] = (231, 123, 84)
+    return detector_mask_to_rgb(
+        detector_image, snapshot.metadata.get("beam_appearance"),
+    )
+
+
+def scan_preview_pixmap(snapshot: DetectorScanSnapshot, *, size: int = 132) -> QPixmap:
+    """Colourise the categorical mask using its capture-time beam palette."""
+    image = scan_mask_rgb(snapshot)
     qimage = QImage(
         image.data, image.shape[1], image.shape[0], int(image.strides[0]),
         QImage.Format.Format_RGB888,
@@ -574,6 +578,7 @@ class ScanFilmstripWidget(QWidget):
             self._selected_scan_id if any(s.scan_id == self._selected_scan_id for s in snapshots)
             else (snapshots[-1].scan_id if snapshots else None)
         )
+        self._sync_legend_appearance(snapshots)
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
             widget = item.widget()
@@ -605,10 +610,44 @@ class ScanFilmstripWidget(QWidget):
 
     def _select_scan(self, scan_id: str) -> None:
         self._selected_scan_id = str(scan_id)
+        snapshots = self._session.snapshots if self._session is not None else ()
+        self._sync_legend_appearance(snapshots)
         for index in range(self.cards_layout.count()):
             card = self.cards_layout.itemAt(index).widget()
             if isinstance(card, _ScanCard):
                 card.set_selected(card.snapshot.scan_id == self._selected_scan_id)
+
+    def _sync_legend_appearance(self, snapshots=()) -> None:
+        """Keep the Scans legend bound to the selected snapshot's palette."""
+        selected = next(
+            (item for item in snapshots if item.scan_id == self._selected_scan_id),
+            snapshots[-1] if snapshots else None,
+        )
+        style = normalize_beam_appearance(
+            selected.metadata.get("beam_appearance") if selected is not None else None
+        )
+        visible_color = QColor(style["outgoing_color"])
+        shadow_hex = (
+            style["outgoing_color"] if style["shadow_mode"] == "same"
+            else style["shadow_color"]
+        )
+        shadow_color = QColor(shadow_hex)
+        for label, colour in (
+            (self.visible_legend, visible_color),
+            (self.shadow_legend, shadow_color),
+        ):
+            palette = label.palette()
+            palette.setColor(QPalette.ColorRole.WindowText, colour)
+            palette.setColor(QPalette.ColorRole.Text, colour)
+            label.setPalette(palette)
+        self.shadow_legend.setVisible(style["shadow_mode"] != "hidden")
+        self.visible_legend.setToolTip(
+            f"Геометрически открытая часть пятна · {style['outgoing_color']}"
+        )
+        self.shadow_legend.setToolTip(
+            f"Геометрически затенённая часть · {shadow_hex}"
+            if style["shadow_mode"] != "hidden" else "Затенённые пиксели скрыты настройкой оформления."
+        )
 
     def _set_display_mode(self, z_aligned: bool) -> None:
         self.scroll.setVisible(not bool(z_aligned))
@@ -681,8 +720,6 @@ class ScanFilmstripWidget(QWidget):
             (self.title_label, colors["text"]),
             (self.count_label, colors["muted"]),
             (self.empty_label, colors["muted"]),
-            (self.visible_legend, "#37A989"),
-            (self.shadow_legend, "#CF7653"),
         ):
             palette = label.palette()
             palette.setColor(QPalette.ColorRole.WindowText, QColor(colour))
@@ -702,5 +739,6 @@ class ScanFilmstripWidget(QWidget):
             ICON_DIR / "scan_z_align.svg", color=colors["text"], widget=self.z_align_button,
         ))
         self.z_view.setBackgroundBrush(QBrush(QColor(colors["base"])))
+        self._sync_legend_appearance(self._session.snapshots if self._session is not None else ())
         if self._session is not None:
             self.refresh()

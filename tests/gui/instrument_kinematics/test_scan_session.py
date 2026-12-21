@@ -12,6 +12,8 @@ import pytest
 from roc_mcs.diffraction_geometry.instrument_kinematics import InstrumentGeometry
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
 import roc_mcs.gui.instrument_kinematics.scan_session as scan_session_module
+from roc_mcs.gui.instrument_kinematics.scan_palette import detector_mask_to_rgb
+from roc_mcs.gui.instrument_kinematics.beam_appearance_model import normalize_beam_appearance
 from roc_mcs.gui.instrument_kinematics.scan_session import (
     DetectorScanSnapshot,
     SCAN_BUNDLE_FORMAT,
@@ -335,3 +337,35 @@ def test_capture_uses_projected_scene_solids_for_exact_detector_shadow_mask(monk
     assert snapshot.metadata["modelled_beam_available"] is True
     assert snapshot.metadata["beam_note"].startswith(beam.note)
     assert snapshot.metadata["detector_center_lab_mm"] == pytest.approx(center.tolist())
+
+
+
+def test_scan_preview_uses_the_palette_captured_with_each_snapshot():
+    snapshot = _snapshot()
+    snapshot.metadata["beam_appearance"] = normalize_beam_appearance({
+        "outgoing_color": "#2A91C8",
+        "shadow_mode": "distinct",
+        "shadow_color": "#D85A43",
+    })
+    rgb = detector_mask_to_rgb(
+        orient_detector_mask_for_beam_side_view(snapshot.image), snapshot.metadata["beam_appearance"]
+    )
+    # The beam-side presentation mirrors columns but preserves class labels.
+    assert np.any(np.all(rgb == (0x2A, 0x91, 0xC8), axis=2))
+    assert np.any(np.all(rgb == (0xD8, 0x5A, 0x43), axis=2))
+
+
+def test_scan_preview_honours_hidden_shadow_mode_without_changing_mask():
+    snapshot = _snapshot()
+    original_mask = snapshot.image.copy()
+    snapshot.metadata["beam_appearance"] = normalize_beam_appearance({
+        "outgoing_color": "#2A91C8",
+        "shadow_mode": "hidden",
+        "shadow_color": "#D85A43",
+    })
+    rgb = detector_mask_to_rgb(
+        orient_detector_mask_for_beam_side_view(snapshot.image), snapshot.metadata["beam_appearance"]
+    )
+    assert np.any(np.all(rgb == (0x2A, 0x91, 0xC8), axis=2))
+    assert not np.any(np.all(rgb == (0xD8, 0x5A, 0x43), axis=2))
+    np.testing.assert_array_equal(snapshot.image, original_mask)

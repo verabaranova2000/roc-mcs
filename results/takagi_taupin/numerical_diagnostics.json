@@ -7,64 +7,84 @@
       "p_m": 1e-06,
       "q_m": 1e-06,
       "max_s0_m": 0.002,
-      "max_sh_m": 0.002
+      "max_sh_m": 0.002,
+      "max_valid_s0_m": 0.0007639999999999999,
+      "max_valid_sh_m": 0.0007639999999999999,
+      "valid_node_fraction": 0.073175556149961
     },
     "coupling": {
-      "abs_G_per_m2": 196163015217.93906,
-      "coupling_length_m": 2.2578310217582868e-06,
-      "cell_coupling_abs_G_p_q_over_4": 0.049040753804484756,
-      "p_over_coupling_length": 0.44290294108070566,
-      "q_over_coupling_length": 0.44290294108070566,
-      "near_axis_scale_s0_m": 2.5489004614070348e-09,
-      "near_axis_scale_sh_m": 2.5489004614070348e-09,
-      "p_over_near_axis_scale_s0": 392.32603043587807,
-      "q_over_near_axis_scale_sh": 392.32603043587807
+      "abs_G_per_m2": 196162924011.49213,
+      "coupling_length_m": 2.2578315466503435e-06,
+      "cell_coupling_abs_G_p_q_over_4": 0.049040731002873025,
+      "p_over_coupling_length": 0.4429028381163211,
+      "q_over_coupling_length": 0.4429028381163211,
+      "near_axis_scale_s0_m": 6.681262507273241e-09,
+      "near_axis_scale_sh_m": 6.681262507273241e-09,
+      "p_over_near_axis_scale_s0": 149.6723110207685,
+      "q_over_near_axis_scale_sh": 149.6723110207685,
+      "configured_near_axis_scale_s0_m": 2.548901646524741e-09,
+      "configured_near_axis_scale_sh_m": 2.548901646524741e-09,
+      "first_s0_row_max_valid_sh_m": 0.000763,
+      "first_sh_column_max_valid_s0_m": 0.000763
     },
     "deformation": {
-      "max_abs_W_per_m": 4.1211023926734924e-08,
-      "max_abs_p_W_over_2": 2.060551196336746e-14,
+      "max_abs_W_per_m": 4.327739588916302e-08,
+      "max_abs_p_W_over_2": 2.163869794458151e-14,
       "negligible_W_threshold": 1e-10,
       "treated_as_negligible_for_analytic_reference": true
     },
     "analytic_reference": {
       "available": true,
       "reason": "W is negligible; exact ideal-crystal Riemann function is J0(2*sqrt(G*s0*sh)).",
-      "dimensionless_W_max": 2.060551196336746e-14,
-      "max_abs_error": 1.295956814841364,
-      "rms_abs_error": 0.23583863518055287,
-      "relative_l2_error": 5.05892728022958,
+      "dimensionless_W_max": 2.163869794458151e-14,
+      "valid_node_count": 292995,
+      "max_abs_error": 1.2959568104511445,
+      "rms_abs_error": 0.30935979386107654,
+      "relative_l2_error": 3.4660025831303196,
+      "abs_error_percentiles_p50_p90_p95_p99": [
+        0.06025248489924423,
+        0.3126929380958963,
+        0.9615484610475954,
+        1.0930768369449937
+      ],
+      "fraction_nodes_error_gt_tolerance": 0.888687520264851,
+      "max_error_location": {
+        "i_s0": 63,
+        "j_sh": 1,
+        "s0_m": 6.3e-05,
+        "sh_m": 1e-06,
+        "numeric_re": -0.9958760575859844,
+        "numeric_im": 4.762830942542199e-16,
+        "reference": 0.3000807528651601
+      },
       "max_abs_numeric": 1.0,
       "max_abs_reference": 1.0,
       "tolerance_abs": 0.01,
       "passed": false
     },
     "warnings": [
-      "The first s0 cell is wider than the near-axis scale 1/(|G| max(sh)); characteristic-edge behaviour is unresolved.",
-      "The first sh cell is wider than the near-axis scale 1/(|G| max(s0)); characteristic-edge behaviour is unresolved.",
+      "The first s0 cell is wider than the near-axis scale computed from the valid FEM-backed first s0 row.",
+      "The first sh cell is wider than the near-axis scale computed from the valid FEM-backed first sh column.",
       "The numerical Riemann map fails the exact constant-coefficient J0 reference; do not interpret this run quantitatively."
     ]
   },
   "bragg_geometry": {
-    "status": "WARNING_INCONSISTENT",
-    "theta_from_beam_directions_rad": 0.32175055439664213,
-    "theta_config_rad": 0.2,
-    "theta_difference_rad": 0.12175055439664212,
+    "status": "PASS",
+    "theta_from_beam_directions_rad": 0.1981558759873195,
+    "theta_config_rad": 0.19815587598731998,
+    "theta_difference_rad": 4.718447854656915e-16,
     "expected_H_angular_per_m": [
-      53148352929.68468,
-      0.0,
-      -17716117643.22822
+      -2127655.2968751886,
+      -33234481353.094807,
+      -10574528354.687933
     ],
     "configured_H_angular_per_m": [
-      0.0,
-      0.0,
-      20000000000.0
+      3.3226395618472998e-06,
+      -33234481414.93951,
+      -10574528374.36565
     ],
-    "H_norm_ratio": 0.3569944300270688,
-    "abs_direction_cosine": 0.31622776601683783,
-    "warnings": [
-      "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
-      "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
-      "Configured H direction is not collinear (up to sign) with k*(s_h-s_0)."
-    ]
+    "H_norm_ratio": 1.0000000000000007,
+    "abs_direction_cosine": 0.9999999981391408,
+    "warnings": []
   }
 }

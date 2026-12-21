@@ -35,21 +35,7 @@
     ]
   },
   "visualization": {
-    "orientation_objects": [
-      {
-        "kind": "plane",
-        "indices": [
-          0,
-          1,
-          0
-        ],
-        "offset_mm": 0.0,
-        "id": "836e350ff0224b5a96a7cbfe6de181d4",
-        "color": "#e6a23c",
-        "opacity": 0.24,
-        "visible": true
-      }
-    ]
+    "orientation_objects": []
   },
   "material": {
     "model": "alpha_quartz_AIP2006_30C",

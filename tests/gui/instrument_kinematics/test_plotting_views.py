@@ -557,3 +557,35 @@ def test_vtk_scene_preserves_the_configured_silicon_optic_and_two_wavelength_bea
     for group in (*scene.solids.values(), *scene.translucent.values(), *scene.lines.values()):
         for primitive in group:
             assert np.all(np.isfinite(primitive))
+
+
+def test_detector_footprint_outline_survives_specimen_intersection(_xraylib_for_mono_plots):
+    """The detector section is terminal geometry, not a no-sample fallback."""
+    import numpy as np
+    from roc_mcs.gui.instrument_kinematics.plotting import (
+        _beam_envelope_for, _silicon_monochromator_trace,
+    )
+    from roc_mcs.gui.instrument_kinematics.vtk_scene import build_instrument_scene_data
+
+    geometry = InstrumentGeometry(
+        monochromator_enabled=True,
+        monochromator_hkl="400",
+        monochromator_roll_deg=12.0,
+        beam_envelope_enabled=True,
+        beam_input_width_mm=8.25,
+        beam_input_height_mm=14.08,
+        detector_enabled=True,
+    )
+    trace = _silicon_monochromator_trace(geometry)
+    envelope = _beam_envelope_for(geometry, trace)
+    assert envelope is not None
+    scene = build_instrument_scene_data(geometry)
+
+    for branch, material in zip(envelope.branches, ("beam", "kalpha2")):
+        assert branch.specimen_face_patches, "fixture must exercise the sample-intersection path"
+        expected_outline = np.vstack((branch.detector_polygon, branch.detector_polygon[0]))
+        assert any(
+            path.shape == expected_outline.shape
+            and np.allclose(path, expected_outline, rtol=0.0, atol=1e-8)
+            for path in scene.lines[material]
+        ), f"{material} detector footprint outline was omitted"

@@ -46,10 +46,17 @@ def test_navigation_titles_and_all_category_icons_are_calm_and_available():
     source = _source(WINDOW)
     tree = ast.parse(source)
     icons = ast.literal_eval(_assign(tree, "_SETTINGS_PAGE_ICONS"))
-    expected = {"kinematics", "incident_beam", "receiving_ring", "table", "omega_stage"}
+    expected = {
+        "kinematics", "incident_beam", "receiving_ring", "table", "omega_stage",
+        "xray_tube", "detector_hardware",
+    }
 
     assert set(icons) == expected
     assert all((ICON_DIR / filename).is_file() for filename in icons.values())
+    assert '"tube_takeoff_angle_deg"' in source
+    assert '"detector_scale_gap_mm"' in source
+    assert '"detector_scale_height_mm"' in source
+    assert '"detector_matrix_recess_mm"' in source
     groups = ast.literal_eval(_assign(tree, "PARAMETER_GROUPS"))
     titles = [item[0] for item in groups]
     assert not any(title.isupper() for title in titles)

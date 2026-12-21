@@ -4,11 +4,130 @@
     "riemann_npz": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_result.npz",
     "riemann_map": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_diagnostics.png",
     "numerical_diagnostics": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\numerical_diagnostics.json",
+    "instrument_geometry": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\instrument_geometry.json",
     "ideal_reference_comparison": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_vs_ideal_reference.png"
   },
   "numerical_status": "FAIL_ANALYTIC_REFERENCE",
-  "bragg_geometry_status": "WARNING_INCONSISTENT",
+  "bragg_geometry_status": "PASS",
   "configuration_provenance": "DEMONSTRATION_ONLY",
+  "geometry_source": {
+    "type": "instrument_kinematics",
+    "frame_convention": {
+      "vector_convention": "column vectors",
+      "body_to_crystal": "crystal_components = body_to_crystal @ body_components",
+      "crystal_to_lab": "lab_components = crystal_to_lab @ crystal_components",
+      "body_to_lab": "body_to_lab = crystal_to_lab @ body_to_crystal",
+      "crystal_to_body_transform": "body_components = body_to_crystal.T @ crystal_components"
+    },
+    "units": {
+      "beam_directions": "dimensionless unit vectors",
+      "H_angular_per_m": "rad/m (magnitude 2*pi/d)",
+      "wavelength": "angstrom",
+      "d_spacing": "angstrom",
+      "energy": "eV",
+      "theta_bragg": "radian and degree"
+    },
+    "instrument_kinematics_config": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\config\\instrument_kinematics_nominal.json",
+    "fem_metadata": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\model_metadata.json",
+    "orientation_source": "FEM model_metadata.json, cross-checked against Instrument Kinematics",
+    "orientation_max_abs_difference": 0.0,
+    "body_to_crystal": [
+      [
+        0.5000000000000001,
+        -0.2625802805237664,
+        0.8252585027008569
+      ],
+      [
+        0.8660254037844388,
+        0.15160079564428416,
+        -0.47646321868536723
+      ],
+      [
+        -9.526945947515e-17,
+        0.9529264373707345,
+        0.3032015912885681
+      ]
+    ],
+    "crystal_to_lab": [
+      [
+        0.49022164495463777,
+        0.8490887960314237,
+        0.1968018172473943
+      ],
+      [
+        -0.09840090862369713,
+        -0.17043537324718594,
+        0.9804432899092753
+      ],
+      [
+        0.8660254037844387,
+        -0.5000000000000001,
+        3.982955005657936e-17
+      ]
+    ],
+    "body_to_lab": [
+      [
+        0.9804432899092753,
+        0.18753765457764587,
+        0.059670624157891934
+      ],
+      [
+        -0.19680181724739437,
+        0.9342903312972878,
+        0.29727196566869113
+      ],
+      [
+        0.0,
+        -0.30320159128856805,
+        0.9529264373707343
+      ]
+    ],
+    "hkl": [
+      0,
+      0,
+      -3
+    ],
+    "wavelength_A": 0.7093187,
+    "energy_eV": 17479.33593646978,
+    "d_spacing_A": 1.8015666666666672,
+    "theta_bragg_rad": 0.19815587598731998,
+    "theta_bragg_deg": 11.35349537979117,
+    "detector_azimuth_deg": 180.0,
+    "diffraction_mode": "laue_transmission",
+    "direction_s0_crystal": [
+      0.49022164495463766,
+      0.8490887960314235,
+      0.19680181724739423
+    ],
+    "direction_sh_crystal": [
+      0.4902096352365135,
+      0.8490679945894478,
+      -0.19692144140529177
+    ],
+    "H_angular_per_m_crystal": [
+      0.0,
+      0.0,
+      -34876229802.83597
+    ],
+    "direction_s0_body": [
+      0.9804432899092754,
+      0.1875376545776459,
+      0.05967062415789195
+    ],
+    "direction_sh_body": [
+      0.980419270473027,
+      -0.1876516476002544,
+      -0.059706894392922906
+    ],
+    "H_angular_per_m_body": [
+      3.3226395618472998e-06,
+      -33234481414.93951,
+      -10574528374.36565
+    ],
+    "orientation_tolerance": 2e-08,
+    "energy_match_relative_tolerance": 1e-05,
+    "theta_match_tolerance_rad": 1e-07
+  },
   "scientific_assessment": {
     "kernel_numerical_and_geometry_checks_pass": false,
     "detector_topograph_available": false,
@@ -18,12 +137,9 @@
     "note": "Passing the built-in ideal-limit and geometry checks is necessary but not sufficient for experimental validation. Crystal susceptibilities, FEM field accuracy, source, detector and boundary conditions require independent validation."
   },
   "warnings": [
-    "The first s0 cell is wider than the near-axis scale 1/(|G| max(sh)); characteristic-edge behaviour is unresolved.",
-    "The first sh cell is wider than the near-axis scale 1/(|G| max(s0)); characteristic-edge behaviour is unresolved.",
+    "The first s0 cell is wider than the near-axis scale computed from the valid FEM-backed first s0 row.",
+    "The first sh cell is wider than the near-axis scale computed from the valid FEM-backed first sh column.",
     "The numerical Riemann map fails the exact constant-coefficient J0 reference; do not interpret this run quantitatively.",
-    "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
-    "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
-    "Configured H direction is not collinear (up to sign) with k*(s_h-s_0).",
     "Configuration is explicitly marked DEMONSTRATION_ONLY; its geometry/material values must not be used as experimental parameters.",
     "Point-source exit-surface reconstruction is disabled; only the Riemann kernel was calculated.",
     "No finite/extended-source integration, detector propagation or pixel response was calculated."

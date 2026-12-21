@@ -4,38 +4,6 @@
   "output_dir": "../../results/takagi_taupin",
   "displacement_array": "u",
   "geometry": {
-    "body_to_crystal": [
-      [
-        1.0,
-        0.0,
-        0.0
-      ],
-      [
-        0.0,
-        1.0,
-        0.0
-      ],
-      [
-        0.0,
-        0.0,
-        1.0
-      ]
-    ],
-    "direction_s0_crystal": [
-      0.0,
-      0.0,
-      1.0
-    ],
-    "direction_sh_crystal": [
-      0.6,
-      0.0,
-      0.8
-    ],
-    "H_angular_per_m_crystal": [
-      0.0,
-      0.0,
-      20000000000.0
-    ],
     "source_origin_body_m": [
       0.0,
       0.0,
@@ -52,7 +20,6 @@
       1e-05,
       0.0
     ],
-    "theta_bragg_rad": 0.2,
     "polarization": "sigma"
   },
   "grid": {
@@ -79,9 +46,18 @@
   "provenance": {
     "classification": "DEMONSTRATION_ONLY",
     "notes": [
-      "The example beam directions, H vector, theta_bragg_rad, chi_h and chi_minus_h are illustrative placeholders, not validated parameters for a specific quartz reflection.",
-      "body_to_crystal is the identity matrix and does not import the saved experimental instrument orientation.",
-      "The example run calculates the Riemann kernel only; it is not an extended-source detector topograph."
+      "Body-to-Crystal orientation is imported from FEM model_metadata.json and strictly cross-checked against the Instrument Kinematics configuration.",
+      "Incident/diffracted directions, reciprocal vector H, Bragg angle, d-spacing and photon energy are derived from the selected Instrument Kinematics reflection (hkl, wavelength and detector azimuth).",
+      "chi_h and chi_minus_h remain illustrative placeholders; this configuration is not yet a quantitatively validated alpha-quartz TT model.",
+      "The current run computes the Carvalho-Epelboin Riemann kernel only; it is not an extended-source detector topograph."
     ]
+  },
+  "geometry_source": {
+    "type": "instrument_kinematics",
+    "instrument_kinematics_config": "../instrument_kinematics_nominal.json",
+    "fem_metadata": "../../results/crystal_mechanics/model_metadata.json",
+    "orientation_tolerance": 2e-08,
+    "energy_match_relative_tolerance": 1e-05,
+    "theta_match_tolerance_rad": 1e-07
   }
 }

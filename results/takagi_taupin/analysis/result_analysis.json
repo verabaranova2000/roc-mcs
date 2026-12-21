@@ -10,54 +10,54 @@
       "q_m": 1e-06,
       "max_s0_m": 0.002,
       "max_sh_m": 0.002,
-      "max_valid_s0_m": 0.002,
-      "max_valid_sh_m": 0.00125,
-      "valid_node_fraction": 0.6251874062968515
+      "max_valid_s0_m": 0.0007639999999999999,
+      "max_valid_sh_m": 0.0007639999999999999,
+      "valid_node_fraction": 0.073175556149961
     },
     "coupling": {
-      "abs_G_per_m2": 196163015217.93906,
-      "coupling_length_m": 2.2578310217582868e-06,
-      "cell_coupling_abs_G_p_q_over_4": 0.049040753804484756,
-      "p_over_coupling_length": 0.44290294108070566,
-      "q_over_coupling_length": 0.44290294108070566,
-      "near_axis_scale_s0_m": 4.078240738251255e-09,
-      "near_axis_scale_sh_m": 2.5489004614070348e-09,
-      "p_over_near_axis_scale_s0": 245.2037690224238,
-      "q_over_near_axis_scale_sh": 392.32603043587807,
-      "configured_near_axis_scale_s0_m": 2.5489004614070348e-09,
-      "configured_near_axis_scale_sh_m": 2.5489004614070348e-09,
-      "first_s0_row_max_valid_sh_m": 0.00125,
-      "first_sh_column_max_valid_s0_m": 0.002
+      "abs_G_per_m2": 196162924011.49213,
+      "coupling_length_m": 2.2578315466503435e-06,
+      "cell_coupling_abs_G_p_q_over_4": 0.049040731002873025,
+      "p_over_coupling_length": 0.4429028381163211,
+      "q_over_coupling_length": 0.4429028381163211,
+      "near_axis_scale_s0_m": 6.681262507273241e-09,
+      "near_axis_scale_sh_m": 6.681262507273241e-09,
+      "p_over_near_axis_scale_s0": 149.6723110207685,
+      "q_over_near_axis_scale_sh": 149.6723110207685,
+      "configured_near_axis_scale_s0_m": 2.548901646524741e-09,
+      "configured_near_axis_scale_sh_m": 2.548901646524741e-09,
+      "first_s0_row_max_valid_sh_m": 0.000763,
+      "first_sh_column_max_valid_s0_m": 0.000763
     },
     "deformation": {
-      "max_abs_W_per_m": 4.1211023926734924e-08,
-      "max_abs_p_W_over_2": 2.060551196336746e-14,
+      "max_abs_W_per_m": 4.327739588916302e-08,
+      "max_abs_p_W_over_2": 2.163869794458151e-14,
       "negligible_W_threshold": 1e-10,
       "treated_as_negligible_for_analytic_reference": true
     },
     "analytic_reference": {
       "available": true,
       "reason": "W is negligible; exact ideal-crystal Riemann function is J0(2*sqrt(G*s0*sh)).",
-      "dimensionless_W_max": 2.060551196336746e-14,
-      "valid_node_count": 2503251,
-      "max_abs_error": 1.295956814841364,
-      "rms_abs_error": 0.23583863518055287,
-      "relative_l2_error": 5.05892728022958,
+      "dimensionless_W_max": 2.163869794458151e-14,
+      "valid_node_count": 292995,
+      "max_abs_error": 1.2959568104511445,
+      "rms_abs_error": 0.30935979386107654,
+      "relative_l2_error": 3.4660025831303196,
       "abs_error_percentiles_p50_p90_p95_p99": [
-        0.028804866777525685,
-        0.09555837897746358,
-        0.8964509482836391,
-        1.0503865877241059
+        0.06025248489924423,
+        0.3126929380958963,
+        0.9615484610475954,
+        1.0930768369449937
       ],
-      "fraction_nodes_error_gt_tolerance": 0.779369707632195,
+      "fraction_nodes_error_gt_tolerance": 0.888687520264851,
       "max_error_location": {
-        "i_s0": 1,
-        "j_sh": 63,
-        "s0_m": 1e-06,
-        "sh_m": 6.3e-05,
-        "numeric_re": -0.9958760694626285,
-        "numeric_im": -2.2892651145845084e-17,
-        "reference": 0.3000807453787355
+        "i_s0": 63,
+        "j_sh": 1,
+        "s0_m": 6.3e-05,
+        "sh_m": 1e-06,
+        "numeric_re": -0.9958760575859844,
+        "numeric_im": 4.762830942542199e-16,
+        "reference": 0.3000807528651601
       },
       "max_abs_numeric": 1.0,
       "max_abs_reference": 1.0,
@@ -71,65 +71,194 @@
     ]
   },
   "bragg_geometry": {
-    "status": "WARNING_INCONSISTENT",
-    "theta_from_beam_directions_rad": 0.32175055439664213,
-    "theta_config_rad": 0.2,
-    "theta_difference_rad": 0.12175055439664212,
+    "status": "PASS",
+    "theta_from_beam_directions_rad": 0.1981558759873195,
+    "theta_config_rad": 0.19815587598731998,
+    "theta_difference_rad": 4.718447854656915e-16,
     "expected_H_angular_per_m": [
-      53148352929.68468,
-      0.0,
-      -17716117643.22822
+      -2127655.2968751886,
+      -33234481353.094807,
+      -10574528354.687933
     ],
     "configured_H_angular_per_m": [
-      0.0,
-      0.0,
-      20000000000.0
+      3.3226395618472998e-06,
+      -33234481414.93951,
+      -10574528374.36565
     ],
-    "H_norm_ratio": 0.3569944300270688,
-    "abs_direction_cosine": 0.31622776601683783,
-    "warnings": [
-      "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
-      "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
-      "Configured H direction is not collinear (up to sign) with k*(s_h-s_0)."
-    ]
+    "H_norm_ratio": 1.0000000000000007,
+    "abs_direction_cosine": 0.9999999981391408,
+    "warnings": []
   },
   "source_metadata": {
     "input_vtk": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\anisotropic_crystal_block.vtk",
     "frame": "body",
+    "beam_s0_crystal": [
+      0.49022164495463766,
+      0.8490887960314235,
+      0.19680181724739423
+    ],
+    "beam_sh_crystal": [
+      0.4902096352365135,
+      0.8490679945894478,
+      -0.19692144140529177
+    ],
+    "H_angular_per_m_crystal": [
+      0.0,
+      0.0,
+      -34876229802.83597
+    ],
     "beam_s0_body": [
-      0.0,
-      0.0,
-      1.0
+      0.9804432899092754,
+      0.1875376545776459,
+      0.05967062415789195
     ],
     "beam_sh_body": [
-      0.6,
-      0.0,
-      0.8
+      0.980419270473027,
+      -0.1876516476002544,
+      -0.059706894392922906
     ],
     "H_angular_per_m_body": [
-      0.0,
-      0.0,
-      20000000000.0
+      3.3226395618472998e-06,
+      -33234481414.93951,
+      -10574528374.36565
     ],
     "body_to_crystal": [
       [
-        1.0,
-        0.0,
-        0.0
+        0.5000000000000001,
+        -0.2625802805237664,
+        0.8252585027008569
       ],
       [
-        0.0,
-        1.0,
-        0.0
+        0.8660254037844388,
+        0.15160079564428416,
+        -0.47646321868536723
       ],
       [
-        0.0,
-        0.0,
-        1.0
+        -9.526945947515e-17,
+        0.9529264373707345,
+        0.3032015912885681
       ]
     ],
+    "geometry_source": {
+      "type": "instrument_kinematics",
+      "frame_convention": {
+        "vector_convention": "column vectors",
+        "body_to_crystal": "crystal_components = body_to_crystal @ body_components",
+        "crystal_to_lab": "lab_components = crystal_to_lab @ crystal_components",
+        "body_to_lab": "body_to_lab = crystal_to_lab @ body_to_crystal",
+        "crystal_to_body_transform": "body_components = body_to_crystal.T @ crystal_components"
+      },
+      "units": {
+        "beam_directions": "dimensionless unit vectors",
+        "H_angular_per_m": "rad/m (magnitude 2*pi/d)",
+        "wavelength": "angstrom",
+        "d_spacing": "angstrom",
+        "energy": "eV",
+        "theta_bragg": "radian and degree"
+      },
+      "instrument_kinematics_config": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\config\\instrument_kinematics_nominal.json",
+      "fem_metadata": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\model_metadata.json",
+      "orientation_source": "FEM model_metadata.json, cross-checked against Instrument Kinematics",
+      "orientation_max_abs_difference": 0.0,
+      "body_to_crystal": [
+        [
+          0.5000000000000001,
+          -0.2625802805237664,
+          0.8252585027008569
+        ],
+        [
+          0.8660254037844388,
+          0.15160079564428416,
+          -0.47646321868536723
+        ],
+        [
+          -9.526945947515e-17,
+          0.9529264373707345,
+          0.3032015912885681
+        ]
+      ],
+      "crystal_to_lab": [
+        [
+          0.49022164495463777,
+          0.8490887960314237,
+          0.1968018172473943
+        ],
+        [
+          -0.09840090862369713,
+          -0.17043537324718594,
+          0.9804432899092753
+        ],
+        [
+          0.8660254037844387,
+          -0.5000000000000001,
+          3.982955005657936e-17
+        ]
+      ],
+      "body_to_lab": [
+        [
+          0.9804432899092753,
+          0.18753765457764587,
+          0.059670624157891934
+        ],
+        [
+          -0.19680181724739437,
+          0.9342903312972878,
+          0.29727196566869113
+        ],
+        [
+          0.0,
+          -0.30320159128856805,
+          0.9529264373707343
+        ]
+      ],
+      "hkl": [
+        0,
+        0,
+        -3
+      ],
+      "wavelength_A": 0.7093187,
+      "energy_eV": 17479.33593646978,
+      "d_spacing_A": 1.8015666666666672,
+      "theta_bragg_rad": 0.19815587598731998,
+      "theta_bragg_deg": 11.35349537979117,
+      "detector_azimuth_deg": 180.0,
+      "diffraction_mode": "laue_transmission",
+      "direction_s0_crystal": [
+        0.49022164495463766,
+        0.8490887960314235,
+        0.19680181724739423
+      ],
+      "direction_sh_crystal": [
+        0.4902096352365135,
+        0.8490679945894478,
+        -0.19692144140529177
+      ],
+      "H_angular_per_m_crystal": [
+        0.0,
+        0.0,
+        -34876229802.83597
+      ],
+      "direction_s0_body": [
+        0.9804432899092754,
+        0.1875376545776459,
+        0.05967062415789195
+      ],
+      "direction_sh_body": [
+        0.980419270473027,
+        -0.1876516476002544,
+        -0.059706894392922906
+      ],
+      "H_angular_per_m_body": [
+        3.3226395618472998e-06,
+        -33234481414.93951,
+        -10574528374.36565
+      ],
+      "orientation_tolerance": 2e-08,
+      "energy_match_relative_tolerance": 1e-05,
+      "theta_match_tolerance_rad": 1e-07
+    },
     "physics": {
-      "energy_eV": 17479.34,
+      "energy_eV": 17479.33593646978,
       "chi_h": [
         1e-05,
         0.0
@@ -138,13 +267,13 @@
         1e-05,
         0.0
       ],
-      "theta_bragg_rad": 0.2,
+      "theta_bragg_rad": 0.19815587598731998,
       "polarization": "sigma"
     },
     "method": "Carvalho--Epelboin psi-method, Eq. (13), cell-centred W_psi",
     "detector_topograph": false,
-    "valid_cell_fraction": 0.625,
-    "valid_node_fraction": 0.6251874062968515,
+    "valid_cell_fraction": 0.0730575,
+    "valid_node_fraction": 0.073175556149961,
     "validity_note": "valid nodes are recursively restricted to the region whose full Carvalho--Epelboin recurrence dependency stencil lies inside the FEM mesh",
     "result_kind": "carvalho_epelboin_riemann_function",
     "warning": "This is the Riemann kernel v(P,Q), not a detector intensity map.",
@@ -165,7 +294,7 @@
       ]
     },
     "coupling_G_per_m2": [
-      196163015217.93906,
+      196162924011.49213,
       0.0
     ]
   }

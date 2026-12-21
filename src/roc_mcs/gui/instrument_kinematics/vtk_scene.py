@@ -363,7 +363,8 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     }
     translucent: dict[str, list[np.ndarray]] = {
         "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
-        "beam_interaction": [], "diffracted_illuminated": [], "diffracted_beam": [],
+        "beam_interaction_kalpha1": [], "beam_interaction_kalpha2": [],
+        "diffracted_illuminated": [], "diffracted_beam": [],
         "diffracted_shadow_beam": [], "diffracted_shadow_contact": [],
         "diffracted_detector": [], "diffracted_detector_shadow": [],
     }
@@ -1112,13 +1113,15 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         )
         for start, end, material in mono_rays:
             add_line(material, (start, end))
-        markers.append((trace.source_point, "beam", 3.8))
+        # The source focus is common to both wavelengths; keep it visible
+        # independently of the Kα₁/Kα₂ branch toggles.
+        markers.append((trace.source_point, "monochromator", 3.8))
         markers.extend((
             (trace.reflection_point_kalpha1, "beam", 2.2),
             (trace.reflection_point_kalpha2, "kalpha2", 2.2),
         ))
         labels.extend((
-            (trace.source_point, "Mo · условный фокус", "beam"),
+            (trace.source_point, "Mo · условный фокус", "monochromator"),
             (trace.reflection_point_kalpha1, "Kα₁", "beam"),
             (trace.reflection_point_kalpha2, "Kα₂", "kalpha2"),
         ))
@@ -1139,8 +1142,12 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             )
             for facet in incident_facets:
                 add_translucent(material, facet)
+            interaction_material = (
+                "beam_interaction_kalpha1" if material == "beam"
+                else "beam_interaction_kalpha2"
+            )
             for facet in interaction_facets:
-                add_translucent("beam_interaction", facet)
+                add_translucent(interaction_material, facet)
             for facet in transmitted_facets:
                 add_translucent(material, facet)
 
@@ -1154,11 +1161,17 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
                 patch = np.asarray(polygon, dtype=np.float64) + 1.0e-4 * np.asarray(normal)[None, :]
                 if len(patch) >= 3:
                     add_line(material, np.vstack((patch, patch[0])))
-            if not branch.specimen_face_patches:
-                if len(branch.exit_corners) >= 3:
-                    add_line(material, np.vstack((branch.exit_corners, branch.exit_corners[0])))
-                if len(branch.detector_polygon) >= 3:
-                    add_line(material, np.vstack((branch.detector_polygon, branch.detector_polygon[0])))
+            if not branch.specimen_face_patches and len(branch.exit_corners) >= 3:
+                add_line(material, np.vstack((branch.exit_corners, branch.exit_corners[0])))
+
+            # The detector footprint is an independent terminal section.  It
+            # must be rendered even when the beam intersects specimen faces;
+            # tying it to the "no specimen face" fallback made the footprint
+            # disappear for the normal experimental geometry.
+            detector_polygon = np.asarray(branch.detector_polygon, dtype=np.float64)
+            if detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
+                add_translucent(material, detector_polygon)
+                add_line(material, np.vstack((detector_polygon, detector_polygon[0])))
 
     # A diffracted bundle is displayed only for a current pose satisfying the
     # elastic Ewald condition; the calculation panel separately reports the
@@ -1663,11 +1676,12 @@ class InstrumentKinematicsVTKScene:
             else style["shadow_color"]
         )
         colors.update({
-            "beam": style["incident_color"],
-            "kalpha2": style["incident_color"],
+            "beam": style["kalpha1_color"],
+            "kalpha2": style["kalpha2_color"],
             "diffracted_illuminated": style["interaction_color"],
             "diffracted_volume": style["interaction_color"],
-            "beam_interaction": style["interaction_color"],
+            "beam_interaction_kalpha1": style["interaction_color"],
+            "beam_interaction_kalpha2": style["interaction_color"],
             "diffracted_beam": style["outgoing_color"],
             "diffracted_detector": style["outgoing_color"],
             "diffracted_shadow": shadow_color,
@@ -1703,12 +1717,13 @@ class InstrumentKinematicsVTKScene:
                     ambient=ambient, diffuse=diffuse, specular=specular,
                 ))
         opacity = {
-            "beam": style["incident_opacity"],
-            "kalpha2": style["incident_opacity"],
+            "beam": style["kalpha1_opacity"],
+            "kalpha2": style["kalpha2_opacity"],
             "sensor": 0.42,
             "diffraction_plane": 0.22,
             "diffracted_illuminated": style["interaction_opacity"],
-            "beam_interaction": style["interaction_opacity"],
+            "beam_interaction_kalpha1": style["interaction_opacity"],
+            "beam_interaction_kalpha2": style["interaction_opacity"],
             "diffracted_beam": style["outgoing_opacity"],
             "diffracted_detector": style["outgoing_opacity"],
             "diffracted_detector_shadow": style["shadow_opacity"],
@@ -1719,8 +1734,16 @@ class InstrumentKinematicsVTKScene:
             "diffracted_shadow_beam", "diffracted_shadow_contact",
             "diffracted_detector_shadow",
         }
+        branch_visibility = {
+            "beam": style["kalpha1_visible"],
+            "kalpha2": style["kalpha2_visible"],
+            "beam_interaction_kalpha1": style["kalpha1_visible"],
+            "beam_interaction_kalpha2": style["kalpha2_visible"],
+        }
         for material, polygons in data.translucent.items():
             if not polygons:
+                continue
+            if material in branch_visibility and not branch_visibility[material]:
                 continue
             if style["shadow_mode"] == "hidden" and material in shadow_materials:
                 continue
@@ -1749,19 +1772,21 @@ class InstrumentKinematicsVTKScene:
             "sample_outline": colors["text"],
             "diffraction_plane": colors["diffraction_plane"],
             "diffraction_plane_primary": colors["diffraction_plane"],
-            "beam": style["incident_color"],
-            "kalpha2": style["incident_color"],
+            "beam": style["kalpha1_color"],
+            "kalpha2": style["kalpha2_color"],
             "diffracted_beam": style["outgoing_color"],
             "diffracted_shadow": shadow_color,
         }
         line_opacity = {
-            "beam": style["incident_opacity"],
-            "kalpha2": style["incident_opacity"],
+            "beam": style["kalpha1_opacity"],
+            "kalpha2": style["kalpha2_opacity"],
             "diffracted_beam": style["outgoing_opacity"],
             "diffracted_shadow": style["shadow_opacity"],
         }
         for material, paths in data.lines.items():
             if not paths:
+                continue
+            if material in branch_visibility and not branch_visibility[material]:
                 continue
             if style["shadow_mode"] == "hidden" and material == "diffracted_shadow":
                 continue
@@ -1771,11 +1796,15 @@ class InstrumentKinematicsVTKScene:
                 opacity=line_opacity.get(material, 0.98),
             ))
         for point, material, radius in data.markers:
+            if material in branch_visibility and not branch_visibility[material]:
+                continue
             if style["shadow_mode"] == "hidden" and material in {"diffracted_shadow", "diffracted_shadow_contact"}:
                 continue
             color = colors.get(material, colors["muted"])
-            if material in {"beam", "kalpha2"}:
-                marker_opacity = style["incident_opacity"]
+            if material == "beam":
+                marker_opacity = style["kalpha1_opacity"]
+            elif material == "kalpha2":
+                marker_opacity = style["kalpha2_opacity"]
             elif material == "diffracted_beam":
                 marker_opacity = style["outgoing_opacity"]
             elif material in {"diffracted_shadow", "diffracted_shadow_contact"}:
@@ -1784,6 +1813,8 @@ class InstrumentKinematicsVTKScene:
                 marker_opacity = 1.0
             actors.append(self._sphere_actor(point, radius, color, opacity=marker_opacity))
         for point, label, material in data.labels:
+            if material in branch_visibility and not branch_visibility[material]:
+                continue
             actors.append(self._label_actor(
                 point, label, colors.get(material, colors["text"]),
                 font_size=11 if material == "scale_text" else 13,

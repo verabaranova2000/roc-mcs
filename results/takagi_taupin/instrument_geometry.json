@@ -1,0 +1,118 @@
+{
+  "type": "instrument_kinematics",
+  "frame_convention": {
+    "vector_convention": "column vectors",
+    "body_to_crystal": "crystal_components = body_to_crystal @ body_components",
+    "crystal_to_lab": "lab_components = crystal_to_lab @ crystal_components",
+    "body_to_lab": "body_to_lab = crystal_to_lab @ body_to_crystal",
+    "crystal_to_body_transform": "body_components = body_to_crystal.T @ crystal_components"
+  },
+  "units": {
+    "beam_directions": "dimensionless unit vectors",
+    "H_angular_per_m": "rad/m (magnitude 2*pi/d)",
+    "wavelength": "angstrom",
+    "d_spacing": "angstrom",
+    "energy": "eV",
+    "theta_bragg": "radian and degree"
+  },
+  "instrument_kinematics_config": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\config\\instrument_kinematics_nominal.json",
+  "fem_metadata": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\model_metadata.json",
+  "orientation_source": "FEM model_metadata.json, cross-checked against Instrument Kinematics",
+  "orientation_max_abs_difference": 0.0,
+  "body_to_crystal": [
+    [
+      0.5000000000000001,
+      -0.2625802805237664,
+      0.8252585027008569
+    ],
+    [
+      0.8660254037844388,
+      0.15160079564428416,
+      -0.47646321868536723
+    ],
+    [
+      -9.526945947515e-17,
+      0.9529264373707345,
+      0.3032015912885681
+    ]
+  ],
+  "crystal_to_lab": [
+    [
+      0.49022164495463777,
+      0.8490887960314237,
+      0.1968018172473943
+    ],
+    [
+      -0.09840090862369713,
+      -0.17043537324718594,
+      0.9804432899092753
+    ],
+    [
+      0.8660254037844387,
+      -0.5000000000000001,
+      3.982955005657936e-17
+    ]
+  ],
+  "body_to_lab": [
+    [
+      0.9804432899092753,
+      0.18753765457764587,
+      0.059670624157891934
+    ],
+    [
+      -0.19680181724739437,
+      0.9342903312972878,
+      0.29727196566869113
+    ],
+    [
+      0.0,
+      -0.30320159128856805,
+      0.9529264373707343
+    ]
+  ],
+  "hkl": [
+    0,
+    0,
+    -3
+  ],
+  "wavelength_A": 0.7093187,
+  "energy_eV": 17479.33593646978,
+  "d_spacing_A": 1.8015666666666672,
+  "theta_bragg_rad": 0.19815587598731998,
+  "theta_bragg_deg": 11.35349537979117,
+  "detector_azimuth_deg": 180.0,
+  "diffraction_mode": "laue_transmission",
+  "direction_s0_crystal": [
+    0.49022164495463766,
+    0.8490887960314235,
+    0.19680181724739423
+  ],
+  "direction_sh_crystal": [
+    0.4902096352365135,
+    0.8490679945894478,
+    -0.19692144140529177
+  ],
+  "H_angular_per_m_crystal": [
+    0.0,
+    0.0,
+    -34876229802.83597
+  ],
+  "direction_s0_body": [
+    0.9804432899092754,
+    0.1875376545776459,
+    0.05967062415789195
+  ],
+  "direction_sh_body": [
+    0.980419270473027,
+    -0.1876516476002544,
+    -0.059706894392922906
+  ],
+  "H_angular_per_m_body": [
+    3.3226395618472998e-06,
+    -33234481414.93951,
+    -10574528374.36565
+  ],
+  "orientation_tolerance": 2e-08,
+  "energy_match_relative_tolerance": 1e-05,
+  "theta_match_tolerance_rad": 1e-07
+}

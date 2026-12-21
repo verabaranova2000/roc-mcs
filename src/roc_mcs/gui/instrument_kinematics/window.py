@@ -185,6 +185,8 @@ _SETTINGS_PAGE_ICONS = {
     "receiving_ring": "settings_ring.svg",
     "table": "settings_table.svg",
     "omega_stage": "settings_omega.svg",
+    "xray_tube": "settings_xray_tube.svg",
+    "detector_hardware": "settings_detector.svg",
 }
 
 
@@ -194,6 +196,16 @@ _SETTINGS_PAGE_DESCRIPTIONS = {
     "receiving_ring": "Размеры приёмного кольца. Значения, не указанные на сборочном чертеже, помечены как оценки.",
     "table": "Постоянные размеры платформ, столика и шайб. Изменение толщины шайб влияет на высоту посадки образца, но не перемещает металлическую сборку.",
     "omega_stage": "Габарит корпуса вертикальной ступени ω. Его верхняя плоскость является LAB Z=0; ось ω проходит через центр цилиндра.",
+    "xray_tube": (
+        "Установленный источник Mo Oxford Diffraction OD 2275/20, Long Fine Focus. "
+        "Здесь задаётся только угол выхода φ; физический размер фокуса и тип фокусировки "
+        "зафиксированы паспортным профилем установленной трубки."
+    ),
+    "detector_hardware": (
+        "Конструктивные размеры узла AdvaPIX TPX3 и крепления. Угол, радиальное плечо "
+        "и вертикальное смещение центра матрицы остаются в левой панели, поскольку "
+        "описывают положение детектора, а не его конструкцию."
+    ),
 }
 
 
@@ -221,6 +233,66 @@ def _build_instrument_settings_pages() -> tuple[SettingPage, ...]:
             description=_SETTINGS_PAGE_DESCRIPTIONS.get(key, ""),
             icon_name=_SETTINGS_PAGE_ICONS.get(key, ""),
         ))
+    pages.extend((
+        SettingPage(
+            key="xray_tube",
+            title="Рентгеновская трубка",
+            fields=(SettingField(
+                "tube_takeoff_angle_deg", "Take-off angle φ",
+                0.01, 89.99, 0.1, 2, "°",
+                tooltip=(
+                    "Угол между центральным направлением выходящего рентгеновского пучка "
+                    "и поверхностью анода. Для установленного Line focus короткая "
+                    "эффективная ось равна 0.4·sin(φ), длинная остаётся 12 мм. "
+                    "Текущее значение 3° требует сверки с паспортом/юстировкой именно "
+                    "этого экземпляра."
+                ),
+            ),),
+            description=(
+                f"Установленный источник: {tube_profile_summary()}. "
+                f"Паспортный размер физического фокуса на аноде: "
+                f"{INSTALLED_XRAY_TUBE.physical_focus_short_mm:.3f} × "
+                f"{INSTALLED_XRAY_TUBE.physical_focus_long_mm:.3f} мм. "
+                "Физическое пятно не меняется с φ; меняется только его проекция Line focus. "
+                "В модели принято β=0°: короткая ось меридионально, длинная — сагиттально. "
+                "Это монтажная конвенция, которую следует подтвердить по документации или измерению."
+            ),
+            icon_name=_SETTINGS_PAGE_ICONS["xray_tube"],
+        ),
+        SettingPage(
+            key="detector_hardware",
+            title="Конструкция детектора",
+            fields=(
+                SettingField(
+                    "detector_scale_gap_mm", "Зазор нижней шкалы под ступенью ω",
+                    0.0, 30.0, 0.5, 1, " мм",
+                    tooltip="Вертикальный монтажный зазор между ступенью ω и нижним цилиндром детекторной шкалы.",
+                ),
+                SettingField(
+                    "detector_scale_height_mm", "Высота нижнего шкального цилиндра",
+                    5.0, 40.0, 0.5, 1, " мм",
+                    tooltip="Высота нижнего цилиндра; его радиус автоматически равен радиусу ступени ω.",
+                ),
+                SettingField(
+                    "detector_matrix_recess_mm", "Заглубление активной матрицы",
+                    0.5, 4.0, 0.1, 1, " мм",
+                    tooltip=(
+                        "Глубина утопления чувствительной поверхности относительно передней панели. "
+                        "1.5 мм — начальная оценка, которую следует уточнить по реальному узлу."
+                    ),
+                ),
+            ),
+            description=(
+                "Геометрическая модель старой механической ревизии AdvaPIX TPX3: "
+                "корпус 125 × 79 × 30.5 мм; матрица 256 × 256 пикселей с шагом 55 мкм "
+                "(активная область 14.08 × 14.08 мм). Эти габариты, толщина сенсора, "
+                "рамка окна и размеры кронштейна заданы конструктивными константами модели. "
+                "Регулируемые здесь три поля — только монтажные размеры шкалы и посадки матрицы. "
+                "Поворот γD, расстояние до центра матрицы и ΔZ остаются в левой панели."
+            ),
+            icon_name=_SETTINGS_PAGE_ICONS["detector_hardware"],
+        ),
+    ))
     return tuple(pages)
 
 
@@ -262,7 +334,6 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._section_info_sections: list[CollapsibleSection] = []
         self._mono_asymmetry_spin: QDoubleSpinBox | None = None
         self._mono_asymmetry_mode_button: CompactModeButton | None = None
-        self._tube_effective_focus_label: QLabel | None = None
         self._updating_controls = False
         self._restoring_ui_preferences = False
         self._setting_auto_center = False
@@ -409,6 +480,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         try:
             snapshot = capture_detector_snapshot(
                 geometry, sequence=self.scan_session.next_sequence,
+                beam_appearance=self.workspace.beam_appearance,
             )
             stored = self.scan_session.add(snapshot)
         except (ScanCaptureError, ValueError, TypeError, RuntimeError) as exc:
@@ -685,106 +757,8 @@ class InstrumentKinematicsWindow(QMainWindow):
 
         self._build_diffraction_sidebar(layout, body)
 
-        # The tube is a separate hardware model.  Only the take-off angle is
-        # editable; physical anode dimensions and installed line-focus output
-        # are fixed by the OD 2275/20 Long Fine Focus preset.  The projected
-        # dimensions are read-only derived quantities.
-        tube_section = CollapsibleSection("РЕНТГЕНОВСКАЯ ТРУБКА · Mo", expanded=True, parent=body)
-        self._sections["xray_tube"] = tube_section
-        tube_section.expandedChanged.connect(self._schedule_ui_preferences_save)
-        tube_layout = QVBoxLayout()
-        tube_layout.setContentsMargins(2, 2, 2, 2)
-        tube_layout.setSpacing(3)
-        tube_form_host = QWidget(tube_section.body)
-        tube_form = QFormLayout(tube_form_host)
-        tube_form.setContentsMargins(2, 1, 2, 1)
-        tube_form.setHorizontalSpacing(7)
-        tube_form.setVerticalSpacing(4)
-        tube_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        tube_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-
-        tube_identity = QLabel(tube_profile_summary(), tube_form_host)
-        tube_identity.setObjectName("instrumentTubeIdentity")
-        tube_identity.setToolTip(
-            "Установленный источник: Oxford Diffraction OD 2275/20, Mo, Long Fine Focus. "
-            "Для данной установки подтверждён выход Line focus; выбор Point/spot не является "
-            "пользовательской настройкой этой установленной конфигурации."
-        )
-        tube_form.addRow("Трубка", tube_identity)
-
-        tube_anode_focus = QLabel(
-            f"{INSTALLED_XRAY_TUBE.physical_focus_short_mm:.3f} × "
-            f"{INSTALLED_XRAY_TUBE.physical_focus_long_mm:.3f} мм",
-            tube_form_host,
-        )
-        tube_anode_focus.setObjectName("instrumentTubeAnodeFocus")
-        tube_anode_focus.setToolTip(
-            "Паспортный размер электронного пятна на аноде для Long Fine Focus. "
-            "Он не изменяется при изменении take-off angle φ."
-        )
-        tube_form.addRow("Фокус на аноде", tube_anode_focus)
-
-        self._tube_takeoff_spin = QDoubleSpinBox(tube_form_host)
-        self._tube_takeoff_spin.setObjectName("instrumentParameter_tube_takeoff_angle_deg")
-        self._tube_takeoff_spin.setRange(0.01, 89.99)
-        self._tube_takeoff_spin.setDecimals(2)
-        self._tube_takeoff_spin.setSingleStep(0.1)
-        self._tube_takeoff_spin.setKeyboardTracking(False)
-        self._tube_takeoff_spin.setAccelerated(True)
-        self._tube_takeoff_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self._tube_takeoff_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._tube_takeoff_spin.setFixedWidth(112)
-        self._tube_takeoff_spin.setSuffix("°")
-        self._tube_takeoff_spin.setValue(float(self.geometry_model.tube_takeoff_angle_deg))
-        self._tube_takeoff_spin.setToolTip(
-            "Take-off angle φ — угол между центральным направлением рентгеновского пучка "
-            "и поверхностью анода. Для установленного Line focus короткая проекция равна "
-            "0.4·sin(φ), длинная остаётся 12 мм. Значение 3° — текущее рабочее значение; "
-            "его необходимо подтвердить по документации именно этой трубки."
-        )
-        self._tube_takeoff_spin.valueChanged.connect(
-            lambda value: self._on_monochromator_parameter_changed(
-                "tube_takeoff_angle_deg", float(value)
-            )
-        )
-        self._controls["tube_takeoff_angle_deg"] = self._tube_takeoff_spin
-        tube_form.addRow("Take-off angle φ", self._tube_takeoff_spin)
-
-        self._tube_effective_focus_label = QLabel(tube_form_host)
-        self._tube_effective_focus_label.setObjectName("instrumentTubeEffectiveFocus")
-        self._tube_effective_focus_label.setToolTip(
-            "Расчётная проекция физического пятна на аноде для установленного Line focus: "
-            "f_short,eff = 0.4·sin(φ), f_long,eff = 12 мм. Физический размер анодного "
-            "пятна остаётся 0.4×12 мм при любом φ."
-        )
-        tube_form.addRow("Проекция Line focus", self._tube_effective_focus_label)
-        # The installed focus-line azimuth β is not a user-editable source
-        # parameter. Its working convention (β=0°) is documented in the
-        # section help instead of consuming another row in the compact panel.
-        self._update_tube_projection_display(self.geometry_model)
-        tube_layout.addWidget(tube_form_host)
-        tube_section.content_layout.addLayout(tube_layout)
-        self._attach_section_info(
-            tube_section,
-            "Источник Mo · Long Fine Focus",
-            "Фокус на аноде — паспортные 0.4×12 мм и не зависит от φ. "
-            "Take-off angle φ — угол между центральным направлением рентгеновского пучка "
-            "и поверхностью анода; это единственный изменяемый параметр геометрии трубки. "
-            "Для установленного Line focus короткая эффективная ось рассчитывается как "
-            "0.4·sin(φ), длинная остаётся 12 мм.\n\n"
-            "Азимут β — поворот прямоугольника эффективного пятна вокруг центрального луча "
-            "относительно меридиональной плоскости дифракции Si. В текущей модели принято "
-            "β=0°: короткая ось — меридионально, длинная фокальная линия — сагиттально. "
-            "Это монтажная конвенция, а не следствие одного лишь обозначения Line focus; "
-            "её следует подтвердить по чертежу/измерению. β не выводится в панель как "
-            "свободное поле, чтобы не создавать неподтверждённую настройку. При β=0° "
-            "меридиональная и сагиттальная протяжённости источника вычисляются отдельно.\n\n"
-            "β не меняет закон Брэгга, длины волн или центральные лучи Kα₁/Kα₂. "
-            "Пока модель не учитывает rocking curve/угловую acceptance Si, конус источника "
-            "остаётся диагностикой входной геометрической протяжённости, а не выходной "
-            "расходимостью после монохроматора.",
-        )
-        layout.addWidget(tube_section)
+        # Tube geometry is maintained in the dedicated Settings page. The
+        # sidebar is reserved for live sample/optical pose controls.
 
         monochromator = CollapsibleSection("МОНОХРОМАТОР Si · БРЭГГ", expanded=False, parent=body)
         self._sections["monochromator"] = monochromator
@@ -1177,12 +1151,6 @@ class InstrumentKinematicsWindow(QMainWindow):
              "Радиальное расстояние от оси aω до центра активной матрицы. Номинальная установка AdvaPIX — около 200 мм от образца; при нулевых эксцентриситетах эти величины совпадают."),
             ("detector_vertical_offset_mm", "Вертикальное плечо · ΔZ центра матрицы", -100.0, 100.0, 0.5, 1, " мм",
              "Высотная настройка центра активной матрицы относительно центрального пучка. Меняет высоту вертикального участка Г-образной опоры. Ноль — центр матрицы на высоте пучка."),
-            ("detector_scale_gap_mm", "Зазор нижней шкалы под ступенью ω", 0.0, 30.0, 0.5, 1, " мм",
-             "Вертикальный монтажный зазор между ступенью ω и нижним цилиндром детекторной шкалы."),
-            ("detector_scale_height_mm", "Высота нижнего шкального цилиндра", 5.0, 40.0, 0.5, 1, " мм",
-             "Высота нижнего цилиндра. Его радиус автоматически и точно равен радиусу ступени ω."),
-            ("detector_matrix_recess_mm", "Заглубление активной матрицы", 0.5, 4.0, 0.1, 1, " мм",
-             "Глубина утопления чувствительной поверхности относительно передней панели. 1.5 мм — начальная оценка; оставлена для подстройки по реальному экземпляру."),
         )
         for key, label, low, high, step, decimals, suffix, tooltip in detector_specs:
             spin = QDoubleSpinBox(detector_form_host)
@@ -1213,8 +1181,9 @@ class InstrumentKinematicsWindow(QMainWindow):
             "Выбрана старая механическая ревизия AdvaPIX TPX3: корпус 125×79×30.5 мм. "
             "Фиксированные параметры матрицы: 256×256 пикселей, шаг 55 мкм, активная область "
             "14.08×14.08 мм; конструктивные размеры корпуса и держателя не вынесены в панель. "
-            "Регулируются только независимый угол, радиальное плечо, высота вертикального плеча, "
-            "посадка нижней шкалы и предварительно оценённое заглубление окна. Кнопка совмещения "
+            "Слева регулируется только положение узла: независимый угол γD, радиальное плечо "
+            "и высота центра матрицы ΔZ. Конструктивные параметры нижней шкалы и заглубления "
+            "матрицы перенесены в Настройки → Конструкция детектора. Кнопка совмещения "
             "является одноразовой командой и не имеет переключаемого состояния.",
         )
         detector.content_layout.addLayout(detector_layout)
@@ -2075,8 +2044,6 @@ class InstrumentKinematicsWindow(QMainWindow):
             return False
 
         self.geometry_model = candidate
-        if key == "tube_takeoff_angle_deg":
-            self._update_tube_projection_display(candidate)
         if key in {
             "monochromator_hkl", "monochromator_line_source", "monochromator_cell_source",
             "monochromator_asymmetry_deg", "monochromator_asymmetry_mode",
@@ -2215,22 +2182,6 @@ class InstrumentKinematicsWindow(QMainWindow):
             return
         self._apply_parameter_change("beam_divergence_reference", str(combo.currentData()))
 
-    def _update_tube_projection_display(self, geometry: InstrumentGeometry) -> None:
-        """Refresh the read-only line-focus projection derived from φ."""
-        if self._tube_effective_focus_label is None:
-            return
-        short_eff, long_eff = effective_focal_spot_dimensions_mm(
-            geometry.tube_takeoff_angle_deg
-        )
-        self._tube_effective_focus_label.setText(
-            f"{short_eff:.5f} × {long_eff:.3f} мм"
-        )
-        self._tube_effective_focus_label.setToolTip(
-            "Line focus: f_short,eff = 0.4·sin(φ) = "
-            f"{short_eff:.8f} мм; f_long,eff = 12 мм. "
-            "Физический фокус на аноде остаётся 0.4×12 мм."
-        )
-
     def _update_beam_field_labels(self, reference: str) -> None:
         """Keep width/height labels synchronized with their declared reference plane."""
         if not self._beam_profile_dimension_labels:
@@ -2330,7 +2281,6 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._detector_enabled_checkbox.setChecked(bool(geometry.detector_enabled))
                 self._detector_enabled_checkbox.blockSignals(False)
             self._sync_asymmetry_editor(geometry)
-            self._update_tube_projection_display(geometry)
         finally:
             self._updating_controls = False
 

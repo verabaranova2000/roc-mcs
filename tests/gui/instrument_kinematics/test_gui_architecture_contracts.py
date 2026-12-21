@@ -294,21 +294,21 @@ def test_optional_si_monochromator_is_separated_into_domain_gui_and_plotting_lay
     assert "SiliconBraggRayTrace" in mono
 
 
-def test_detector_sidebar_exposes_only_mechanical_adjustments_and_one_shot_autoalign():
+def test_detector_pose_stays_in_sidebar_while_construction_dimensions_move_to_settings():
     source = (GUI / "window.py").read_text(encoding="utf-8")
-    # The 2026 enclosure selector and passport-defined housing controls were removed.
+    # The enclosure selector and fixed passport-defined housing controls remain absent.
     assert "detector_enclosure_combo" not in source
     assert "MAGIC · переработанный корпус" not in source
     assert '"detector_body_height_mm"' not in source
     assert '"detector_matrix_size_mm"' not in source
-    # Expose only setup/arm controls and the uncertain inset depth.
-    for key in (
-        "detector_angle_deg", "detector_distance_mm",
-        "detector_vertical_offset_mm", "detector_scale_gap_mm",
-        "detector_scale_height_mm", "detector_matrix_recess_mm",
-    ):
-        assert f'("{key}"' in source
-    # One-shot action, not a checkable button that can remain visually latched.
+    detector_sidebar = source.split("detector_specs = (", 1)[1].split("        )", 1)[0]
+    for key in ("detector_angle_deg", "detector_distance_mm", "detector_vertical_offset_mm"):
+        assert f'("{key}"' in detector_sidebar
+    for key in ("detector_scale_gap_mm", "detector_scale_height_mm", "detector_matrix_recess_mm"):
+        assert f'("{key}"' not in detector_sidebar
+        assert f'"{key}"' in source
+    assert 'key="detector_hardware"' in source
+    # The one-shot align command remains in the left pose panel.
     assert "detector_auto_button.setCheckable(False)" in source
     assert "detector_auto_button.setAutoDefault(False)" in source
     assert "detector_auto_button.setDefault(False)" in source
@@ -424,7 +424,7 @@ def test_autocenter_button_stays_disabled_until_transactional_render_finishes():
     assert "button.setEnabled(True)" not in applied_branch
 
 
-def test_installed_mo_tube_has_separate_compact_section_and_derived_line_focus_projection():
+def test_installed_mo_tube_parameters_are_in_the_dedicated_settings_page():
     source_model = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "xray_tube_source.py").read_text(encoding="utf-8")
     domain = DOMAIN.read_text(encoding="utf-8")
     window = (GUI / "window.py").read_text(encoding="utf-8")
@@ -435,22 +435,19 @@ def test_installed_mo_tube_has_separate_compact_section_and_derived_line_focus_p
     assert "physical_focus_long_mm=12.0" in source_model
     assert 'installed_projection="line"' in source_model
     assert "tube_takeoff_angle_deg: float = 3.0" in domain
-    assert "РЕНТГЕНОВСКАЯ ТРУБКА · Mo" in window
-    assert "Фокус на аноде" in window
-    assert "Проекция Line focus" in window
-    assert "instrumentParameter_tube_takeoff_angle_deg" in window
-    assert "instrumentTubeOrientationNote" not in window
-    assert "_update_tube_projection_display(self.geometry_model)" in window
+    assert 'key="xray_tube"' in window
+    assert '"tube_takeoff_angle_deg", "Take-off angle φ"' in window
+    assert "РЕНТГЕНОВСКАЯ ТРУБКА · Mo" not in window
+    assert "instrumentParameter_tube_takeoff_angle_deg" not in window
+    assert "_update_tube_projection_display" not in window
     assert "effective_focal_spot_dimensions_mm" in window
-    # Tube geometry is no longer mixed into the editable monochromator form.
-    mono_form = window.split("mono_specs = (", 1)[1].split("for key, label", 1)[0]
-    assert "monochromator_focus_short_mm" not in mono_form
-    assert "monochromator_focus_long_mm" not in mono_form
-    assert "monochromator_focus_azimuth_deg" not in mono_form
-    # The UI does not offer a fake Line/Point switch for a fixed installed port.
+    settings_page = window.split('key="xray_tube"', 1)[1].split('key="detector_hardware"', 1)[0]
+    assert "Физическое пятно не меняется с φ" in settings_page
+    assert "β=0°" in settings_page
+    # Tube geometry is maintained in the common domain model and diagnostics,
+    # not reintroduced as a sidebar-specific editor or a fake Line/Point switch.
     assert "ProjectionModeCombo" not in window
     assert "tube_takeoff_angle_deg" in beam
-
 
 def test_mo_spectrum_selector_names_oxford_table_and_xraylib_separately():
     source = (GUI / "window.py").read_text(encoding="utf-8")

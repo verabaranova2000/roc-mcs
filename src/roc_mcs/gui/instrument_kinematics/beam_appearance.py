@@ -9,6 +9,7 @@ from typing import Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -34,7 +35,7 @@ from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
 class _ColorOpacityRow(QFrame):
     """One compact beam component row with a shared project hex-colour picker."""
 
-    changed = pyqtSignal(str, str, float)
+    changed = pyqtSignal(str, str, float, bool)
 
     def __init__(
         self,
@@ -43,6 +44,9 @@ class _ColorOpacityRow(QFrame):
         color: str,
         opacity: float,
         parent: QWidget | None = None,
+        *,
+        visible: bool = True,
+        checkable: bool = False,
     ):
         super().__init__(parent)
         self.key = str(key)
@@ -52,21 +56,34 @@ class _ColorOpacityRow(QFrame):
         row.setContentsMargins(2, 1, 2, 1)
         row.setSpacing(6)
 
-        self.label = QLabel(str(label), self)
-        self.label.setMinimumWidth(132)
-        self.label.setObjectName("beamAppearanceLabel")
-        row.addWidget(self.label)
+        self.visibility_check: QCheckBox | None = None
+        if checkable:
+            self.visibility_check = QCheckBox(self)
+            self.visibility_check.setObjectName(f"beamAppearanceVisible_{self.key}")
+            self.visibility_check.setAccessibleName(f"Показывать линию {label}")
+            self.visibility_check.setChecked(bool(visible))
+            self.visibility_check.setToolTip(f"Показывать линию {label}")
+            self.visibility_check.setFixedWidth(18)
+            self.visibility_check.toggled.connect(self._on_visibility_changed)
+            row.addWidget(self.visibility_check)
 
         self.color_button = QToolButton(self)
         self.color_button.setObjectName(f"beamAppearanceColor_{self.key}")
+        self.color_button.setAccessibleName(f"Выбрать цвет {label}")
         self.color_button.setFixedSize(24, 19)
         self.color_button.setAutoRaise(False)
         self.color_button.setToolTip(f"Выбрать цвет: {label}")
         self.color_button.clicked.connect(self._open_color_picker)
         row.addWidget(self.color_button)
 
+        self.label = QLabel(str(label), self)
+        self.label.setMinimumWidth(92 if checkable else 132)
+        self.label.setObjectName("beamAppearanceLabel")
+        row.addWidget(self.label)
+
         self.slider = QSlider(Qt.Orientation.Horizontal, self)
         self.slider.setObjectName(f"beamAppearanceOpacity_{self.key}")
+        self.slider.setAccessibleName(f"Непрозрачность {label}")
         self.slider.setRange(0, 100)
         self.slider.setFixedWidth(128)
         self.slider.setToolTip(
@@ -82,7 +99,7 @@ class _ColorOpacityRow(QFrame):
 
         self._color = "#FFFFFF"
         self._picker: CompactColorPicker | None = None
-        self.set_values(color, opacity)
+        self.set_values(color, opacity, visible=visible)
         self.slider.valueChanged.connect(self._on_opacity_changed)
 
     @property
@@ -93,7 +110,11 @@ class _ColorOpacityRow(QFrame):
     def opacity(self) -> float:
         return float(self.slider.value()) / 100.0
 
-    def set_values(self, color: str, opacity: float) -> None:
+    @property
+    def visible(self) -> bool:
+        return self.visibility_check.isChecked() if self.visibility_check is not None else True
+
+    def set_values(self, color: str, opacity: float, *, visible: bool | None = None) -> None:
         parsed = QColor(str(color))
         if not parsed.isValid():
             raise ValueError(f"Некорректный цвет {color!r}")
@@ -101,11 +122,16 @@ class _ColorOpacityRow(QFrame):
         blocked = self.slider.blockSignals(True)
         self.slider.setValue(round(max(0.0, min(1.0, float(opacity))) * 100.0))
         self.slider.blockSignals(blocked)
+        if self.visibility_check is not None and visible is not None:
+            blocked = self.visibility_check.blockSignals(True)
+            self.visibility_check.setChecked(bool(visible))
+            self.visibility_check.blockSignals(blocked)
         self._refresh()
 
     def set_enabled(self, enabled: bool) -> None:
-        for widget in (self.color_button, self.slider, self.percent_label):
-            widget.setEnabled(bool(enabled))
+        for widget in (self.color_button, self.slider, self.percent_label, self.visibility_check):
+            if widget is not None:
+                widget.setEnabled(bool(enabled))
 
     def set_color_enabled(self, enabled: bool) -> None:
         self.color_button.setEnabled(bool(enabled))
@@ -128,7 +154,10 @@ class _ColorOpacityRow(QFrame):
 
     def _on_opacity_changed(self, value: int) -> None:
         self.percent_label.setText(f"{int(value):d}%")
-        self.changed.emit(self.key, self._color, float(value) / 100.0)
+        self.changed.emit(self.key, self._color, float(value) / 100.0, self.visible)
+
+    def _on_visibility_changed(self, visible: bool) -> None:
+        self.changed.emit(self.key, self._color, self.opacity, bool(visible))
 
     def _open_color_picker(self) -> None:
         if self._picker is not None:
@@ -153,7 +182,7 @@ class _ColorOpacityRow(QFrame):
             return
         self._color = parsed.name(QColor.NameFormat.HexRgb).upper()
         self._refresh()
-        self.changed.emit(self.key, self._color, self.opacity)
+        self.changed.emit(self.key, self._color, self.opacity, self.visible)
 
 
 class BeamAppearanceDialog(QDialog):
@@ -187,10 +216,19 @@ class BeamAppearanceDialog(QDialog):
         intro.setWordWrap(True)
         root.addWidget(intro)
 
-        self.incident_row = _ColorOpacityRow(
-            "incident", "Падающий пучок",
-            self._appearance["incident_color"], self._appearance["incident_opacity"], self,
+        self.kalpha1_row = _ColorOpacityRow(
+            "kalpha1", "Kα₁", self._appearance["kalpha1_color"],
+            self._appearance["kalpha1_opacity"], self,
+            visible=self._appearance["kalpha1_visible"], checkable=True,
         )
+        self.kalpha2_row = _ColorOpacityRow(
+            "kalpha2", "Kα₂", self._appearance["kalpha2_color"],
+            self._appearance["kalpha2_opacity"], self,
+            visible=self._appearance["kalpha2_visible"], checkable=True,
+        )
+        # Keep the old attribute name as a compatibility alias for integrations
+        # that used the historical incident-row handle.
+        self.incident_row = self.kalpha1_row
         self.interaction_row = _ColorOpacityRow(
             "interaction", "Область в образце",
             self._appearance["interaction_color"], self._appearance["interaction_opacity"], self,
@@ -199,7 +237,7 @@ class BeamAppearanceDialog(QDialog):
             "outgoing", "Дифрагированный пучок",
             self._appearance["outgoing_color"], self._appearance["outgoing_opacity"], self,
         )
-        for component in (self.incident_row, self.interaction_row, self.outgoing_row):
+        for component in (self.kalpha1_row, self.kalpha2_row, self.interaction_row, self.outgoing_row):
             root.addWidget(component)
             component.changed.connect(self._on_component_changed)
 
@@ -280,7 +318,14 @@ class BeamAppearanceDialog(QDialog):
 
     def _sync_controls(self) -> None:
         values = self._appearance
-        self.incident_row.set_values(values["incident_color"], values["incident_opacity"])
+        self.kalpha1_row.set_values(
+            values["kalpha1_color"], values["kalpha1_opacity"],
+            visible=values["kalpha1_visible"],
+        )
+        self.kalpha2_row.set_values(
+            values["kalpha2_color"], values["kalpha2_opacity"],
+            visible=values["kalpha2_visible"],
+        )
         self.interaction_row.set_values(values["interaction_color"], values["interaction_opacity"])
         self.outgoing_row.set_values(values["outgoing_color"], values["outgoing_opacity"])
         index = self.shadow_mode_combo.findData(values["shadow_mode"])
@@ -305,13 +350,22 @@ class BeamAppearanceDialog(QDialog):
         self.shadow_slider.setEnabled(enabled)
         self.shadow_percent.setEnabled(enabled)
 
-    def _on_component_changed(self, key: str, color: str, opacity: float) -> None:
+    def _on_component_changed(
+        self, key: str, color: str, opacity: float, visible: bool = True,
+    ) -> None:
         color_key = f"{key}_color"
         opacity_key = f"{key}_opacity"
+        visible_key = f"{key}_visible"
         if color_key in self._appearance:
             self._appearance[color_key] = str(color).upper()
         if opacity_key in self._appearance:
             self._appearance[opacity_key] = float(opacity)
+        if visible_key in self._appearance:
+            self._appearance[visible_key] = bool(visible)
+        # The legacy incident style follows Kα₁ only; Kα₂ is independent.
+        if key == "kalpha1":
+            self._appearance["incident_color"] = str(color).upper()
+            self._appearance["incident_opacity"] = float(opacity)
         self.appearance_changed.emit(self.appearance)
 
     def _on_shadow_mode_changed(self, _index: int) -> None:
@@ -374,7 +428,8 @@ class BeamAppearanceDialog(QDialog):
             f"color:{colors['text']};border:1px solid {colors['border']};}}"
             f"QLabel#beamAppearanceIntro{{color:{colors['muted']};font-size:9px;}}"
             f"QLabel#beamAppearanceLabel{{color:{colors['text']};font-size:9px;}}"
-            f"QLabel#beamAppearancePercent_incident,QLabel#beamAppearancePercent_interaction,"
+            f"QLabel#beamAppearancePercent_kalpha1,QLabel#beamAppearancePercent_kalpha2,"
+            f"QLabel#beamAppearancePercent_interaction,"
             f"QLabel#beamAppearancePercent_outgoing,QLabel#beamAppearancePercent_shadow"
             f"{{color:{colors['muted']};font-size:9px;}}"
             f"QComboBox,QPushButton{{background:{colors['base']};color:{colors['text']};"
@@ -385,6 +440,6 @@ class BeamAppearanceDialog(QDialog):
             f"border:1px solid {colors['border']};border-radius:5px;}}"
             f"QFrame#beamAppearanceSeparator{{color:{colors['border']};}}"
         )
-        for row in (self.incident_row, self.interaction_row, self.outgoing_row):
+        for row in (self.kalpha1_row, self.kalpha2_row, self.interaction_row, self.outgoing_row):
             row.set_theme(self._theme)
         self._refresh_shadow_controls()

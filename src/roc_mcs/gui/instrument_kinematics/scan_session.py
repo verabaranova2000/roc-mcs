@@ -32,6 +32,7 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (
     geometry_from_mapping,
     state,
 )
+from .beam_appearance_model import normalize_beam_appearance
 
 SCAN_BUNDLE_FORMAT = "roc-mcs-detector-scans"
 SCAN_BUNDLE_VERSION = 1
@@ -249,6 +250,10 @@ class DetectorScanSnapshot:
             raise ValueError("Метаданные снимка должны быть словарём.")
         self.configuration = _json_copy(self.configuration)
         self.metadata = _json_copy(self.metadata)
+        if "beam_appearance" in self.metadata:
+            self.metadata["beam_appearance"] = normalize_beam_appearance(
+                self.metadata["beam_appearance"]
+            )
         self.metadata.setdefault(
             "detector_view_orientation",
             "mirror_columns_viewed_from_incident_beam_side",
@@ -438,11 +443,13 @@ def capture_detector_snapshot(
     *,
     sequence: int,
     label: str | None = None,
+    beam_appearance: Mapping[str, Any] | None = None,
 ) -> DetectorScanSnapshot:
     """Capture a detector footprint from exact projected opaque-mesh silhouettes."""
     from .vtk_scene import OCCLUDER_MATERIAL_NAMES, build_instrument_scene_data
 
     geometry.validate()
+    appearance = normalize_beam_appearance(dict(beam_appearance or {}))
     if not bool(geometry.detector_enabled):
         raise ScanCaptureError("Детектор выключен в текущей конфигурации.")
 
@@ -542,6 +549,10 @@ def capture_detector_snapshot(
         "shadow_boundary_method": "projected_opaque_triangle_silhouette_v1",
         "shadow_projected_triangle_count": int(projected_occluder_count),
         "detector_view_orientation": "mirror_columns_viewed_from_incident_beam_side",
+        # Freeze the visual palette with the scan. A later palette edit must
+        # not silently recolour an earlier experimental-geometry snapshot.
+        "beam_appearance_schema_version": 1,
+        "beam_appearance": appearance,
         "beam_note": note,
         "signal_kind": "geometrical_footprint_not_measured_intensity",
         "modelled_beam_available": bool(diffracted is not None),

@@ -10,6 +10,9 @@ from .diagnostics import assess_bragg_geometry, assess_riemann_resolution
 from .grid import CharacteristicGrid
 from .exit_surface import PointSourceExitProfile, extract_laue_point_source_exit_profile
 from .frames import TTBeamGeometry, crystal_vectors_to_body
+from .instrument_geometry import (
+    InstrumentTTGeometry, derive_tt_geometry_from_instrument_kinematics,
+)
 from .kernel import numba_available, solve_riemann_kernel
 from .physics import TTPhysics, crystalpy_angular_reciprocal_vector, point_source_prefactor
 from .result import RiemannResult, incoherent_source_intensity, point_source_exit_amplitude
@@ -32,6 +35,7 @@ __all__ = [
     "incoherent_source_intensity", "VTKDisplacementFieldSampler",
     "PointSourceExitProfile", "extract_laue_point_source_exit_profile",
     "TTBeamGeometry", "crystal_vectors_to_body",
+    "InstrumentTTGeometry", "derive_tt_geometry_from_instrument_kinematics",
     "save_riemann_diagnostic_map", "save_point_source_exit_profile",
     "constant_coefficient_riemann_exact", "recurrence_cell_balance_residual",
     "propagate_characteristic_validity", "assess_riemann_resolution",
