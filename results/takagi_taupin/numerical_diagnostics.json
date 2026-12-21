@@ -1,0 +1,70 @@
+{
+  "resolution": {
+    "status": "FAIL_ANALYTIC_REFERENCE",
+    "grid": {
+      "n_s0": 2000,
+      "n_sh": 2000,
+      "p_m": 1e-06,
+      "q_m": 1e-06,
+      "max_s0_m": 0.002,
+      "max_sh_m": 0.002
+    },
+    "coupling": {
+      "abs_G_per_m2": 196163015217.93906,
+      "coupling_length_m": 2.2578310217582868e-06,
+      "cell_coupling_abs_G_p_q_over_4": 0.049040753804484756,
+      "p_over_coupling_length": 0.44290294108070566,
+      "q_over_coupling_length": 0.44290294108070566,
+      "near_axis_scale_s0_m": 2.5489004614070348e-09,
+      "near_axis_scale_sh_m": 2.5489004614070348e-09,
+      "p_over_near_axis_scale_s0": 392.32603043587807,
+      "q_over_near_axis_scale_sh": 392.32603043587807
+    },
+    "deformation": {
+      "max_abs_W_per_m": 4.1211023926734924e-08,
+      "max_abs_p_W_over_2": 2.060551196336746e-14,
+      "negligible_W_threshold": 1e-10,
+      "treated_as_negligible_for_analytic_reference": true
+    },
+    "analytic_reference": {
+      "available": true,
+      "reason": "W is negligible; exact ideal-crystal Riemann function is J0(2*sqrt(G*s0*sh)).",
+      "dimensionless_W_max": 2.060551196336746e-14,
+      "max_abs_error": 1.295956814841364,
+      "rms_abs_error": 0.23583863518055287,
+      "relative_l2_error": 5.05892728022958,
+      "max_abs_numeric": 1.0,
+      "max_abs_reference": 1.0,
+      "tolerance_abs": 0.01,
+      "passed": false
+    },
+    "warnings": [
+      "The first s0 cell is wider than the near-axis scale 1/(|G| max(sh)); characteristic-edge behaviour is unresolved.",
+      "The first sh cell is wider than the near-axis scale 1/(|G| max(s0)); characteristic-edge behaviour is unresolved.",
+      "The numerical Riemann map fails the exact constant-coefficient J0 reference; do not interpret this run quantitatively."
+    ]
+  },
+  "bragg_geometry": {
+    "status": "WARNING_INCONSISTENT",
+    "theta_from_beam_directions_rad": 0.32175055439664213,
+    "theta_config_rad": 0.2,
+    "theta_difference_rad": 0.12175055439664212,
+    "expected_H_angular_per_m": [
+      53148352929.68468,
+      0.0,
+      -17716117643.22822
+    ],
+    "configured_H_angular_per_m": [
+      0.0,
+      0.0,
+      20000000000.0
+    ],
+    "H_norm_ratio": 0.3569944300270688,
+    "abs_direction_cosine": 0.31622776601683783,
+    "warnings": [
+      "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
+      "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
+      "Configured H direction is not collinear (up to sign) with k*(s_h-s_0)."
+    ]
+  }
+}

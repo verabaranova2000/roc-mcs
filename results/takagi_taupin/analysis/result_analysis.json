@@ -1,0 +1,172 @@
+{
+  "input_npz": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_result.npz",
+  "result_kind": "carvalho_epelboin_riemann_function",
+  "resolution": {
+    "status": "FAIL_ANALYTIC_REFERENCE",
+    "grid": {
+      "n_s0": 2000,
+      "n_sh": 2000,
+      "p_m": 1e-06,
+      "q_m": 1e-06,
+      "max_s0_m": 0.002,
+      "max_sh_m": 0.002,
+      "max_valid_s0_m": 0.002,
+      "max_valid_sh_m": 0.00125,
+      "valid_node_fraction": 0.6251874062968515
+    },
+    "coupling": {
+      "abs_G_per_m2": 196163015217.93906,
+      "coupling_length_m": 2.2578310217582868e-06,
+      "cell_coupling_abs_G_p_q_over_4": 0.049040753804484756,
+      "p_over_coupling_length": 0.44290294108070566,
+      "q_over_coupling_length": 0.44290294108070566,
+      "near_axis_scale_s0_m": 4.078240738251255e-09,
+      "near_axis_scale_sh_m": 2.5489004614070348e-09,
+      "p_over_near_axis_scale_s0": 245.2037690224238,
+      "q_over_near_axis_scale_sh": 392.32603043587807,
+      "configured_near_axis_scale_s0_m": 2.5489004614070348e-09,
+      "configured_near_axis_scale_sh_m": 2.5489004614070348e-09,
+      "first_s0_row_max_valid_sh_m": 0.00125,
+      "first_sh_column_max_valid_s0_m": 0.002
+    },
+    "deformation": {
+      "max_abs_W_per_m": 4.1211023926734924e-08,
+      "max_abs_p_W_over_2": 2.060551196336746e-14,
+      "negligible_W_threshold": 1e-10,
+      "treated_as_negligible_for_analytic_reference": true
+    },
+    "analytic_reference": {
+      "available": true,
+      "reason": "W is negligible; exact ideal-crystal Riemann function is J0(2*sqrt(G*s0*sh)).",
+      "dimensionless_W_max": 2.060551196336746e-14,
+      "valid_node_count": 2503251,
+      "max_abs_error": 1.295956814841364,
+      "rms_abs_error": 0.23583863518055287,
+      "relative_l2_error": 5.05892728022958,
+      "abs_error_percentiles_p50_p90_p95_p99": [
+        0.028804866777525685,
+        0.09555837897746358,
+        0.8964509482836391,
+        1.0503865877241059
+      ],
+      "fraction_nodes_error_gt_tolerance": 0.779369707632195,
+      "max_error_location": {
+        "i_s0": 1,
+        "j_sh": 63,
+        "s0_m": 1e-06,
+        "sh_m": 6.3e-05,
+        "numeric_re": -0.9958760694626285,
+        "numeric_im": -2.2892651145845084e-17,
+        "reference": 0.3000807453787355
+      },
+      "max_abs_numeric": 1.0,
+      "max_abs_reference": 1.0,
+      "tolerance_abs": 0.01,
+      "passed": false
+    },
+    "warnings": [
+      "The first s0 cell is wider than the near-axis scale computed from the valid FEM-backed first s0 row.",
+      "The first sh cell is wider than the near-axis scale computed from the valid FEM-backed first sh column.",
+      "The numerical Riemann map fails the exact constant-coefficient J0 reference; do not interpret this run quantitatively."
+    ]
+  },
+  "bragg_geometry": {
+    "status": "WARNING_INCONSISTENT",
+    "theta_from_beam_directions_rad": 0.32175055439664213,
+    "theta_config_rad": 0.2,
+    "theta_difference_rad": 0.12175055439664212,
+    "expected_H_angular_per_m": [
+      53148352929.68468,
+      0.0,
+      -17716117643.22822
+    ],
+    "configured_H_angular_per_m": [
+      0.0,
+      0.0,
+      20000000000.0
+    ],
+    "H_norm_ratio": 0.3569944300270688,
+    "abs_direction_cosine": 0.31622776601683783,
+    "warnings": [
+      "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
+      "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
+      "Configured H direction is not collinear (up to sign) with k*(s_h-s_0)."
+    ]
+  },
+  "source_metadata": {
+    "input_vtk": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\crystal_mechanics\\anisotropic_crystal_block.vtk",
+    "frame": "body",
+    "beam_s0_body": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "beam_sh_body": [
+      0.6,
+      0.0,
+      0.8
+    ],
+    "H_angular_per_m_body": [
+      0.0,
+      0.0,
+      20000000000.0
+    ],
+    "body_to_crystal": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "physics": {
+      "energy_eV": 17479.34,
+      "chi_h": [
+        1e-05,
+        0.0
+      ],
+      "chi_minus_h": [
+        1e-05,
+        0.0
+      ],
+      "theta_bragg_rad": 0.2,
+      "polarization": "sigma"
+    },
+    "method": "Carvalho--Epelboin psi-method, Eq. (13), cell-centred W_psi",
+    "detector_topograph": false,
+    "valid_cell_fraction": 0.625,
+    "valid_node_fraction": 0.6251874062968515,
+    "validity_note": "valid nodes are recursively restricted to the region whose full Carvalho--Epelboin recurrence dependency stencil lies inside the FEM mesh",
+    "result_kind": "carvalho_epelboin_riemann_function",
+    "warning": "This is the Riemann kernel v(P,Q), not a detector intensity map.",
+    "grid": {
+      "n_s0": 2000,
+      "n_sh": 2000,
+      "p_m": 1e-06,
+      "q_m": 1e-06,
+      "max_s0_m": 0.002,
+      "max_sh_m": 0.002,
+      "shape_nodes": [
+        2001,
+        2001
+      ],
+      "shape_cells": [
+        2000,
+        2000
+      ]
+    },
+    "coupling_G_per_m2": [
+      196163015217.93906,
+      0.0
+    ]
+  }
+}

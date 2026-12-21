@@ -1,0 +1,87 @@
+{
+  "schema": "roc_mcs.takagi_taupin.v1",
+  "input_vtk": "../../results/crystal_mechanics/anisotropic_crystal_block.vtk",
+  "output_dir": "../../results/takagi_taupin",
+  "displacement_array": "u",
+  "geometry": {
+    "body_to_crystal": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "direction_s0_crystal": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "direction_sh_crystal": [
+      0.6,
+      0.0,
+      0.8
+    ],
+    "H_angular_per_m_crystal": [
+      0.0,
+      0.0,
+      20000000000.0
+    ],
+    "source_origin_body_m": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "physics": {
+    "energy_eV": 17479.34,
+    "chi_h_re_im": [
+      1e-05,
+      0.0
+    ],
+    "chi_minus_h_re_im": [
+      1e-05,
+      0.0
+    ],
+    "theta_bragg_rad": 0.2,
+    "polarization": "sigma"
+  },
+  "grid": {
+    "max_s0_m": 0.002,
+    "max_sh_m": 0.002,
+    "n_s0": 2000,
+    "n_sh": 2000
+  },
+  "point_source_exit_profile": {
+    "enabled": false,
+    "thickness_m": 0.0015,
+    "inward_surface_normal_body": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "profile_axis_body": [
+      1.0,
+      0.0,
+      0.0
+    ],
+    "n_points": 1024
+  },
+  "provenance": {
+    "classification": "DEMONSTRATION_ONLY",
+    "notes": [
+      "The example beam directions, H vector, theta_bragg_rad, chi_h and chi_minus_h are illustrative placeholders, not validated parameters for a specific quartz reflection.",
+      "body_to_crystal is the identity matrix and does not import the saved experimental instrument orientation.",
+      "The example run calculates the Riemann kernel only; it is not an extended-source detector topograph."
+    ]
+  }
+}

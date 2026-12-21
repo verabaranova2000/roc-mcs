@@ -1,0 +1,32 @@
+{
+  "status": "completed_with_warnings",
+  "outputs": {
+    "riemann_npz": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_result.npz",
+    "riemann_map": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_diagnostics.png",
+    "numerical_diagnostics": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\numerical_diagnostics.json",
+    "ideal_reference_comparison": "C:\\Users\\Baranova Vera\\Downloads\\roc-mcs\\results\\takagi_taupin\\riemann_vs_ideal_reference.png"
+  },
+  "numerical_status": "FAIL_ANALYTIC_REFERENCE",
+  "bragg_geometry_status": "WARNING_INCONSISTENT",
+  "configuration_provenance": "DEMONSTRATION_ONLY",
+  "scientific_assessment": {
+    "kernel_numerical_and_geometry_checks_pass": false,
+    "detector_topograph_available": false,
+    "point_source_exit_profile_requested": false,
+    "point_source_exit_profile_skipped": false,
+    "quantitative_experimental_interpretation_allowed": false,
+    "note": "Passing the built-in ideal-limit and geometry checks is necessary but not sufficient for experimental validation. Crystal susceptibilities, FEM field accuracy, source, detector and boundary conditions require independent validation."
+  },
+  "warnings": [
+    "The first s0 cell is wider than the near-axis scale 1/(|G| max(sh)); characteristic-edge behaviour is unresolved.",
+    "The first sh cell is wider than the near-axis scale 1/(|G| max(s0)); characteristic-edge behaviour is unresolved.",
+    "The numerical Riemann map fails the exact constant-coefficient J0 reference; do not interpret this run quantitatively.",
+    "Configured Bragg angle is inconsistent with half the angle between the two propagation directions.",
+    "Configured |H| is inconsistent with the wavevector difference k*(s_h-s_0).",
+    "Configured H direction is not collinear (up to sign) with k*(s_h-s_0).",
+    "Configuration is explicitly marked DEMONSTRATION_ONLY; its geometry/material values must not be used as experimental parameters.",
+    "Point-source exit-surface reconstruction is disabled; only the Riemann kernel was calculated.",
+    "No finite/extended-source integration, detector propagation or pixel response was calculated."
+  ],
+  "interpretation": "The Riemann-function output is an intermediate TT kernel, not a detector intensity topograph. Use numerical_diagnostics.json and the scientific_assessment before interpreting its map."
+}
