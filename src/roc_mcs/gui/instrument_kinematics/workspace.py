@@ -706,6 +706,7 @@ class InstrumentWorkspaceWidget(QWidget):
 
     scan_capture_requested = pyqtSignal()
     restore_scan_requested = pyqtSignal(str)
+    beam_appearance_changed = pyqtSignal(dict)
 
     def __init__(self, geometry, parent=None):
         super().__init__(parent)
@@ -717,6 +718,14 @@ class InstrumentWorkspaceWidget(QWidget):
         self._layout_previews: dict[str, LayoutPreviewButton] = {}
         self._scan_panel_last_height = 176
         self._scan_session = None
+        self._vtk_shutdown = False
+        self._pending_beam_appearance = None
+        self._pending_beam_appearance_scene = None
+        self._pending_beam_appearance_tools = None
+        self._beam_appearance_timer = QTimer(self)
+        self._beam_appearance_timer.setSingleShot(True)
+        self._beam_appearance_timer.setInterval(45)
+        self._beam_appearance_timer.timeout.connect(self._flush_toolbar_beam_appearance)
 
         # Create the MDI area before wiring toolbar actions to its bound methods.
         # Accessing self.mdi_area in clicked.connect(...) evaluates the attribute
@@ -960,15 +969,82 @@ class InstrumentWorkspaceWidget(QWidget):
                         self._roc_mouse_move_dispatch = False
                         self._roc_drag_previous_vtk_position = None
                         self._roc_finalized = False
+                        self._roc_resources_finalized = False
 
                     def _setEventInformation(self, x, y, ctrl, shift, key, repeat=0, keysum=None):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            return
                         super()._setEventInformation(x, y, ctrl, shift, key, repeat, keysum)
                         if self._roc_mouse_move_dispatch:
                             self._roc_drag_previous_vtk_position = _rebase_vtk_mouse_move(
                                 self._Iren, self._roc_drag_previous_vtk_position,
                             )
 
+                    def TimerEvent(self):
+                        # QTimer may already have a queued timeout when shutdown
+                        # starts. Never forward it into a finalized native interactor.
+                        if not self._roc_finalized and not self._roc_resources_finalized:
+                            super().TimerEvent()
+
+                    def paintEvent(self, event):
+                        # QVTK's implementation calls Interactor.Render() directly.
+                        # A queued paint after RenderWindow.Finalize() is unsafe.
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().paintEvent(event)
+
+                    def resizeEvent(self, event):
+                        # QVTK's base resize handler calls SetSize/ConfigureEvent
+                        # on native VTK objects; ignore queued resize events after
+                        # teardown has begun.
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().resizeEvent(event)
+
+                    def wheelEvent(self, event):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().wheelEvent(event)
+
+                    def enterEvent(self, event):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().enterEvent(event)
+
+                    def leaveEvent(self, event):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().leaveEvent(event)
+
+                    def keyPressEvent(self, event):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().keyPressEvent(event)
+
+                    def keyReleaseEvent(self, event):
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        super().keyReleaseEvent(event)
+
+                    def CursorChangedEvent(self, obj, event):
+                        if not self._roc_finalized and not self._roc_resources_finalized:
+                            super().CursorChangedEvent(obj, event)
+
+                    def ShowCursor(self):
+                        if not self._roc_finalized and not self._roc_resources_finalized:
+                            super().ShowCursor()
+
                     def mousePressEvent(self, event):
+                        if self._roc_finalized:
+                            event.accept()
+                            return
                         self._roc_drag_previous_vtk_position = None
                         style = None
                         try:
@@ -989,6 +1065,9 @@ class InstrumentWorkspaceWidget(QWidget):
                             self._roc_drag_previous_vtk_position = None
 
                     def mouseMoveEvent(self, event):
+                        if self._roc_finalized:
+                            event.accept()
+                            return
                         self._roc_mouse_move_dispatch = True
                         try:
                             super().mouseMoveEvent(event)
@@ -996,24 +1075,82 @@ class InstrumentWorkspaceWidget(QWidget):
                             self._roc_mouse_move_dispatch = False
 
                     def mouseReleaseEvent(self, event):
+                        if self._roc_finalized:
+                            event.accept()
+                            return
                         try:
                             super().mouseReleaseEvent(event)
                         finally:
                             self._roc_drag_previous_vtk_position = None
 
-                    def closeEvent(self, event):
-                        if not self._roc_finalized:
-                            self._roc_finalized = True
+                    def prepare_for_shutdown(self):
+                        """Stop Qt-driven VTK timer callbacks before scene destruction."""
+                        if self._roc_finalized:
+                            return
+                        self._roc_finalized = True
+                        try:
+                            timer = getattr(self, "_Timer", None)
+                            if timer is not None:
+                                timer.stop()
+                        except RuntimeError:
+                            pass
+                        try:
+                            self.setUpdatesEnabled(False)
+                        except RuntimeError:
+                            pass
+
+                    def finalize_vtk_resources(self):
+                        """Release interactor and OpenGL render window exactly once."""
+                        if self._roc_resources_finalized:
+                            return
+                        # Set the guard before touching native VTK objects: an
+                        # event or QObject callback re-entering teardown must not
+                        # call RenderWindow.Finalize() a second time.
+                        self._roc_resources_finalized = True
+                        self.prepare_for_shutdown()
+                        interactor = getattr(self, "_Iren", None)
+                        if interactor is not None:
                             try:
-                                timer = getattr(self, "_Timer", None)
-                                if timer is not None:
-                                    timer.stop()
-                            except RuntimeError:
+                                style = interactor.GetInteractorStyle()
+                                if style is not None:
+                                    try:
+                                        style.StopState()
+                                    except Exception:
+                                        pass
+                                    try:
+                                        style.ReleaseFocus()
+                                    except Exception:
+                                        pass
+                                interactor.Disable()
+                            except Exception:
                                 pass
-                            super().closeEvent(event)
+                            try:
+                                interactor.TerminateApp()
+                            except Exception:
+                                pass
+                        try:
+                            render_window = self.GetRenderWindow()
+                            if render_window is not None:
+                                render_window.Finalize()
+                        except Exception:
+                            pass
+
+                    def closeEvent(self, event):
+                        # QVTKRenderWindowInteractor.closeEvent() calls its own
+                        # RenderWindow.Finalize().  The workspace owns teardown
+                        # and has already finalized the same native window in
+                        # shutdown_vtk(); calling the base implementation here
+                        # would finalize it twice and can crash in OpenGL drivers.
+                        # Closing/hiding the 3D subwindow alone must not destroy
+                        # the workspace-owned scene; the resources remain reusable.
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
                         event.accept()
 
                 canvas = _TrackedQVTK(parent)
+                from roc_mcs.gui.components.qt_window_utils import point_sized_font
+                canvas.setFont(point_sized_font(parent, fallback=9.0))
                 canvas.setObjectName("instrumentKinematicsVTKCanvas")
                 canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 canvas.setMouseTracking(True)
@@ -1091,6 +1228,11 @@ class InstrumentWorkspaceWidget(QWidget):
                     tools.camera_axis_direction_requested.connect(scene.set_camera_axis)
                     tools.perspective_view_requested.connect(scene.set_isometric_view)
                     panel.scene = scene
+                    tools.beam_appearance_changed.connect(
+                        lambda values, vtk_scene=scene, toolbar=tools:
+                        self._queue_toolbar_beam_appearance(values, vtk_scene, toolbar)
+                    )
+                    scene.set_beam_appearance(tools.beam_appearance)
                     panel.destroyed.connect(
                         lambda _object=None, vtk_scene=scene: vtk_scene.finalize()
                     )
@@ -1182,6 +1324,119 @@ class InstrumentWorkspaceWidget(QWidget):
             scene.commit(vtk_prepared, preserve_camera=True)
         self._install_panel_figures(prepared)
         self._geometry = geometry
+
+    @property
+    def beam_appearance(self) -> dict:
+        panel = self._view_panels.get("d")
+        tools = getattr(panel, "tools_widget", None) if panel is not None else None
+        return tools.beam_appearance if tools is not None else {}
+
+    def _queue_toolbar_beam_appearance(self, values: dict, scene, tools) -> None:
+        """Coalesce rapid slider drags into bounded VTK scene rebuilds."""
+        if self._vtk_shutdown:
+            return
+        self._pending_beam_appearance = dict(values or {})
+        self._pending_beam_appearance_scene = scene
+        self._pending_beam_appearance_tools = tools
+        self._beam_appearance_timer.start()
+
+    def _flush_toolbar_beam_appearance(self) -> None:
+        values = self._pending_beam_appearance
+        scene = self._pending_beam_appearance_scene
+        tools = self._pending_beam_appearance_tools
+        self._pending_beam_appearance = None
+        self._pending_beam_appearance_scene = None
+        self._pending_beam_appearance_tools = None
+        if values is not None and scene is not None and tools is not None:
+            self._apply_toolbar_beam_appearance(values, scene, tools)
+
+    def _apply_toolbar_beam_appearance(self, values: dict, scene, tools) -> None:
+        """Apply live toolbar changes without allowing a VTK error to escape a Qt slot."""
+        previous = scene.beam_appearance
+        try:
+            scene.set_beam_appearance(values)
+        except Exception as exc:
+            tools.set_beam_appearance(previous, emit=False)
+            try:
+                tools.setToolTip(
+                    "Не удалось применить оформление лучей; сохранено предыдущее. "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            except RuntimeError:
+                pass
+            return
+        self.beam_appearance_changed.emit(tools.beam_appearance)
+
+    def set_beam_appearance(self, values: dict | None) -> None:
+        """Apply one validated beam style to toolbar, VTK scene and persistence view."""
+        from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
+            normalize_beam_appearance,
+        )
+        panel = self._view_panels.get("d")
+        if panel is None:
+            return
+        tools = getattr(panel, "tools_widget", None)
+        scene = getattr(panel, "scene", None)
+        normalized = normalize_beam_appearance(values)
+        self._beam_appearance_timer.stop()
+        self._pending_beam_appearance = None
+        self._pending_beam_appearance_scene = None
+        self._pending_beam_appearance_tools = None
+        if scene is not None:
+            scene.set_beam_appearance(normalized)
+        if tools is not None:
+            tools.set_beam_appearance(normalized, emit=False)
+
+    def shutdown_vtk(self) -> None:
+        """Orderly, idempotent shutdown of the embedded QVTK/OpenGL resources."""
+        if self._vtk_shutdown:
+            return
+        self._vtk_shutdown = True
+        try:
+            self._beam_appearance_timer.stop()
+        except RuntimeError:
+            pass
+        self._pending_beam_appearance = None
+        self._pending_beam_appearance_scene = None
+        self._pending_beam_appearance_tools = None
+        panel = self._view_panels.get("d")
+        if panel is None:
+            return
+        canvas = getattr(panel, "canvas", None)
+        scene = getattr(panel, "scene", None)
+        # 0. Stop queued toolbar camera commands before the scene is detached.
+        tools = getattr(panel, "tools_widget", None)
+        if tools is not None:
+            prepare_tools = getattr(tools, "prepare_for_shutdown", None)
+            if callable(prepare_tools):
+                try:
+                    prepare_tools()
+                except Exception:
+                    pass
+        # 1. Stop Qt timer callbacks while the interactor and render window live.
+        if canvas is not None:
+            prepare = getattr(canvas, "prepare_for_shutdown", None)
+            if callable(prepare):
+                try:
+                    prepare()
+                except RuntimeError:
+                    pass
+        # 2. Detach VTK widgets/actors/renderers from the still-live window.
+        if scene is not None:
+            try:
+                scene.finalize()
+            except Exception:
+                # Teardown must continue even if an individual VTK prop is stale.
+                pass
+            panel.scene = None
+        # 3. Disable the interactor and finalize its render window last.
+        if canvas is not None:
+            finalize = getattr(canvas, "finalize_vtk_resources", None)
+            if callable(finalize):
+                try:
+                    finalize()
+                except RuntimeError:
+                    pass
 
     def export_composite(self, geometry, path) -> None:
         from matplotlib.backends.backend_agg import FigureCanvasAgg

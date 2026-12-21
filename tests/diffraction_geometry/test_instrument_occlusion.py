@@ -39,7 +39,7 @@ def test_full_width_obstacle_blocks_entire_beam_and_preserves_counterfactual_sig
     ), dtype=float)
     result = _trace(blocker)
 
-    assert result["ray_count"] > 0
+    assert result["projected_facet_count"] > 0
     assert result["occluded_fraction"] == pytest.approx(1.0, abs=1e-10)
     assert result["visible_faces"]  # green beam exists up to the blocker
     assert result["shadow_contact_faces"]  # visible red patch marks interception
@@ -179,8 +179,9 @@ def test_projected_occluder_facets_are_clipped_to_source_detector_slab_and_proje
             np.dot(u, np.roll(v, -1)) - np.dot(v, np.roll(u, -1))
         ))
 
-    # The two projected triangles exactly tile the 2 × 4 mm blocker silhouette.
-    assert sum(area(poly) for poly in projected) == pytest.approx(8.0, abs=1e-10)
+    # The source beam is only 2 × 2 mm. The larger 2 × 4 mm obstacle
+    # silhouette is correctly clipped to the actual illuminated ray bundle.
+    assert sum(area(poly) for poly in projected) == pytest.approx(4.0, abs=1e-10)
     # A surface behind the detector is clipped away and cannot cast a forward shadow.
     behind = blocker.copy()
     behind[:, 0] = 12.0
@@ -189,3 +190,66 @@ def test_projected_occluder_facets_are_clipped_to_source_detector_slab_and_proje
         detector_center_lab_mm=(10.0, 0.0, 0.0),
         detector_radial_lab=(1.0, 0.0, 0.0),
     )
+
+
+def test_continuous_shadow_boundary_is_independent_of_legacy_resolution():
+    """The geometric contour must not change when the old ray-grid knob changes."""
+    blocker = np.asarray((
+        (5.0, -2.0, 0.0), (5.0, 2.0, 0.0),
+        (5.0, 2.0, 2.0), (5.0, -2.0, 2.0),
+    ), dtype=float)
+    results = [
+        _trace(blocker, resolution=value)
+        for value in (4, 8, 14, 32, 64)
+    ]
+    assert all(result["projection_model"] == "continuous_planar_facets" for result in results)
+    assert [result["occluded_fraction"] for result in results] == pytest.approx(
+        [0.5] * len(results), abs=1.0e-12,
+    )
+    # The same polygonal output is produced regardless of the retained
+    # compatibility argument; there is no coarse/fine tessellation trade-off.
+    reference = results[0]
+    for result in results[1:]:
+        assert len(result["visible_detector"]) == len(reference["visible_detector"])
+        assert len(result["shadow_detector"]) == len(reference["shadow_detector"])
+        for first, second in zip(result["visible_detector"], reference["visible_detector"], strict=True):
+            assert np.allclose(first, second, atol=1.0e-12)
+        for first, second in zip(result["shadow_detector"], reference["shadow_detector"], strict=True):
+            assert np.allclose(first, second, atol=1.0e-12)
+
+
+def test_oblique_source_face_is_the_actual_upstream_datum_for_shadow_projection():
+    """Projection starts from the tilted physical source face, not a beam-normal cap."""
+    direction = np.asarray((1.0, 0.0, 0.0), dtype=float)
+    normal = np.asarray((1.0, 0.0, 0.35), dtype=float)
+    normal /= np.linalg.norm(normal)
+    u = np.asarray((0.0, 1.0, 0.0), dtype=float)
+    v = np.cross(normal, u)
+    v /= np.linalg.norm(v)
+    center = np.asarray((0.0, 0.0, 0.0), dtype=float)
+    source = np.asarray((
+        center - u - v,
+        center + u - v,
+        center + u + v,
+        center - u + v,
+    ), dtype=float)
+    # A finite vertical blocker covers exactly the positive-v half of the
+    # source's projected ray cross-section after parallel projection.
+    blocker = np.asarray((
+        (5.0, -10.0, 0.0), (5.0, 10.0, 0.0),
+        (5.0, 10.0, 10.0), (5.0, -10.0, 10.0),
+    ), dtype=float)
+    result = split_parallel_beam_by_occluders(
+        source, direction,
+        detector_center_lab_mm=(10.0, 0.0, 0.0),
+        detector_azimuth_deg=0.0,
+        detector_matrix_size_mm=20.0,
+        occluder_polygons_lab_mm=(blocker,),
+        resolution=14,
+    )
+    assert result["projection_model"] == "continuous_planar_facets"
+    assert 0.0 < result["occluded_fraction"] < 1.0
+    assert result["visible_detector"] and result["shadow_detector"]
+    # Every shadow detector cap lies on the actual detector plane.
+    for polygon in result["shadow_detector"]:
+        assert np.allclose(polygon[:, 0], 10.0 - 0.025, atol=1.0e-9)

@@ -312,6 +312,13 @@ class InstrumentKinematicsWindow(QMainWindow):
         except Exception:
             # Closing the instrument workbench must not be blocked by settings I/O.
             pass
+        # The embedded VTK timer/interactor must be stopped before Qt destroys
+        # the QVTK widget or its OpenGL context. This is intentionally explicit
+        # rather than relying on QObject destruction order.
+        try:
+            self.workspace.shutdown_vtk()
+        except Exception:
+            pass
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ layout
@@ -375,6 +382,9 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.workspace.set_scan_session(self.scan_session)
         self.workspace.scan_capture_requested.connect(self._capture_detector_scan)
         self.workspace.restore_scan_requested.connect(self._restore_detector_scan)
+        self.workspace.beam_appearance_changed.connect(
+            lambda _values: self._schedule_ui_preferences_save()
+        )
         self.main_splitter.addWidget(self.workspace)
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setStretchFactor(0, 0)
@@ -2673,6 +2683,14 @@ class InstrumentKinematicsWindow(QMainWindow):
             self.workspace.restore_scans_panel_state(
                 visible=scans_visible, height=scans_height,
             )
+            beam_appearance = preferences.get("beam_appearance")
+            if isinstance(beam_appearance, dict):
+                try:
+                    self.workspace.set_beam_appearance(beam_appearance)
+                except (TypeError, ValueError, RuntimeError):
+                    # Invalid visual preferences must not prevent the instrument
+                    # workbench from opening with its validated defaults.
+                    pass
         finally:
             self._restoring_ui_preferences = False
 
@@ -2709,6 +2727,9 @@ class InstrumentKinematicsWindow(QMainWindow):
             preferences["sidebar_visible"] = bool(self.sidebar_toggle_button.isChecked())
             preferences["scans_panel_visible"] = not self.workspace.scans_panel.isHidden()
             preferences["scans_panel_height"] = int(self.workspace.scans_panel_height())
+            beam_appearance = self.workspace.beam_appearance
+            if beam_appearance:
+                preferences["beam_appearance"] = beam_appearance
             preferences["parameter_sections_expanded"] = {
                 key: section.isExpanded() for key, section in self._sections.items()
             }

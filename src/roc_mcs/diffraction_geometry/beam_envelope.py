@@ -168,14 +168,17 @@ def _specimen_face_footprints(
     center: np.ndarray,
     axes: np.ndarray,
     half_sizes: np.ndarray,
+    *,
+    entering: bool = True,
 ) -> tuple[tuple[int, np.ndarray, np.ndarray], ...]:
-    """Return the exact convex ray-bundle footprint clipped to each entry face.
+    """Return convex ray-bundle footprints clipped to actual specimen faces.
 
-    The finite phase-space bundle is sampled on a deterministic stratified
-    lattice. Intersections are grouped by physical entry face, convex-hulled
-    within that face, and clipped to its exact rectangular boundary. Each face
-    is handled independently; no hull is ever formed from points belonging
-    to different faces. The footprint is a geometric approximation at the
+    ``entering=True`` selects faces crossed in the inward direction;
+    ``entering=False`` selects the downstream exit faces. The finite
+    phase-space bundle is sampled on a deterministic stratified lattice.
+    Intersections are grouped by physical face, convex-hulled within that face,
+    and clipped to its exact rectangular boundary. Each face is handled
+    independently; the footprint is a geometric support approximation at the
     stated phase-space sampling density, not an intensity distribution.
     """
     origins = np.asarray(ray_origins, dtype=float).reshape((-1, 3))
@@ -194,8 +197,8 @@ def _specimen_face_footprints(
             outward_normal = sign * axis_normal
             face_center = center + sign * half_sizes[axis_index] * axis_normal
             denominators = directions @ outward_normal
-            # Only rays entering this face contribute to its illuminated patch.
-            candidate = denominators < -_EPS
+            # Inward and outward crossings are separate physical boundaries.
+            candidate = denominators < -_EPS if entering else denominators > _EPS
             if not np.any(candidate):
                 continue
             distances = np.full(len(origins), np.nan, dtype=float)
@@ -246,6 +249,7 @@ class BeamBranchEnvelope:
     specimen_entry_polygon: np.ndarray
     specimen_entry_face: int | None
     specimen_face_patches: tuple[tuple[int, np.ndarray, np.ndarray], ...]
+    specimen_exit_face_patches: tuple[tuple[int, np.ndarray, np.ndarray], ...]
     output_width_mm: float
     output_height_mm: float
     equivalent_input_width_mm: float
@@ -679,10 +683,19 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
                         )
                         footprint_origins.append(origin)
                         footprint_directions.append(direction_sample)
+        footprint_origins_array = np.asarray(footprint_origins, dtype=float)
+        footprint_directions_array = np.asarray(footprint_directions, dtype=float)
         specimen_face_patches = _specimen_face_footprints(
-            np.asarray(footprint_origins, dtype=float),
-            np.asarray(footprint_directions, dtype=float),
+            footprint_origins_array,
+            footprint_directions_array,
             st.sample_center, st.sample_rotation, specimen_half_sizes,
+            entering=True,
+        )
+        specimen_exit_face_patches = _specimen_face_footprints(
+            footprint_origins_array,
+            footprint_directions_array,
+            st.sample_center, st.sample_rotation, specimen_half_sizes,
+            entering=False,
         )
         specimen_points = (
             np.vstack([patch[1] for patch in specimen_face_patches])
@@ -741,6 +754,7 @@ def build_beam_envelope(g: InstrumentGeometry, trace) -> BeamEnvelope:
             specimen_entry_polygon=specimen_polygon,
             specimen_entry_face=face_value,
             specimen_face_patches=specimen_face_patches,
+            specimen_exit_face_patches=specimen_exit_face_patches,
             output_width_mm=output_width,
             output_height_mm=output_height,
             equivalent_input_width_mm=equivalent_input_width,

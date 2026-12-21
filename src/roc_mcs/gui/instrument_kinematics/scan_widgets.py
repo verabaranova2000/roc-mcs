@@ -3,12 +3,13 @@ from __future__ import annotations
 """Filmstrip, Z-aligned scan comparison and session manager widgets."""
 
 from datetime import datetime
+import math
 from pathlib import Path
 from html import escape
 
 import numpy as np
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QBrush, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QBrush, QImage, QPainter, QPen, QPixmap, QPalette
 from PyQt6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QGraphicsScene, QGraphicsView, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from roc_mcs.gui.components.icon_provider import svg_icon
+from roc_mcs.gui.components.qt_window_utils import point_sized_font
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, theme_colors
 from .scan_session import (DetectorScanSnapshot, ScanSession,
@@ -68,8 +70,17 @@ class _ScanCard(QFrame):
         super().__init__(parent)
         self.snapshot = snapshot
         self.setObjectName("instrumentScanCard")
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        # The card frame is painted directly instead of using QSS.  This avoids
+        # runtime stylesheet parser differences across Qt 6 minor versions and
+        # keeps the thumbnail's pixel area independent of style-engine padding.
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._selected = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Native/QVTK font configurations may expose a pixel-sized QFont with
+        # pointSizeF() == -1.  Give the card a valid point font before any
+        # derived labels or native popups inspect it.
+        self.setFont(point_sized_font(parent if isinstance(parent, QWidget) else self, fallback=9.0))
         self.setFixedWidth(SCAN_CARD_WIDTH_PX)
         self.setMinimumHeight(188)
         layout = QVBoxLayout(self)
@@ -87,6 +98,9 @@ class _ScanCard(QFrame):
         self.title.setContentsMargins(0, 0, 0, 0)
         self.title.setWordWrap(True)
         self.title.setObjectName("instrumentScanCardTitle")
+        title_font = point_sized_font(self, fallback=8.0)
+        title_font.setPointSizeF(8.0)
+        self.title.setFont(title_font)
         layout.addWidget(self.title)
         z = snapshot.detector_z_mm
         md = snapshot.metadata
@@ -104,6 +118,9 @@ class _ScanCard(QFrame):
         self.details.setContentsMargins(0, 0, 0, 0)
         self.details.setObjectName("instrumentScanCardDetails")
         self.details.setWordWrap(True)
+        details_font = point_sized_font(self, fallback=7.0)
+        details_font.setPointSizeF(7.0)
+        self.details.setFont(details_font)
         layout.addWidget(self.details)
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt override
@@ -119,13 +136,26 @@ class _ScanCard(QFrame):
         super().mouseDoubleClickEvent(event)
 
     def set_selected(self, selected: bool) -> None:
-        border = "palette(highlight)" if selected else "palette(mid)"
-        self.setStyleSheet(
-            f"QFrame#instrumentScanCard{{border:1px solid {border};border-radius:4px;"
-            "background:palette(base);}}"
-            "QLabel#instrumentScanCardTitle{font-size:8px;font-weight:600;}"
-            "QLabel#instrumentScanCardDetails{font-size:7px;color:palette(mid); }"
+        self._selected = bool(selected)
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt override
+        """Paint a compact theme-aware card border without a style sheet."""
+        painter = QPainter(self)
+        if not painter.isActive():
+            return
+        palette = self.palette()
+        fill = palette.color(QPalette.ColorRole.Base)
+        border_role = (
+            QPalette.ColorRole.Highlight if self._selected else QPalette.ColorRole.Mid
         )
+        border = palette.color(border_role)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), fill)
+        painter.setBrush(fill)
+        painter.setPen(QPen(border, 1.6 if self._selected else 0.8))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 4.0, 4.0)
+        painter.end()
 
 
 class _ZAlignedView(QGraphicsView):
@@ -453,6 +483,7 @@ class ScanFilmstripWidget(QWidget):
         root.setSpacing(3)
 
         toolbar = QWidget(self)
+        self.toolbar = toolbar
         toolbar.setObjectName("instrumentScansToolbar")
         row = QHBoxLayout(toolbar)
         row.setContentsMargins(3, 1, 3, 1)
@@ -609,25 +640,67 @@ class ScanFilmstripWidget(QWidget):
         dialog.show()
 
     def apply_theme(self, theme: str | None = None) -> None:
+        """Apply the shared palette without a cascading QSS parser on scan cards.
+
+        The cards paint their own frame with QPainter.  Using a parent
+        stylesheet here needlessly re-parsed every card during theme changes
+        and teardown, and made platform-specific QSS diagnostics difficult to
+        attribute.  Palette roles provide the same theme behaviour without
+        installing a stylesheet on the filmstrip/card subtree.
+        """
         self._theme = apply_widget_palette(self, theme or self._theme)
+        # Pixel-sized host/application fonts have pointSizeF() == -1. Qt can
+        # emit QFont::setPointSize(-1) when a native child derives a point font
+        # during close/cleanup. Normalise only invalid fonts; valid user fonts
+        # remain untouched throughout the Scans subtree.
+        for target in (self, *self.findChildren(QWidget)):
+            try:
+                point_size = float(target.font().pointSizeF())
+                if not math.isfinite(point_size) or point_size <= 0.0:
+                    target.setFont(point_sized_font(target, fallback=8.0))
+            except (RuntimeError, TypeError, ValueError, OverflowError):
+                continue
         colors = theme_colors(self._theme)
-        self.setStyleSheet(
-            f"QWidget#instrumentScansPanel{{background:{colors['window']};}}"
-            f"QWidget#instrumentScansToolbar{{background:{colors['window']};}}"
-            f"QWidget#instrumentScansToolbar QToolButton{{color:{colors['text']};border:1px solid transparent;"
-            f"border-radius:3px;padding:2px 6px;font-size:9px;}}"
-            f"QWidget#instrumentScansToolbar QToolButton:hover{{background:{colors['hover']};"
-            f"border-color:{colors['border']};}}"
-            f"QLabel#instrumentScansEmpty{{color:{colors['muted']};font-size:9px;}}"
-        )
+        panel_palette = self.palette()
+        panel_palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+        panel_palette.setColor(QPalette.ColorRole.Base, QColor(colors["base"]))
+        panel_palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+        self.setPalette(panel_palette)
+        self.setAutoFillBackground(True)
+
+        toolbar_palette = self.toolbar.palette() if hasattr(self, "toolbar") else self.palette()
+        toolbar_palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
+        toolbar_palette.setColor(QPalette.ColorRole.Base, QColor(colors["window"]))
+        toolbar_palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+        toolbar_palette.setColor(QPalette.ColorRole.Text, QColor(colors["text"]))
+        if hasattr(self, "toolbar"):
+            self.toolbar.setPalette(toolbar_palette)
+            self.toolbar.setAutoFillBackground(True)
+
+        for label, colour in (
+            (self.title_label, colors["text"]),
+            (self.count_label, colors["muted"]),
+            (self.empty_label, colors["muted"]),
+            (self.visible_legend, "#37A989"),
+            (self.shadow_legend, "#CF7653"),
+        ):
+            palette = label.palette()
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(colour))
+            palette.setColor(QPalette.ColorRole.Text, QColor(colour))
+            label.setPalette(palette)
+            label.setFont(point_sized_font(label, fallback=8.0))
+        for button in (self.manager_button, self.z_align_button):
+            palette = button.palette()
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor(colors["text"]))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
+            button.setPalette(palette)
+            button.setFont(point_sized_font(button, fallback=8.0))
         self.manager_button.setIcon(svg_icon(
             ICON_DIR / "scan_manager.svg", color=colors["text"], widget=self.manager_button,
         ))
         self.z_align_button.setIcon(svg_icon(
             ICON_DIR / "scan_z_align.svg", color=colors["text"], widget=self.z_align_button,
         ))
-        self.visible_legend.setStyleSheet("color:#37a989;font-size:9px;")
-        self.shadow_legend.setStyleSheet("color:#cf7653;font-size:9px;")
         self.z_view.setBackgroundBrush(QBrush(QColor(colors["base"])))
         if self._session is not None:
             self.refresh()

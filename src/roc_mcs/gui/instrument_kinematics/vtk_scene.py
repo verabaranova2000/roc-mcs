@@ -13,6 +13,11 @@ import math
 from typing import Any
 
 import numpy as np
+from scipy.spatial import ConvexHull, QhullError
+
+from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
+    normalize_beam_appearance,
+)
 
 
 # Solid groups participating in outgoing-beam occlusion.  Kept as a shared
@@ -57,6 +62,108 @@ class InstrumentSceneData:
     # Exposed so snapshots and future tools consume the same geometry rather
     # than independently rebuilding a subtly different occluder approximation.
     diffracted_beam: Any | None = None
+
+
+def _convex_volume_facets(points, *, tolerance_mm: float = 1.0e-9) -> tuple[np.ndarray, ...]:
+    """Triangulated boundary of a finite convex beam segment.
+
+    This is used only to construct display surfaces between *physical* end
+    patches.  The end patches themselves are retained as input vertices, so
+    the hull cannot introduce a cap on an unrelated nominal sample plane.
+    """
+    values = np.asarray(points, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 3 or len(values) < 4:
+        return ()
+    if not np.isfinite(values).all():
+        return ()
+    unique = np.unique(np.round(values / max(tolerance_mm, 1.0e-12)).astype(np.int64), axis=0)
+    if len(unique) < 4:
+        return ()
+    points_unique = unique.astype(np.float64) * max(tolerance_mm, 1.0e-12)
+    try:
+        hull = ConvexHull(points_unique)
+    except QhullError:
+        return ()
+    if float(hull.volume) <= 1.0e-12:
+        return ()
+    facets: list[np.ndarray] = []
+    for simplex in hull.simplices:
+        triangle = points_unique[np.asarray(simplex, dtype=int)]
+        area2 = float(np.linalg.norm(np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])))
+        if area2 > 1.0e-12:
+            facets.append(triangle)
+    return tuple(facets)
+
+
+def _branch_beam_segment_facets(branch) -> tuple[
+    tuple[np.ndarray, ...], tuple[np.ndarray, ...], tuple[np.ndarray, ...]
+]:
+    """Return incident, in-specimen and transmitted beam surface facets.
+
+    The incident segment ends on the sampled physical entry-face patches.
+    The internal segment is the convex support bounded by entry and exit
+    patches.  The transmitted segment starts on the actual exit faces and
+    ends on the detector plane.  No virtual X=0 cap is used when the specimen
+    is intersected.
+    """
+    direction = np.asarray(branch.exit_direction, dtype=np.float64)
+    norm = float(np.linalg.norm(direction))
+    if norm <= 1.0e-14:
+        return (), (), ()
+    direction /= norm
+    entry_patches = tuple(branch.specimen_face_patches or ())
+    exit_patches = tuple(getattr(branch, "specimen_exit_face_patches", ()) or ())
+    detector_polygon = np.asarray(branch.detector_polygon, dtype=np.float64)
+    incident_facets: list[np.ndarray] = []
+    interaction_points: list[np.ndarray] = []
+    exit_points: list[np.ndarray] = []
+
+    for _face_id, polygon, normal in entry_patches:
+        face = np.asarray(polygon, dtype=np.float64)
+        outward = np.asarray(normal, dtype=np.float64)
+        if face.ndim != 2 or face.shape[1] != 3 or len(face) < 3:
+            continue
+        if outward.shape == (3,) and np.all(np.isfinite(outward)):
+            # One tenth of a micron only prevents coincident z-fighting with
+            # the specimen surface. It is far below the detector pixel pitch.
+            face = face + 1.0e-4 * outward[None, :]
+        # The exit_corners are the actual monochromator wavefront section;
+        # connect them directly to the entry footprint on the real sample
+        # face. Projecting the face back to the source plane would collapse
+        # both ends onto one plane and create a zero-volume ribbon.
+        incident_facets.extend(_convex_volume_facets(
+            np.vstack((np.asarray(branch.exit_corners, dtype=np.float64), face))
+        ))
+        interaction_points.append(face)
+
+    for _face_id, polygon, normal in exit_patches:
+        face = np.asarray(polygon, dtype=np.float64)
+        outward = np.asarray(normal, dtype=np.float64)
+        if face.ndim != 2 or face.shape[1] != 3 or len(face) < 3:
+            continue
+        if outward.shape == (3,) and np.all(np.isfinite(outward)):
+            face = face + 1.0e-4 * outward[None, :]
+        exit_points.append(face)
+
+    interaction_facets: tuple[np.ndarray, ...] = ()
+    if interaction_points and exit_points:
+        interaction_facets = _convex_volume_facets(
+            np.vstack((*interaction_points, *exit_points))
+        )
+
+    transmitted_facets: tuple[np.ndarray, ...] = ()
+    if exit_points and detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
+        transmitted_facets = _convex_volume_facets(
+            np.vstack((*exit_points, detector_polygon))
+        )
+
+    # If the ray bundle misses the specimen, retain a continuous free-space
+    # source-to-detector envelope instead of drawing a false sample contact.
+    if not entry_patches and detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
+        transmitted_facets = _convex_volume_facets(
+            np.vstack((np.asarray(branch.exit_corners, dtype=np.float64), detector_polygon))
+        )
+    return tuple(incident_facets), interaction_facets, transmitted_facets
 
 
 def _polygon(points) -> np.ndarray:
@@ -256,7 +363,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     }
     translucent: dict[str, list[np.ndarray]] = {
         "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
-        "diffracted_illuminated": [], "diffracted_beam": [],
+        "beam_interaction": [], "diffracted_illuminated": [], "diffracted_beam": [],
         "diffracted_shadow_beam": [], "diffracted_shadow_contact": [],
         "diffracted_detector": [], "diffracted_detector_shadow": [],
     }
@@ -1021,33 +1128,37 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         ]
         optical_points = np.vstack([part for part in optical_parts if len(part)])
 
-    # Finite volume envelopes: exit plane, sample plane, side rays and detector
-    # plane are the surfaces returned by build_beam_envelope(), not an arbitrary
-    # cone/beam approximation.  The incidence decal offset is visual-only.
+    # Finite beam volumes terminate and restart on the *actual* oriented
+    # specimen faces.  The old sample_plane_polygon was the LAB X=0 reference
+    # section, not necessarily a physical crystal face; drawing it as a cap
+    # produced the visible gap/penetration when the sample was tilted.
     if beam_envelope is not None:
         for branch, material in zip(beam_envelope.branches, ("beam", "kalpha2")):
-            surfaces = [branch.exit_corners]
-            if len(branch.sample_plane_polygon) >= 3:
-                surfaces.append(branch.sample_plane_polygon)
-            if len(branch.sample_edge_rays) == 4:
-                for index in range(4):
-                    nxt = (index + 1) % 4
-                    surfaces.append(np.asarray((
-                        branch.exit_corners[index], branch.exit_corners[nxt],
-                        branch.sample_edge_rays[nxt], branch.sample_edge_rays[index],
-                    )))
-            if len(branch.detector_polygon) >= 3:
-                surfaces.append(branch.detector_polygon)
-            for surface in surfaces:
-                add_translucent(material, surface)
-            if len(branch.sample_edge_rays) == 4:
-                for start, end in zip(branch.exit_corners, branch.sample_edge_rays):
-                    add_line(material, (start, end))
-            for polygon in (branch.exit_corners, branch.sample_plane_polygon, branch.detector_polygon):
-                if len(polygon) >= 3:
-                    add_line(material, np.vstack((polygon, polygon[0])))
+            incident_facets, interaction_facets, transmitted_facets = (
+                _branch_beam_segment_facets(branch)
+            )
+            for facet in incident_facets:
+                add_translucent(material, facet)
+            for facet in interaction_facets:
+                add_translucent("beam_interaction", facet)
+            for facet in transmitted_facets:
+                add_translucent(material, facet)
+
+            # Crisp outlines are placed on the same physical face patch used
+            # by the volume mesh, with only a 0.0001 mm z-fighting offset.
             for _face_id, polygon, normal in branch.specimen_face_patches:
-                add_translucent(material, np.asarray(polygon) + 0.05 * np.asarray(normal))
+                patch = np.asarray(polygon, dtype=np.float64) + 1.0e-4 * np.asarray(normal)[None, :]
+                if len(patch) >= 3:
+                    add_line(material, np.vstack((patch, patch[0])))
+            for _face_id, polygon, normal in getattr(branch, "specimen_exit_face_patches", ()):
+                patch = np.asarray(polygon, dtype=np.float64) + 1.0e-4 * np.asarray(normal)[None, :]
+                if len(patch) >= 3:
+                    add_line(material, np.vstack((patch, patch[0])))
+            if not branch.specimen_face_patches:
+                if len(branch.exit_corners) >= 3:
+                    add_line(material, np.vstack((branch.exit_corners, branch.exit_corners[0])))
+                if len(branch.detector_polygon) >= 3:
+                    add_line(material, np.vstack((branch.detector_polygon, branch.detector_polygon[0])))
 
     # A diffracted bundle is displayed only for a current pose satisfying the
     # elastic Ewald condition; the calculation panel separately reports the
@@ -1486,6 +1597,8 @@ class InstrumentKinematicsVTKScene:
         self._detail_caption_actor = None
         self._initial_camera_direction = (1.7, -2.3, 1.6)
         self._camera_state = None
+        self._beam_appearance = normalize_beam_appearance(None)
+        self._finalized = False
 
         # Small orientation triad is an independent VTK widget. It never
         # intercepts scene navigation and remains in the same LAB convention.
@@ -1511,15 +1624,54 @@ class InstrumentKinematicsVTKScene:
     def renderer(self):
         return self._renderer
 
+    @property
+    def beam_appearance(self) -> dict:
+        from copy import deepcopy
+        return deepcopy(self._beam_appearance)
+
+    def set_beam_appearance(self, values: dict | None) -> None:
+        """Rebuild the VTK scene with new visual parameters, preserving geometry/camera."""
+        if getattr(self, "_finalized", False):
+            return
+        normalized = normalize_beam_appearance(values)
+        if normalized == self._beam_appearance:
+            return
+        previous = self._beam_appearance
+        self._beam_appearance = normalized
+        try:
+            prepared = self.prepare(self._geometry, self._theme)
+            self.commit(prepared, preserve_camera=True)
+        except Exception:
+            # Keep the last working appearance if VTK actor preparation fails.
+            self._beam_appearance = previous
+            raise
+
     def prepare(self, geometry, theme: str | None = None):
         """Build all numerical primitives and VTK actors without changing the live scene."""
+        if getattr(self, "_finalized", False):
+            raise RuntimeError("Нельзя перестраивать завершённую VTK-сцену.")
         theme_key = str(theme or self._theme).strip().lower()
         if theme_key not in {"light", "dark"}:
             theme_key = "light"
+        style = normalize_beam_appearance(getattr(self, "_beam_appearance", None))
         data = build_instrument_scene_data(geometry, theme_key)
         from roc_mcs.gui.instrument_kinematics.plotting import _plot_theme
         colors = _plot_theme(theme_key)
         colors.update(_vtk_mechanical_palette(theme_key))
+        shadow_color = (
+            style["outgoing_color"] if style["shadow_mode"] == "same"
+            else style["shadow_color"]
+        )
+        colors.update({
+            "beam": style["incident_color"],
+            "kalpha2": style["incident_color"],
+            "diffracted_illuminated": style["interaction_color"],
+            "diffracted_volume": style["interaction_color"],
+            "beam_interaction": style["interaction_color"],
+            "diffracted_beam": style["outgoing_color"],
+            "diffracted_detector": style["outgoing_color"],
+            "diffracted_shadow": shadow_color,
+        })
         actors = []
         material_colors = {"monochromator": "mono"}
         surface_finish = {
@@ -1551,23 +1703,33 @@ class InstrumentKinematicsVTKScene:
                     ambient=ambient, diffuse=diffuse, specular=specular,
                 ))
         opacity = {
-            "beam": 0.11, "kalpha2": 0.11, "sensor": 0.42,
+            "beam": style["incident_opacity"],
+            "kalpha2": style["incident_opacity"],
+            "sensor": 0.42,
             "diffraction_plane": 0.22,
-            "diffracted_illuminated": 0.28, "diffracted_beam": 0.15,
-            "diffracted_detector": 0.40, "diffracted_detector_shadow": 0.48,
-            "diffracted_shadow_beam": 0.17, "diffracted_shadow_contact": 0.78,
+            "diffracted_illuminated": style["interaction_opacity"],
+            "beam_interaction": style["interaction_opacity"],
+            "diffracted_beam": style["outgoing_opacity"],
+            "diffracted_detector": style["outgoing_opacity"],
+            "diffracted_detector_shadow": style["shadow_opacity"],
+            "diffracted_shadow_beam": style["shadow_opacity"],
+            "diffracted_shadow_contact": style["shadow_opacity"],
+        }
+        shadow_materials = {
+            "diffracted_shadow_beam", "diffracted_shadow_contact",
+            "diffracted_detector_shadow",
         }
         for material, polygons in data.translucent.items():
-            if polygons:
-                color_key = "diffracted_shadow" if material in {
-                    "diffracted_shadow_beam", "diffracted_shadow_contact",
-                    "diffracted_detector_shadow"
-                } else material
-                color = colors.get(color_key, colors["beam"])
-                actors.append(self._poly_actor(
-                    polygons, color, opacity=opacity[material],
-                    ambient=0.55, diffuse=0.40, specular=0.02,
-                ))
+            if not polygons:
+                continue
+            if style["shadow_mode"] == "hidden" and material in shadow_materials:
+                continue
+            color_key = "diffracted_shadow" if material in shadow_materials else material
+            color = colors.get(color_key, colors["beam"])
+            actors.append(self._poly_actor(
+                polygons, color, opacity=opacity.get(material, 1.0),
+                ambient=0.55, diffuse=0.40, specular=0.02,
+            ))
         line_width = {
             "housing": 0.85, "housing_seam": 0.75,
             "omega_scale_minor": 1.0, "omega_scale_major": 1.35,
@@ -1587,18 +1749,40 @@ class InstrumentKinematicsVTKScene:
             "sample_outline": colors["text"],
             "diffraction_plane": colors["diffraction_plane"],
             "diffraction_plane_primary": colors["diffraction_plane"],
-            "diffracted_beam": colors["diffracted_beam"],
-            "diffracted_shadow": colors["diffracted_shadow"],
+            "beam": style["incident_color"],
+            "kalpha2": style["incident_color"],
+            "diffracted_beam": style["outgoing_color"],
+            "diffracted_shadow": shadow_color,
+        }
+        line_opacity = {
+            "beam": style["incident_opacity"],
+            "kalpha2": style["incident_opacity"],
+            "diffracted_beam": style["outgoing_opacity"],
+            "diffracted_shadow": style["shadow_opacity"],
         }
         for material, paths in data.lines.items():
-            if paths:
-                actors.append(self._line_actor(
-                    paths, main_line_colors.get(material, colors.get(material, colors["muted"])),
-                    width=line_width.get(material, 1.0), opacity=0.98,
-                ))
+            if not paths:
+                continue
+            if style["shadow_mode"] == "hidden" and material == "diffracted_shadow":
+                continue
+            actors.append(self._line_actor(
+                paths, main_line_colors.get(material, colors.get(material, colors["muted"])),
+                width=line_width.get(material, 1.0),
+                opacity=line_opacity.get(material, 0.98),
+            ))
         for point, material, radius in data.markers:
+            if style["shadow_mode"] == "hidden" and material in {"diffracted_shadow", "diffracted_shadow_contact"}:
+                continue
             color = colors.get(material, colors["muted"])
-            actors.append(self._sphere_actor(point, radius, color))
+            if material in {"beam", "kalpha2"}:
+                marker_opacity = style["incident_opacity"]
+            elif material == "diffracted_beam":
+                marker_opacity = style["outgoing_opacity"]
+            elif material in {"diffracted_shadow", "diffracted_shadow_contact"}:
+                marker_opacity = style["shadow_opacity"]
+            else:
+                marker_opacity = 1.0
+            actors.append(self._sphere_actor(point, radius, color, opacity=marker_opacity))
         for point, label, material in data.labels:
             actors.append(self._label_actor(
                 point, label, colors.get(material, colors["text"]),
@@ -1695,6 +1879,8 @@ class InstrumentKinematicsVTKScene:
         layer fails, the previous complete scene (including the inset) is
         restored; no half-updated diffraction overlay can remain on screen.
         """
+        if getattr(self, "_finalized", False):
+            raise RuntimeError("Нельзя фиксировать изменения в завершённой VTK-сцене.")
         if not prepared or not isinstance(prepared, dict):
             raise TypeError("VTK scene preparation payload is invalid")
 
@@ -1909,7 +2095,7 @@ class InstrumentKinematicsVTKScene:
         prop.SetLighting(False)
         return actor
 
-    def _sphere_actor(self, point, radius: float, color: str):
+    def _sphere_actor(self, point, radius: float, color: str, *, opacity: float = 1.0):
         source = self._vtk["vtkSphereSource"]()
         source.SetCenter(*map(float, point))
         source.SetRadius(max(0.15, float(radius)))
@@ -1922,6 +2108,7 @@ class InstrumentKinematicsVTKScene:
         actor.GetProperty().SetColor(*_rgb(color))
         actor.GetProperty().SetAmbient(0.30)
         actor.GetProperty().SetDiffuse(0.70)
+        actor.GetProperty().SetOpacity(float(max(0.0, min(1.0, opacity))))
         return actor
 
     def _label_actor(self, point, label: str, color: str, *, font_size=12):
@@ -2044,32 +2231,65 @@ class InstrumentKinematicsVTKScene:
         self._render_window.Render()
 
     def finalize(self) -> None:
-        """Release both render layers, actors and widget resources on teardown."""
-        if self._axes_widget is not None:
+        """Idempotently detach every VTK prop/renderer before the Qt GL widget dies."""
+        if getattr(self, "_finalized", False):
+            return
+        self._finalized = True
+
+        axes_widget, self._axes_widget = self._axes_widget, None
+        if axes_widget is not None:
             try:
-                self._axes_widget.SetEnabled(0)
-                self._axes_widget.SetInteractor(None)
+                axes_widget.SetEnabled(0)
             except Exception:
                 pass
-            self._axes_widget = None
-        for actor in self._actors:
-            if actor is self._caption_actor:
-                self._renderer.RemoveViewProp(actor)
-            else:
-                self._renderer.RemoveActor(actor)
-        for actor in self._detail_actors:
-            if actor is self._detail_caption_actor:
-                self._detail_renderer.RemoveViewProp(actor)
-            else:
-                self._detail_renderer.RemoveActor(actor)
+            try:
+                axes_widget.SetInteractor(None)
+            except Exception:
+                pass
+
+        main_renderer = self._renderer
+        detail_renderer = self._detail_renderer
+        for actor in tuple(self._actors):
+            try:
+                if actor is self._caption_actor:
+                    main_renderer.RemoveViewProp(actor)
+                else:
+                    main_renderer.RemoveActor(actor)
+            except Exception:
+                pass
+        for actor in tuple(self._detail_actors):
+            try:
+                if actor is self._detail_caption_actor:
+                    detail_renderer.RemoveViewProp(actor)
+                else:
+                    detail_renderer.RemoveActor(actor)
+            except Exception:
+                pass
         self._actors.clear()
         self._detail_actors.clear()
-        self._detail_renderer.SetDraw(0)
+
         try:
-            self._render_window.RemoveRenderer(self._detail_renderer)
+            if detail_renderer is not None:
+                detail_renderer.SetDraw(0)
         except Exception:
             pass
+        render_window = self._render_window
+        if render_window is not None:
+            for renderer in (detail_renderer, main_renderer):
+                if renderer is None:
+                    continue
+                try:
+                    render_window.RemoveRenderer(renderer)
+                except Exception:
+                    pass
+
         self._scene_data = None
         self._geometry = None
         self._caption_actor = None
         self._detail_caption_actor = None
+        self._cube_axes = None
+        self._renderer = None
+        self._detail_renderer = None
+        self._interactor = None
+        self._render_window = None
+

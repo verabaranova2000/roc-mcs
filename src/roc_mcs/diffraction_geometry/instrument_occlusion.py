@@ -259,140 +259,21 @@ def project_occluder_polygons_to_detector(
     detector_center_lab_mm: Iterable[float],
     detector_radial_lab: Iterable[float],
 ) -> tuple[np.ndarray, ...]:
-    """Project opaque mesh facets onto a detector plane along a parallel beam.
+    """Project opaque mesh facets onto the detector along the finite beam.
 
-    Each face is triangulated, clipped to the finite slab bounded by the
-    outgoing source plane and detector plane, then projected parallel to the
-    beam direction.  The returned polygons are exact silhouettes of the
-    supplied planar mesh facets (up to floating-point tolerance).  Detector
-    bounds are intentionally not applied here; consumers may clip/rasterise
-    the polygons for their own active-area geometry.
+    The upstream clipping plane is the *actual specimen exit-face plane*,
+    not a plane normal to the beam through the source centroid. This matters
+    when the specimen is tilted: each parallel ray starts on a different
+    point of that oblique physical face. All consumers (Scans and 3D) use the
+    same projected facet records produced by ``_projected_occluder_facets``.
     """
-    source = np.asarray(source_polygon_lab_mm, dtype=np.float64)
-    if source.ndim != 2 or source.shape[1] != 3 or len(source) < 3:
-        return ()
-    direction = np.asarray(tuple(direction_lab), dtype=np.float64)
-    radial = np.asarray(tuple(detector_radial_lab), dtype=np.float64)
-    detector_center = np.asarray(tuple(detector_center_lab_mm), dtype=np.float64)
-    if (direction.shape != (3,) or radial.shape != (3,) or detector_center.shape != (3,)
-            or not np.isfinite(direction).all() or not np.isfinite(radial).all()
-            or not np.isfinite(detector_center).all()):
-        raise ValueError("Геометрия проекции препятствий содержит некорректные 3D-векторы.")
-    direction_norm = float(np.linalg.norm(direction))
-    radial_norm = float(np.linalg.norm(radial))
-    if direction_norm <= 1.0e-12 or radial_norm <= 1.0e-12:
-        raise ValueError("Направление пучка и нормаль детектора должны быть ненулевыми.")
-    direction = direction / direction_norm
-    radial = radial / radial_norm
-    denominator = float(np.dot(direction, radial))
-    if denominator <= 1.0e-10:
-        return ()
-
-    source_center = np.mean(source, axis=0)
-    source_plane_bound = float(np.dot(source_center, direction))
-    detector_plane_bound = float(np.dot(detector_center, radial))
-    projected: list[np.ndarray] = []
-
-    for face in (() if occluder_polygons_lab_mm is None else occluder_polygons_lab_mm):
-        points = np.asarray(face, dtype=np.float64)
-        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 3:
-            continue
-        if not np.isfinite(points).all():
-            raise ValueError("Поверхность препятствия содержит нечисловые координаты.")
-        # Scene occluders are convex planar faces (triangles, quads and convex
-        # polygon caps); the fan is exact for these authored primitives.
-        for index in range(1, len(points) - 1):
-            triangle = points[[0, index, index + 1]]
-            if float(np.linalg.norm(np.cross(
-                triangle[1] - triangle[0], triangle[2] - triangle[0]
-            ))) <= 1.0e-12:
-                continue
-            clipped = _clip_polygon_to_halfspace_3d(
-                triangle, direction, source_plane_bound, keep_positive=True,
-            )
-            if len(clipped) < 3:
-                continue
-            clipped = _clip_polygon_to_halfspace_3d(
-                clipped, radial, detector_plane_bound, keep_positive=False,
-            )
-            if len(clipped) < 3:
-                continue
-
-            projected_points = []
-            valid = True
-            for point in clipped:
-                distance = float(np.dot(detector_center - point, radial) / denominator)
-                if distance < -1.0e-7:
-                    valid = False
-                    break
-                projected_points.append(point + max(0.0, distance) * direction)
-            if not valid or len(projected_points) < 3:
-                continue
-            polygon = np.asarray(projected_points, dtype=np.float64)
-            # Ignore edge-on facets: their projection has zero area and cannot
-            # occlude a finite detector area by themselves.
-            relative = polygon - polygon[0]
-            area_vector = np.zeros(3, dtype=np.float64)
-            for vertex_index in range(1, len(relative) - 1):
-                area_vector += np.cross(relative[vertex_index], relative[vertex_index + 1])
-            if float(np.linalg.norm(area_vector)) <= 1.0e-10:
-                continue
-            projected.append(polygon)
-    return tuple(projected)
-
-
-def _triangulate(polygons: Iterable[np.ndarray]) -> np.ndarray:
-    triangles: list[np.ndarray] = []
-    for polygon in polygons:
-        points = np.asarray(polygon, dtype=np.float64)
-        if points.ndim != 2 or points.shape[1] != 3 or len(points) < 3:
-            continue
-        for index in range(1, len(points) - 1):
-            tri = points[[0, index, index + 1]]
-            if float(np.linalg.norm(np.cross(tri[1] - tri[0], tri[2] - tri[0]))) > 1.0e-10:
-                triangles.append(tri)
-    return np.asarray(triangles, dtype=np.float64).reshape((-1, 3, 3))
-
-
-def _first_ray_hit(origin: np.ndarray, direction: np.ndarray, triangles: np.ndarray,
-                   max_distance: float) -> tuple[float | None, np.ndarray | None]:
-    """Two-sided Möller–Trumbore ray/triangle query; nearest positive hit wins."""
-    if len(triangles) == 0:
-        return None, None
-    v0 = triangles[:, 0]
-    edge1 = triangles[:, 1] - v0
-    edge2 = triangles[:, 2] - v0
-    pvec = np.cross(np.broadcast_to(direction, edge2.shape), edge2)
-    det = np.einsum("ij,ij->i", edge1, pvec)
-    valid = np.abs(det) > 1.0e-11
-    inv_det = np.zeros_like(det)
-    inv_det[valid] = 1.0 / det[valid]
-    tvec = origin[None, :] - v0
-    u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
-    qvec = np.cross(tvec, edge1)
-    v = np.einsum("ij,j->i", qvec, direction) * inv_det
-    distance = np.einsum("ij,ij->i", edge2, qvec) * inv_det
-    valid &= (u >= -1.0e-9) & (v >= -1.0e-9) & (u + v <= 1.0 + 1.0e-9)
-    valid &= (distance > 1.0e-4) & (distance < float(max_distance) - 1.0e-4)
-    if not np.any(valid):
-        return None, None
-    nearest = float(np.min(distance[valid]))
-    return nearest, origin + nearest * direction
-
-
-def _fan_triangle_grid(a: np.ndarray, b: np.ndarray, c: np.ndarray, resolution: int):
-    """Yield a barycentric triangular grid and its consistently tiled cells."""
-    points: dict[tuple[int, int], np.ndarray] = {}
-    for i in range(resolution + 1):
-        for j in range(resolution + 1 - i):
-            points[(i, j)] = a + (i / resolution) * (b - a) + (j / resolution) * (c - a)
-    cells: list[tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = []
-    for i in range(resolution):
-        for j in range(resolution - i):
-            cells.append(((i, j), (i + 1, j), (i, j + 1)))
-            if i + j <= resolution - 2:
-                cells.append(((i + 1, j), (i, j + 1), (i + 1, j + 1)))
-    return points, cells
+    records, _frame = _projected_occluder_facets(
+        source_polygon_lab_mm, direction_lab, occluder_polygons_lab_mm,
+        detector_center_lab_mm=detector_center_lab_mm,
+        detector_radial_lab=detector_radial_lab,
+    )
+    return tuple(np.asarray(record["detector_polygon"], dtype=np.float64)
+                 for record in records)
 
 
 def _clip_to_detector_square(local_polygon: np.ndarray, half_size: float) -> np.ndarray:
@@ -420,6 +301,284 @@ def _clip_to_detector_square(local_polygon: np.ndarray, half_size: float) -> np.
     return np.asarray(polygon, dtype=np.float64).reshape((-1, 2)) if len(polygon) >= 3 else np.empty((0, 2))
 
 
+def _signed_area_2d(polygon: np.ndarray) -> float:
+    values = np.asarray(polygon, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 2 or len(values) < 3:
+        return 0.0
+    return 0.5 * float(
+        np.dot(values[:, 0], np.roll(values[:, 1], -1))
+        - np.dot(values[:, 1], np.roll(values[:, 0], -1))
+    )
+
+
+def _clean_convex_polygon_2d(polygon: np.ndarray, *, tolerance: float = 1.0e-10) -> np.ndarray:
+    values = np.asarray(polygon, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 2 or len(values) < 3:
+        return np.empty((0, 2), dtype=np.float64)
+    compact: list[np.ndarray] = []
+    for point in values:
+        if not np.isfinite(point).all():
+            return np.empty((0, 2), dtype=np.float64)
+        if not compact or float(np.linalg.norm(point - compact[-1])) > tolerance:
+            compact.append(point.copy())
+    if len(compact) > 1 and float(np.linalg.norm(compact[0] - compact[-1])) <= tolerance:
+        compact.pop()
+    if len(compact) < 3:
+        return np.empty((0, 2), dtype=np.float64)
+    result = np.asarray(compact, dtype=np.float64)
+    area = _signed_area_2d(result)
+    if abs(area) <= tolerance * tolerance:
+        return np.empty((0, 2), dtype=np.float64)
+    if area < 0.0:
+        result = result[::-1].copy()
+    return result
+
+
+def _clip_convex_polygon_halfspace_2d(
+    polygon: np.ndarray,
+    normal: np.ndarray,
+    bound: float,
+    *,
+    keep_greater: bool,
+    tolerance: float = 1.0e-10,
+) -> np.ndarray:
+    """Sutherland–Hodgman clipping against n·x >= bound or <= bound."""
+    points = np.asarray(polygon, dtype=np.float64)
+    n = np.asarray(normal, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2 or len(points) < 3 or n.shape != (2,):
+        return np.empty((0, 2), dtype=np.float64)
+    output: list[np.ndarray] = []
+    previous = points[-1]
+    previous_value = float(np.dot(previous, n) - bound)
+    previous_inside = (previous_value >= -tolerance if keep_greater
+                       else previous_value <= tolerance)
+    for current in points:
+        current_value = float(np.dot(current, n) - bound)
+        current_inside = (current_value >= -tolerance if keep_greater
+                          else current_value <= tolerance)
+        if current_inside != previous_inside:
+            denominator = previous_value - current_value
+            if abs(denominator) > 1.0e-15:
+                fraction = previous_value / denominator
+                output.append(previous + fraction * (current - previous))
+        if current_inside:
+            output.append(current.copy())
+        previous, previous_value, previous_inside = current, current_value, current_inside
+    return _clean_convex_polygon_2d(np.asarray(output, dtype=np.float64))
+
+
+def _intersect_convex_polygons_2d(subject: np.ndarray, clipper: np.ndarray) -> np.ndarray:
+    result = _clean_convex_polygon_2d(subject)
+    clip = _clean_convex_polygon_2d(clipper)
+    if len(result) < 3 or len(clip) < 3:
+        return np.empty((0, 2), dtype=np.float64)
+    for first, second in zip(clip, np.roll(clip, -1, axis=0)):
+        edge = second - first
+        inward = np.asarray((-edge[1], edge[0]), dtype=np.float64)
+        result = _clip_convex_polygon_halfspace_2d(
+            result, inward, float(np.dot(inward, first)), keep_greater=True,
+        )
+        if len(result) < 3:
+            break
+    return result
+
+
+def _difference_convex_polygon_2d(subject: np.ndarray, clipper: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Partition convex ``subject`` into disjoint convex pieces outside ``clipper``."""
+    remaining = _clean_convex_polygon_2d(subject)
+    clip = _clean_convex_polygon_2d(clipper)
+    if len(remaining) < 3:
+        return ()
+    if len(clip) < 3:
+        return (remaining,)
+    outside: list[np.ndarray] = []
+    for first, second in zip(clip, np.roll(clip, -1, axis=0)):
+        edge = second - first
+        inward = np.asarray((-edge[1], edge[0]), dtype=np.float64)
+        bound = float(np.dot(inward, first))
+        piece_outside = _clip_convex_polygon_halfspace_2d(
+            remaining, inward, bound, keep_greater=False,
+        )
+        if len(piece_outside) >= 3:
+            outside.append(piece_outside)
+        remaining = _clip_convex_polygon_halfspace_2d(
+            remaining, inward, bound, keep_greater=True,
+        )
+        if len(remaining) < 3:
+            break
+    return tuple(outside)
+
+
+def _append_side_faces(
+    target: list[np.ndarray], start: np.ndarray, end: np.ndarray,
+) -> None:
+    first = np.asarray(start, dtype=np.float64)
+    second = np.asarray(end, dtype=np.float64)
+    if first.shape != second.shape or first.ndim != 2 or first.shape[1] != 3 or len(first) < 3:
+        return
+    for index in range(len(first)):
+        following = (index + 1) % len(first)
+        quad = np.asarray((first[index], first[following], second[following], second[index]))
+        if float(np.linalg.norm(np.cross(quad[1] - quad[0], quad[2] - quad[0]))) > 1.0e-12:
+            target.append(quad)
+
+
+def _projected_occluder_facets(
+    source_polygon_lab_mm: np.ndarray,
+    direction_lab: Iterable[float],
+    occluder_polygons_lab_mm: Iterable[np.ndarray],
+    *,
+    detector_center_lab_mm: Iterable[float],
+    detector_radial_lab: Iterable[float],
+):
+    """Build clipped, depth-aware projected facets in beam-transverse coordinates.
+
+    A 2-D coordinate q=(u·r,v·r) identifies one parallel ray. The source
+    point on that ray is obtained from the *tilted physical exit plane*; each
+    triangle contributes a convex silhouette and an affine first-hit distance
+    t(q). Those same records drive the detector mask and the 3-D volume split.
+    """
+    source = np.asarray(source_polygon_lab_mm, dtype=np.float64)
+    k = np.asarray(tuple(direction_lab), dtype=np.float64)
+    detector_center = np.asarray(tuple(detector_center_lab_mm), dtype=np.float64)
+    radial = np.asarray(tuple(detector_radial_lab), dtype=np.float64)
+    if (source.ndim != 2 or source.shape[1] != 3 or len(source) < 3
+            or k.shape != (3,) or detector_center.shape != (3,) or radial.shape != (3,)
+            or not np.isfinite(source).all() or not np.isfinite(k).all()
+            or not np.isfinite(detector_center).all() or not np.isfinite(radial).all()):
+        return [], None
+    kn = float(np.linalg.norm(k))
+    rn = float(np.linalg.norm(radial))
+    if kn <= 1.0e-12 or rn <= 1.0e-12:
+        return [], None
+    k = k / kn
+    radial = radial / rn
+    detector_denominator = float(np.dot(radial, k))
+    if detector_denominator <= 1.0e-10:
+        return [], None
+
+    source_normal = np.cross(source[1] - source[0], source[2] - source[0])
+    source_normal_norm = float(np.linalg.norm(source_normal))
+    if source_normal_norm <= 1.0e-12:
+        return [], None
+    source_normal /= source_normal_norm
+    source_denominator = float(np.dot(source_normal, k))
+    if source_denominator < 0.0:
+        source_normal = -source_normal
+        source_denominator = -source_denominator
+    if source_denominator <= 1.0e-10:
+        # The ray bundle is tangent to the source face: no well-conditioned
+        # one-to-one mapping from transverse coordinates to that face exists.
+        return [], None
+    source_bound = float(np.dot(source_normal, source[0]))
+    detector_bound = float(np.dot(radial, detector_center))
+
+    reference = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
+    if abs(float(np.dot(reference, k))) > 0.92:
+        reference = np.asarray((0.0, 1.0, 0.0), dtype=np.float64)
+    beam_u = np.cross(k, reference)
+    beam_u /= max(float(np.linalg.norm(beam_u)), 1.0e-15)
+    beam_v = np.cross(k, beam_u)
+
+    def source_points_from_q(q_values: np.ndarray) -> np.ndarray:
+        q = np.asarray(q_values, dtype=np.float64)
+        base = q[:, :1] * beam_u[None, :] + q[:, 1:2] * beam_v[None, :]
+        axial = (source_bound - base @ source_normal) / source_denominator
+        return base + axial[:, None] * k[None, :]
+
+    def detector_points_from_source(source_points: np.ndarray) -> np.ndarray:
+        distance = (detector_bound - source_points @ radial) / detector_denominator
+        return source_points + distance[:, None] * k[None, :]
+
+    source_q = _clean_convex_polygon_2d(np.column_stack((source @ beam_u, source @ beam_v)))
+    if len(source_q) < 3:
+        return [], None
+    source_area = abs(_signed_area_2d(source_q))
+    if source_area <= 1.0e-14:
+        return [], None
+
+    records: list[dict[str, np.ndarray | float | tuple]] = []
+    for face_index, face in enumerate(() if occluder_polygons_lab_mm is None else occluder_polygons_lab_mm):
+        polygon = np.asarray(face, dtype=np.float64)
+        if polygon.ndim != 2 or polygon.shape[1] != 3 or len(polygon) < 3:
+            continue
+        if not np.isfinite(polygon).all():
+            raise ValueError("Поверхность препятствия содержит нечисловые координаты.")
+        # Instrument surfaces in this model are planar convex facets. Fan
+        # triangulation preserves the exact polygon for triangles/quads.
+        for triangle_index in range(1, len(polygon) - 1):
+            triangle = polygon[[0, triangle_index, triangle_index + 1]]
+            normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
+            normal_norm = float(np.linalg.norm(normal))
+            if normal_norm <= 1.0e-12:
+                continue
+            normal /= normal_norm
+            depth_denominator = float(np.dot(normal, k))
+            if abs(depth_denominator) <= 1.0e-10:
+                # An edge-on triangle has a zero-area silhouette in this view.
+                continue
+            clipped = _clip_polygon_to_halfspace_3d(
+                triangle, source_normal, source_bound, keep_positive=True,
+            )
+            if len(clipped) < 3:
+                continue
+            clipped = _clip_polygon_to_halfspace_3d(
+                clipped, radial, detector_bound, keep_positive=False,
+            )
+            if len(clipped) < 3:
+                continue
+            q_polygon = _clean_convex_polygon_2d(
+                np.column_stack((clipped @ beam_u, clipped @ beam_v))
+            )
+            if len(q_polygon) < 3:
+                continue
+            q_polygon = _intersect_convex_polygons_2d(q_polygon, source_q)
+            if len(q_polygon) < 3:
+                continue
+            if abs(_signed_area_2d(q_polygon)) <= 1.0e-13:
+                continue
+
+            plane_bound = float(np.dot(normal, triangle[0]))
+
+            def hit_distance(q_values):
+                starts = source_points_from_q(np.asarray(q_values, dtype=np.float64).reshape((-1, 2)))
+                return (plane_bound - starts @ normal) / depth_denominator
+
+            depth_origin = float(hit_distance(np.asarray(((0.0, 0.0),)))[0])
+            depth_u = float(hit_distance(np.asarray(((1.0, 0.0),)))[0]) - depth_origin
+            depth_v = float(hit_distance(np.asarray(((0.0, 1.0),)))[0]) - depth_origin
+            coefficients = np.asarray((depth_u, depth_v, depth_origin), dtype=np.float64)
+            depths = q_polygon @ coefficients[:2] + coefficients[2]
+            if not np.isfinite(depths).all() or np.min(depths) < -1.0e-7:
+                continue
+            source_patch = source_points_from_q(q_polygon)
+            detector_patch = detector_points_from_source(source_patch)
+            if not np.isfinite(detector_patch).all():
+                continue
+            records.append({
+                "q_polygon": q_polygon,
+                "depth_coefficients": coefficients,
+                "detector_polygon": detector_patch,
+                "face_index": (int(face_index), int(triangle_index - 1)),
+            })
+
+    frame = {
+        "direction": k,
+        "radial": radial,
+        "beam_u": beam_u,
+        "beam_v": beam_v,
+        "source_normal": source_normal,
+        "source_bound": source_bound,
+        "source_denominator": source_denominator,
+        "detector_bound": detector_bound,
+        "detector_denominator": detector_denominator,
+        "source_q": source_q,
+        "source_points_from_q": source_points_from_q,
+        "detector_points_from_source": detector_points_from_source,
+    }
+    return records, frame
+
+
 def split_parallel_beam_by_occluders(
     source_polygon_lab_mm: np.ndarray,
     direction_lab: np.ndarray,
@@ -430,186 +589,167 @@ def split_parallel_beam_by_occluders(
     occluder_polygons_lab_mm: Iterable[np.ndarray],
     resolution: int = 12,
 ) -> dict[str, object]:
-    """Split an outgoing parallel beam into clear and shadowed ray bundles.
+    """Split the beam by exact projected polygon silhouettes, not a ray grid.
 
-    Each sample ray is traced from the illuminated source polygon to the real
-    detector plane.  The first opaque-surface intersection terminates the
-    visible (green) segment; the remainder is retained as a red/orange
-    counterfactual segment.  Both footprints are clipped to the active sensor
-    square.  The finite grid approximates curved shadow boundaries with a
-    documented, deterministic spatial resolution; it is not an intensity or
-    diffraction calculation.
+    Each planar mesh facet is clipped to the finite source-face/detector slab
+    and projected parallel to the beam.  Convex polygon subtraction partitions
+    the source cross-section into clear regions and regions intercepted by the
+    nearest opaque facet.  The 3-D green and counterfactual shadow surfaces are
+    then lofted from those same polygons.  Detector masks are rasterised from
+    the same projected facets by ``project_occluder_polygons_to_detector``.
+
+    ``resolution`` is retained as a compatibility argument for old callers;
+    it no longer affects the geometric boundary.  Pixelisation occurs only
+    when the continuous polygons are rasterised onto the actual detector.
     """
-    source = np.asarray(source_polygon_lab_mm, dtype=np.float64)
-    direction = np.asarray(direction_lab, dtype=np.float64)
-    direction /= max(float(np.linalg.norm(direction)), 1.0e-15)
-    if source.ndim != 2 or source.shape[1] != 3 or len(source) < 3:
-        return {"visible_faces": (), "shadow_faces": (), "shadow_contact_faces": (),
-                "visible_detector": (), "shadow_detector": (),
-                "occluded_fraction": 0.0, "ray_count": 0}
-    triangles = _triangulate(occluder_polygons_lab_mm)
-    if len(triangles) == 0:
-        return {"visible_faces": (), "shadow_faces": (), "shadow_contact_faces": (),
-                "visible_detector": (), "shadow_detector": (),
-                "occluded_fraction": 0.0, "ray_count": 0}
-
-    # Every ray is parallel. Project each triangle once into the plane
-    # perpendicular to the beam and precompute its 2-D bounding box. A ray can
-    # only hit triangles whose projected box contains its transverse origin.
-    # This broad phase keeps scene updates responsive without changing the
-    # exact Möller–Trumbore narrow-phase result.
-    reference = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
-    if abs(float(np.dot(reference, direction))) > 0.92:
-        reference = np.asarray((0.0, 1.0, 0.0), dtype=np.float64)
-    beam_u = np.cross(direction, reference)
-    beam_u /= max(float(np.linalg.norm(beam_u)), 1.0e-15)
-    beam_v = np.cross(direction, beam_u)
-    projected_triangles = np.stack((
-        np.einsum("tij,j->ti", triangles, beam_u),
-        np.einsum("tij,j->ti", triangles, beam_v),
-    ), axis=-1)
-    projected_min = np.min(projected_triangles, axis=1) - 1.0e-8
-    projected_max = np.max(projected_triangles, axis=1) + 1.0e-8
-
-    def first_candidate_hit(origin: np.ndarray, max_distance: float):
-        point_2d = np.asarray((np.dot(origin, beam_u), np.dot(origin, beam_v)))
-        candidates = np.flatnonzero(np.all(point_2d >= projected_min, axis=1)
-                                    & np.all(point_2d <= projected_max, axis=1))
-        if len(candidates) == 0:
-            return None, None
-        return _first_ray_hit(origin, direction, triangles[candidates], max_distance)
-
+    del resolution  # legacy setting; the polygon geometry is resolution-free
     gamma = math.radians(float(detector_azimuth_deg))
-    radial = np.asarray((math.cos(gamma), math.sin(gamma), 0.0), dtype=float)
-    tangent = np.asarray((-math.sin(gamma), math.cos(gamma), 0.0), dtype=float)
-    up = np.asarray((0.0, 0.0, 1.0), dtype=float)
-    denominator = float(np.dot(direction, radial))
-    if denominator <= 1.0e-10:
-        return {"visible_faces": (), "shadow_faces": (), "shadow_contact_faces": (),
-                "visible_detector": (), "shadow_detector": (),
-                "occluded_fraction": 0.0, "ray_count": 0}
+    radial = np.asarray((math.cos(gamma), math.sin(gamma), 0.0), dtype=np.float64)
+    tangent = np.asarray((-math.sin(gamma), math.cos(gamma), 0.0), dtype=np.float64)
+    up = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
     detector_center = np.asarray(detector_center_lab_mm, dtype=np.float64)
     half_size = 0.5 * float(detector_matrix_size_mm)
+
+    records, frame = _projected_occluder_facets(
+        source_polygon_lab_mm, direction_lab, occluder_polygons_lab_mm,
+        detector_center_lab_mm=detector_center,
+        detector_radial_lab=radial,
+    )
+    source_q = np.asarray(frame["source_q"], dtype=np.float64) if frame else np.empty((0, 2))
+    if frame is None or len(source_q) < 3:
+        return {
+            "visible_faces": (), "shadow_faces": (), "shadow_contact_faces": (),
+            "visible_detector": (), "shadow_detector": (),
+            "occluded_fraction": 0.0, "projected_facet_count": 0,
+            "projection_model": "continuous_planar_facets",
+        }
+
+    source_from_q = frame["source_points_from_q"]
+    detector_from_source = frame["detector_points_from_source"]
+    k = np.asarray(frame["direction"], dtype=np.float64)
+    visible_regions: list[np.ndarray] = [source_q]
+    for record in records:
+        silhouette = np.asarray(record["q_polygon"], dtype=np.float64)
+        next_visible: list[np.ndarray] = []
+        for region in visible_regions:
+            next_visible.extend(_difference_convex_polygon_2d(region, silhouette))
+        visible_regions = next_visible
+        if not visible_regions:
+            break
+
+    # For each facet, retain only the part of its silhouette where no other
+    # projected facet lies closer to the source along the same ray.  Distance
+    # to a planar facet is affine in q, so this is another exact half-plane
+    # clip within each convex overlap region.
+    hit_regions: list[tuple[np.ndarray, np.ndarray]] = []
+    bbox_cache = [
+        (np.min(np.asarray(record["q_polygon"]), axis=0),
+         np.max(np.asarray(record["q_polygon"]), axis=0))
+        for record in records
+    ]
+    for index, record in enumerate(records):
+        initial = np.asarray(record["q_polygon"], dtype=np.float64)
+        regions = [initial]
+        coefficients_i = np.asarray(record["depth_coefficients"], dtype=np.float64)
+        for other_index, other in enumerate(records):
+            if other_index == index or not regions:
+                continue
+            other_min, other_max = bbox_cache[other_index]
+            this_min, this_max = bbox_cache[index]
+            if np.any(this_max < other_min - 1.0e-9) or np.any(other_max < this_min - 1.0e-9):
+                continue
+            clipper = np.asarray(other["q_polygon"], dtype=np.float64)
+            coefficients_other = np.asarray(other["depth_coefficients"], dtype=np.float64)
+            difference = coefficients_other - coefficients_i  # t_other - t_this
+            next_regions: list[np.ndarray] = []
+            for region in regions:
+                intersection = _intersect_convex_polygons_2d(region, clipper)
+                if len(intersection) < 3:
+                    next_regions.append(region)
+                    continue
+                next_regions.extend(_difference_convex_polygon_2d(region, clipper))
+                delta_norm = float(np.linalg.norm(difference[:2]))
+                if delta_norm <= 1.0e-12:
+                    # Equal-depth coplanar overlaps are assigned once by the
+                    # stable facet order; otherwise the nearer plane wins.
+                    if difference[2] > 1.0e-10 or (
+                        abs(float(difference[2])) <= 1.0e-10 and index < other_index
+                    ):
+                        next_regions.append(intersection)
+                else:
+                    nearer = _clip_convex_polygon_halfspace_2d(
+                        intersection, difference[:2], -float(difference[2]),
+                        keep_greater=True,
+                    )
+                    if len(nearer) >= 3:
+                        next_regions.append(nearer)
+            regions = next_regions
+        for region in regions:
+            if len(region) >= 3 and abs(_signed_area_2d(region)) > 1.0e-13:
+                hit_regions.append((region, coefficients_i))
+
     visible_faces: list[np.ndarray] = []
     shadow_faces: list[np.ndarray] = []
     shadow_contact_faces: list[np.ndarray] = []
     visible_detector: list[np.ndarray] = []
     shadow_detector: list[np.ndarray] = []
-    visible_face_keys: set[tuple] = set()
-    shadow_face_keys: set[tuple] = set()
-    shadow_contact_keys: set[tuple] = set()
-    cell_count = ray_count = 0
-    total_cross_section_area = shadowed_cross_section_area = 0.0
 
-    def add_unique(target: list[np.ndarray], keys: set[tuple], polygon: np.ndarray) -> None:
-        poly = np.asarray(polygon, dtype=np.float64)
-        if poly.ndim != 2 or poly.shape[1] != 3 or len(poly) < 3:
-            return
-        if float(np.linalg.norm(np.cross(poly[1] - poly[0], poly[2] - poly[0]))) <= 1.0e-10:
-            return
-        key_points = np.round(poly, decimals=6)
-        key = tuple(sorted(tuple(row) for row in key_points.tolist()))
-        if key not in keys:
-            keys.add(key)
-            target.append(poly)
+    def detector_display_patch(source_points: np.ndarray) -> np.ndarray:
+        projected = detector_from_source(source_points)
+        local = np.column_stack((
+            (projected - detector_center) @ tangent,
+            (projected - detector_center) @ up,
+        ))
+        clipped = _clip_to_detector_square(local, half_size)
+        if len(clipped) < 3:
+            return np.empty((0, 3), dtype=np.float64)
+        patch = (detector_center[None, :] + clipped[:, :1] * tangent[None, :]
+                 + clipped[:, 1:2] * up[None, :])
+        # Display-only offset toward the source; exact coordinates remain in
+        # detector metadata and are never modified by this renderer helper.
+        return patch - 0.025 * radial[None, :]
 
-    # The source polygon is convex (the diffraction builder forms a hull).
-    # A fan from its centroid avoids assuming a rectangular beam profile.
-    fan_center = np.mean(source, axis=0)
-    for edge_index in range(len(source)):
-        a = fan_center
-        b = source[edge_index]
-        c = source[(edge_index + 1) % len(source)]
-        grid, cells = _fan_triangle_grid(a, b, c, max(4, int(resolution)))
-        grid_keys = list(grid.keys())
-        grid_points = [grid[key] for key in grid_keys]
-        key_to_index = {key: i for i, key in enumerate(grid_keys)}
-        ray_data: list[tuple[float, np.ndarray, float | None, np.ndarray | None]] = []
-        for point in grid_points:
-            distance_to_detector = float(np.dot(detector_center - point, radial) / denominator)
-            if distance_to_detector <= 1.0e-8:
-                ray_data.append((distance_to_detector, point, None, None))
-                continue
-            hit_distance, hit_point = first_candidate_hit(point, distance_to_detector)
-            ray_data.append((distance_to_detector, point, hit_distance, hit_point))
-        for cell in cells:
-            indices = [key_to_index[key] for key in cell]
-            source_tri = np.asarray([grid_points[i] for i in indices], dtype=float)
-            detector_tri = np.asarray([
-                ray_data[i][1] + ray_data[i][0] * direction for i in indices
-            ], dtype=float)
-            if not np.isfinite(detector_tri).all() or np.any([ray_data[i][0] <= 0.0 for i in indices]):
-                continue
-            center = np.mean(source_tri, axis=0)
-            center_distance = float(np.dot(detector_center - center, radial) / denominator)
-            center_hit_distance, center_hit = first_candidate_hit(center, center_distance)
-            vertex_hits = [ray_data[i][2] is not None for i in indices]
-            blocked = center_hit_distance is not None or any(vertex_hits)
-            cell_area = 0.5 * float(np.linalg.norm(np.cross(
-                source_tri[1] - source_tri[0], source_tri[2] - source_tri[0]
-            )))
-            if cell_area <= 1.0e-14:
-                continue
-            total_cross_section_area += cell_area
-            cell_count += 1
-            ray_count += 1
-            if blocked:
-                shadowed_cross_section_area += cell_area
-                fallback_hit_distance = center_hit_distance
-                if fallback_hit_distance is None:
-                    candidates = [ray_data[i][2] for i in indices if ray_data[i][2] is not None]
-                    fallback_hit_distance = min(candidates) if candidates else 0.5 * center_distance
-                stop_points = []
-                for i in indices:
-                    hit_distance = ray_data[i][2]
-                    if hit_distance is None:
-                        hit_distance = fallback_hit_distance
-                    stop_points.append(ray_data[i][1] + float(hit_distance) * direction)
-                stop_tri = np.asarray(stop_points, dtype=float)
-            else:
-                stop_tri = detector_tri
-            # The green beam exists only up to the first obstacle intersection.
-            for i in range(3):
-                j = (i + 1) % 3
-                add_unique(visible_faces, visible_face_keys,
-                           np.asarray((source_tri[i], source_tri[j], stop_tri[j], stop_tri[i])))
-            # For a blocked cell, show a thin warning-coloured contact patch
-            # just upstream of the first opaque surface.  The opaque component
-            # can hide the counterfactual red volume behind it in a depth-tested
-            # renderer; this patch makes the physical interception explicit.
-            # Clear cells need no artificial end cap because the detector patch
-            # is rendered separately on the active matrix.
-            if blocked:
-                contact = stop_tri - 0.025 * direction[None, :]
-                add_unique(shadow_contact_faces, shadow_contact_keys, contact)
-                # The red/orange continuation is the signal that would have
-                # reached the sensor without the obstacle.
-                for i in range(3):
-                    j = (i + 1) % 3
-                    add_unique(shadow_faces, shadow_face_keys,
-                               np.asarray((stop_tri[i], stop_tri[j], detector_tri[j], detector_tri[i])))
-                add_unique(shadow_faces, shadow_face_keys, detector_tri)
+    for region in visible_regions:
+        source_patch = source_from_q(region)
+        detector_patch = detector_from_source(source_patch)
+        _append_side_faces(visible_faces, source_patch, detector_patch)
+        display_patch = detector_display_patch(source_patch)
+        if len(display_patch) >= 3:
+            visible_detector.append(display_patch)
 
-            detector_local = np.column_stack((
-                (detector_tri - detector_center) @ tangent,
-                (detector_tri - detector_center) @ up,
-            ))
-            clipped = _clip_to_detector_square(detector_local, half_size)
-            if len(clipped) >= 3:
-                patch = (detector_center[None, :] + clipped[:, :1] * tangent[None, :]
-                         + clipped[:, 1:2] * up[None, :])
-                # Display-only offset toward the source avoids coplanar
-                # z-fighting with the detector's physical active-window face.
-                patch = patch - 0.025 * radial[None, :]
-                (shadow_detector if blocked else visible_detector).append(patch)
+    for region, depth_coefficients in hit_regions:
+        source_patch = source_from_q(region)
+        depths = region @ depth_coefficients[:2] + depth_coefficients[2]
+        if not np.isfinite(depths).all() or np.min(depths) < -1.0e-7:
+            continue
+        hit_patch = source_patch + depths[:, None] * k[None, :]
+        detector_patch = detector_from_source(source_patch)
+        if not np.isfinite(hit_patch).all() or not np.isfinite(detector_patch).all():
+            continue
+        _append_side_faces(visible_faces, source_patch, hit_patch)
+        _append_side_faces(shadow_faces, hit_patch, detector_patch)
+        shadow_faces.append(detector_patch)
+        # Small source-side offset keeps the physical interception marker
+        # visible over the opaque surface without shifting its calculated hit.
+        contact = hit_patch - 0.025 * k[None, :]
+        shadow_contact_faces.append(contact)
+        display_patch = detector_display_patch(source_patch)
+        if len(display_patch) >= 3:
+            shadow_detector.append(display_patch)
 
+    source_area = abs(_signed_area_2d(source_q))
+    clear_area = sum(abs(_signed_area_2d(region)) for region in visible_regions)
+    occluded_fraction = min(1.0, max(0.0, 1.0 - clear_area / max(source_area, 1.0e-15)))
     return {
         "visible_faces": tuple(visible_faces),
         "shadow_faces": tuple(shadow_faces),
         "shadow_contact_faces": tuple(shadow_contact_faces),
         "visible_detector": tuple(visible_detector),
         "shadow_detector": tuple(shadow_detector),
-        "occluded_fraction": (float(shadowed_cross_section_area / total_cross_section_area)
-                               if total_cross_section_area > 0.0 else 0.0),
-        "ray_count": int(ray_count),
+        "occluded_fraction": float(occluded_fraction),
+        "projected_facet_count": int(len(records)),
+        "visible_region_count": int(len(visible_regions)),
+        "first_hit_region_count": int(len(hit_regions)),
+        "projection_model": "continuous_planar_facets",
     }
+

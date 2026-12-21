@@ -3,6 +3,7 @@ from __future__ import annotations
 """Compact plot tools; the 3D orientation flyout follows ROI Explorer's VTK UI."""
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QMenu, QSizePolicy, QToolButton, QWidget, QWidgetAction,
 )
@@ -12,6 +13,10 @@ from roc_mcs.gui.roi_explorer.map_tools_widget import SmartDropdownButton
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.theme import (
     apply_popup_theme, apply_widget_palette, resolve_theme, theme_colors,
+)
+from roc_mcs.gui.instrument_kinematics.beam_appearance import BeamAppearanceDialog
+from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
+    DEFAULT_BEAM_APPEARANCE, normalize_beam_appearance,
 )
 
 
@@ -64,6 +69,7 @@ class InstrumentPlotToolsWidget(QWidget):
     # Projection switching is deliberately not exposed as four extra toolbar buttons.
     projection_requested = pyqtSignal(bool)
     scan_capture_requested = pyqtSignal()
+    beam_appearance_changed = pyqtSignal(dict)
 
     _PLOT_BUTTON_SIZE = 32
     _VTK_BUTTON_SIZE = 27
@@ -79,6 +85,8 @@ class InstrumentPlotToolsWidget(QWidget):
         self._include_orientation = bool(include_orientation)
         self._capture_enabled = self._include_orientation if capture_enabled is None else bool(capture_enabled)
         self._scene_available = True
+        self._beam_appearance = normalize_beam_appearance(DEFAULT_BEAM_APPEARANCE)
+        self._beam_appearance_dialog: BeamAppearanceDialog | None = None
         self._button_size = self._VTK_BUTTON_SIZE if self._include_orientation else self._PLOT_BUTTON_SIZE
         self._icon_px = self._icon_size()
         self._pending_camera_preset = None
@@ -127,6 +135,9 @@ class InstrumentPlotToolsWidget(QWidget):
             self.capture_scan_button.clicked.connect(self.scan_capture_requested.emit)
             row.addWidget(self.capture_scan_button)
 
+        self.scene_objects_button = None
+        self.scene_objects_menu = None
+        self.beam_appearance_action = None
         self.orientation_button = None
         self.orientation_btn = None  # Name-compatible with ROI Explorer's VTK toolbar.
         self.orientation_menu = None
@@ -135,6 +146,7 @@ class InstrumentPlotToolsWidget(QWidget):
         self.camera_axis_buttons: dict[str, _DirectionalAxisButton] = {}
         self.projection_buttons: dict[str, QToolButton] = {}
         if self._include_orientation:
+            self._build_scene_objects_menu(row)
             self._build_orientation_menu(row)
         else:
             hint = QLabel("Колесо: масштаб  ·  средняя кнопка: панорамирование", self)
@@ -171,6 +183,92 @@ class InstrumentPlotToolsWidget(QWidget):
         if name:
             button.setObjectName(name)
         return button
+
+    @property
+    def beam_appearance(self) -> dict:
+        from copy import deepcopy
+        return deepcopy(self._beam_appearance)
+
+    def set_beam_appearance(self, values: dict | None, *, emit: bool = False) -> None:
+        """Synchronise the persistent editor and current 3D style."""
+        normalized = normalize_beam_appearance(values)
+        changed = normalized != self._beam_appearance
+        self._beam_appearance = normalized
+        dialog = self._beam_appearance_dialog
+        if dialog is not None:
+            try:
+                dialog.set_appearance(normalized, emit=False)
+            except RuntimeError:
+                self._beam_appearance_dialog = None
+        if changed and emit:
+            self.beam_appearance_changed.emit(self.beam_appearance)
+
+    def _build_scene_objects_menu(self, row: QHBoxLayout) -> None:
+        """Use the same SmartDropdownButton marker/icon convention as ROI Explorer."""
+        button = SmartDropdownButton(self)
+        button.setObjectName("vtkSceneObjectsButton")
+        button.setAutoRaise(True)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.setStyleSheet("SmartDropdownButton::menu-indicator { image: none; }")
+        button.setFixedSize(self._VTK_BUTTON_SIZE, self._VTK_BUTTON_SIZE)
+        button.setIconSize(QSize(self._icon_px, self._icon_px))
+        button.setToolTip("Дополнительные объекты 3D-сцены и оформление лучей")
+        button.setAccessibleName("Дополнительные объекты 3D-сцены")
+
+        menu = QMenu(button)
+        menu.setObjectName("InstrumentSceneObjectsMenu")
+        menu.setToolTipsVisible(True)
+        action = QAction("Отображение и оформление лучей…", menu)
+        action.setToolTip(
+            "Настроить цвет, прозрачность и способ отображения затенённой части пучка"
+        )
+        action.triggered.connect(self.open_beam_appearance_dialog)
+        menu.addAction(action)
+        button.setMenu(menu)
+        row.addWidget(button)
+
+        self.scene_objects_button = button
+        self.scene_objects_menu = menu
+        self.beam_appearance_action = action
+
+    def open_beam_appearance_dialog(self) -> None:
+        """Show or raise one persistent non-modal editor; never recreate it per click."""
+        dialog = self._beam_appearance_dialog
+        if dialog is not None:
+            try:
+                dialog.set_appearance(self._beam_appearance, emit=False)
+                if dialog.isVisible():
+                    dialog.raise_()
+                    dialog.activateWindow()
+                    return
+            except RuntimeError:
+                self._beam_appearance_dialog = None
+                dialog = None
+        owner = self.window()
+        dialog = BeamAppearanceDialog(self._beam_appearance, owner)
+        dialog.setObjectName("instrumentBeamAppearanceDialog")
+        dialog.appearance_changed.connect(self._on_beam_appearance_dialog_changed)
+        dialog.destroyed.connect(
+            lambda _obj=None, current=dialog:
+            setattr(self, "_beam_appearance_dialog", None)
+            if self._beam_appearance_dialog is current else None
+        )
+        self._beam_appearance_dialog = dialog
+        dialog.apply_theme(self._theme)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_beam_appearance_dialog_changed(self, values: dict) -> None:
+        try:
+            normalized = normalize_beam_appearance(values)
+        except (TypeError, ValueError):
+            return
+        if normalized == self._beam_appearance:
+            return
+        self._beam_appearance = normalized
+        self.beam_appearance_changed.emit(self.beam_appearance)
 
     def _build_orientation_menu(self, row: QHBoxLayout) -> None:
         """Recreate ROI Explorer's single standard-view dropdown and command strip."""
@@ -263,6 +361,19 @@ class InstrumentPlotToolsWidget(QWidget):
         elif request[0] == "perspective":
             self.perspective_view_requested.emit()
 
+    def prepare_for_shutdown(self) -> None:
+        """Cancel queued toolbar work before its VTK scene is released."""
+        try:
+            self._camera_preset_timer.stop()
+        except RuntimeError:
+            pass
+        self._pending_camera_preset = None
+        if self._beam_appearance_dialog is not None:
+            try:
+                self._beam_appearance_dialog.close()
+            except RuntimeError:
+                self._beam_appearance_dialog = None
+
     def set_scene_available(self, available: bool) -> None:
         self._scene_available = bool(available)
         self.reset_view_button.setEnabled(self._scene_available)
@@ -288,6 +399,17 @@ class InstrumentPlotToolsWidget(QWidget):
             self.capture_scan_button.setIcon(svg_icon(
                 ICON_DIR / "scan_capture.svg", color=foreground, widget=self.capture_scan_button,
             ))
+        if self.scene_objects_button is not None:
+            self.scene_objects_button.setIcon(svg_icon(
+                ICON_DIR / "vtk_scene_objects_1.svg", color=foreground,
+                widget=self.scene_objects_button, monochrome=False,
+            ))
+            apply_popup_theme(self.scene_objects_menu, self._theme)
+        if self._beam_appearance_dialog is not None:
+            try:
+                self._beam_appearance_dialog.apply_theme(self._theme)
+            except RuntimeError:
+                self._beam_appearance_dialog = None
         if self.orientation_button is not None:
             self.orientation_button.setIcon(svg_icon(
                 ICON_DIR / "vtk_camera_perspective.svg", color=foreground,

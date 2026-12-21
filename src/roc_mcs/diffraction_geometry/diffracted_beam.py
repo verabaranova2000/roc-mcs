@@ -24,6 +24,8 @@ from scipy.spatial import ConvexHull, QhullError
 from .instrument_kinematics import InstrumentGeometry, incident_beam_point, state
 
 _EPS = 1.0e-10
+# Deprecated compatibility default. Occlusion contours are now continuous
+# planar-polygon projections; this legacy setting no longer controls geometry.
 DEFAULT_OCCLUSION_RESOLUTION = 14
 
 
@@ -174,6 +176,91 @@ def _convex_hull_2d(points: np.ndarray) -> np.ndarray:
     result = np.asarray(lower[:-1] + upper[:-1], dtype=np.float64)
     return result if len(result) >= 3 else np.empty((0, 2), dtype=np.float64)
 
+
+
+def _sample_exit_face_footprint(
+    vertices_lab_mm: np.ndarray,
+    sample_center_lab_mm: np.ndarray,
+    illuminated_centroid_lab_mm: np.ndarray,
+    sample_rotation_lab_from_local: np.ndarray,
+    half_sizes_mm: np.ndarray,
+    outgoing_direction_lab: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Clip the illuminated convex volume to its physically downstream specimen face.
+
+    The return polygon lies on one of the six actual oriented-box faces.  Its
+    vertex ordering is counter-clockwise in the face-local coordinates; the
+    second result is the intersection of the central ray through the
+    illuminated-volume centroid with that physical exit face.  A zero-area
+    edge/corner grazing contact returns empty arrays rather than inventing a
+    plane normal to the outgoing ray.
+    """
+    vertices = np.asarray(vertices_lab_mm, dtype=np.float64)
+    center = np.asarray(sample_center_lab_mm, dtype=np.float64)
+    illuminated_centroid = np.asarray(illuminated_centroid_lab_mm, dtype=np.float64)
+    rotation = np.asarray(sample_rotation_lab_from_local, dtype=np.float64)
+    half_sizes = np.asarray(half_sizes_mm, dtype=np.float64)
+    if (
+        vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 3
+        or center.shape != (3,) or illuminated_centroid.shape != (3,) or rotation.shape != (3, 3)
+        or half_sizes.shape != (3,) or not np.isfinite(vertices).all()
+        or not np.isfinite(center).all() or not np.isfinite(illuminated_centroid).all()
+        or not np.isfinite(rotation).all()
+        or not np.isfinite(half_sizes).all()
+    ):
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+
+    local = (vertices - center[None, :]) @ rotation
+    outgoing = _unit(outgoing_direction_lab, "направление дифрагированного пучка")
+    local_direction = rotation.T @ outgoing
+    face_axis = int(np.argmax(np.abs(local_direction)))
+    face_sign = 1.0 if float(local_direction[face_axis]) >= 0.0 else -1.0
+    face_coordinate = face_sign * float(half_sizes[face_axis])
+
+    scale = max(float(np.max(half_sizes)), 1.0)
+    tolerance = max(1.0e-8, scale * 1.0e-9)
+    on_face = np.abs(local[:, face_axis] - face_coordinate) <= tolerance
+    face_vertices = local[on_face]
+    other_axes = [index for index in range(3) if index != face_axis]
+    if len(face_vertices) < 3:
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+
+    hull_2d = _convex_hull_2d(face_vertices[:, other_axes])
+    if len(hull_2d) < 3:
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+
+    x = hull_2d[:, 0]
+    y = hull_2d[:, 1]
+    cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+    area2 = float(np.sum(cross))
+    if abs(area2) <= 1.0e-12:
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+    if area2 < 0.0:
+        hull_2d = hull_2d[::-1]
+        x = hull_2d[:, 0]
+        y = hull_2d[:, 1]
+        cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+        area2 = float(np.sum(cross))
+
+    local_polygon = np.zeros((len(hull_2d), 3), dtype=np.float64)
+    local_polygon[:, face_axis] = face_coordinate
+    local_polygon[:, other_axes[0]] = hull_2d[:, 0]
+    local_polygon[:, other_axes[1]] = hull_2d[:, 1]
+
+    # Keep the detector-centering ray on the physical centreline of the
+    # illuminated volume. Its intersection is on the exact exit face, while
+    # the complete polygon remains the independently clipped face footprint.
+    local_source = (illuminated_centroid - center) @ rotation
+    denominator = float(local_direction[face_axis])
+    if abs(denominator) <= _EPS:
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+    distance = (face_coordinate - float(local_source[face_axis])) / denominator
+    if distance < -tolerance:
+        return np.empty((0, 3), dtype=np.float64), np.empty(3, dtype=np.float64)
+    local_central_exit = local_source + max(0.0, distance) * local_direction
+    central_exit_lab = center + local_central_exit @ rotation.T
+    polygon_lab = center[None, :] + local_polygon @ rotation.T
+    return polygon_lab, central_exit_lab
 
 def _polyhedron_centroid(vertices: np.ndarray, hull: ConvexHull) -> np.ndarray:
     """Volume centroid via a tetrahedral fan from an interior point."""
@@ -649,31 +736,19 @@ def build_diffracted_beam_geometry(
             ),
         )
 
-    # For a finite illuminated volume, place the outgoing beam's source
-    # polygon on the downstream-most plane normal to k_f.  The 2-D support is
-    # the projection of the complete illuminated volume; shifting it to the
-    # exit plane does not change the footprint, but prevents the drawn beam
-    # from appearing to start in the middle of the crystal.
+    # Anchor the outgoing envelope on the true downstream face of the finite
+    # specimen, not on an artificial plane normal to k_f.  The illuminated
+    # volume is clipped against the oriented sample box; intersecting its
+    # vertices with the selected exit face yields the exact planar footprint
+    # supported by the current polyhedral model.
     outgoing_center = np.asarray(source_center, dtype=np.float64)
+    source_polygon = np.empty((0, 3), dtype=np.float64)
     if len(vertices_for_projection) >= 4 and volume > 0.0:
-        longitudinal = (vertices_for_projection - source_center) @ outgoing
-        exit_shift = max(0.0, float(np.max(longitudinal)))
-        outgoing_center = source_center + exit_shift * outgoing
-        reference = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
-        if abs(float(np.dot(reference, outgoing))) > 0.92:
-            reference = np.asarray((0.0, 1.0, 0.0), dtype=np.float64)
-        axis_u = _unit(np.cross(outgoing, reference), "поперечная ось выходного пучка")
-        axis_v = _unit(np.cross(outgoing, axis_u), "вторая поперечная ось выходного пучка")
-        projected = np.column_stack((
-            (vertices_for_projection - source_center) @ axis_u,
-            (vertices_for_projection - source_center) @ axis_v,
-        ))
-        hull_2d = _convex_hull_2d(projected)
-        source_polygon = (outgoing_center[None, :] + hull_2d[:, :1] * axis_u[None, :]
-                          + hull_2d[:, 1:2] * axis_v[None, :]
-                          if len(hull_2d) >= 3 else np.empty((0, 3), dtype=np.float64))
-    else:
-        source_polygon = np.empty((0, 3), dtype=np.float64)
+        source_polygon, face_centroid = _sample_exit_face_footprint(
+            vertices_for_projection, center, source_center, rotation, half_sizes, outgoing,
+        )
+        if len(source_polygon) >= 3:
+            outgoing_center = face_centroid
 
     target = detector_target_for_ray(geometry, outgoing_center, outgoing)
     detector_polygon, active_intersection, side_faces = _target_detector_footprint(
@@ -731,7 +806,7 @@ def build_diffracted_beam_geometry(
                 occluder_polygons_lab_mm=occluder_polygons_lab_mm,
                 resolution=occlusion_resolution,
             )
-            if int(split["ray_count"]) > 0:
+            if int(split["projected_facet_count"]) > 0:
                 visible_faces = tuple(split["visible_faces"])
                 if visible_faces:
                     side_faces = visible_faces
