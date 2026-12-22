@@ -191,11 +191,7 @@ def test_offset_is_included_in_swept_clearance_relative_to_fixed_omega_housing()
     # same central radial section of the fixed omega housing; the analytical
     # full-psi collision envelope must therefore respond to the slide.
     assert shifted_minimum < base_minimum
-    displaced_far_enough.psi_axis_height_mm = (
-        displaced_far_enough.support_platform_top_below_psi_axis_mm
-        + displaced_far_enough.support_plate_thickness_mm
-        + shifted_minimum
-    )
+    displaced_far_enough.plate_lower_bottom_above_omega_top_mm = shifted_minimum
     displaced_far_enough.sync_mechanical_datums()
     assert displaced_far_enough.omega_stage_top_clearance_mm == pytest.approx(shifted_minimum)
     displaced_far_enough.validate()

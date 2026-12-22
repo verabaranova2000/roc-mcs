@@ -12,7 +12,7 @@ import numpy as np
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry, arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
-    ring_paths, sample_vertices, state, table_vertices, transform_points,
+    ring_paths, sample_vertices, state, plate_upper_vertices, transform_points,
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
     format_silicon_hkl, trace_silicon_bragg_monochromator,
@@ -229,6 +229,67 @@ def _visible_box_faces(vertices: np.ndarray, view: str) -> tuple[tuple[int, ...]
     return tuple(visible)
 
 
+def _prism_faces(vertices: np.ndarray) -> tuple[tuple[int, ...], ...]:
+    """Faces for a polygon prism: n lower vertices followed by n upper ones."""
+    points = np.asarray(vertices, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 3 or len(points) < 6 or len(points) % 2:
+        raise ValueError("Ожидалась полигональная призма с двумя равными гранями")
+    n = len(points) // 2
+    faces = [tuple(reversed(range(n))), tuple(range(n, 2*n))]
+    faces.extend((i, (i+1) % n, n+(i+1) % n, n+i) for i in range(n))
+    return tuple(faces)
+
+
+def _visible_prism_faces(vertices: np.ndarray, view: str) -> tuple[tuple[int, ...], ...]:
+    points = np.asarray(vertices, dtype=float)
+    center = np.mean(points, axis=0)
+    viewer = _projection_view_vector(view)
+    visible = []
+    for face in _prism_faces(points):
+        polygon = points[list(face)]
+        normal = np.cross(polygon[1] - polygon[0], polygon[2] - polygon[0])
+        norm = float(np.linalg.norm(normal))
+        if norm <= 1e-12:
+            continue
+        normal /= norm
+        if float(np.dot(normal, np.mean(polygon, axis=0) - center)) < 0.0:
+            normal = -normal
+        if float(np.dot(normal, viewer)) > 1e-9:
+            visible.append(face)
+    return tuple(visible)
+
+
+def _draw_prism_edges_2d(ax, vertices: np.ndarray, view: str, **kwargs) -> None:
+    edges = set()
+    for face in _visible_prism_faces(vertices, view):
+        for index in range(len(face)):
+            a, b = face[index], face[(index + 1) % len(face)]
+            edges.add((min(a, b), max(a, b)))
+    for i, j in sorted(edges):
+        _line2d(ax, np.vstack((vertices[i], vertices[j])), view, **kwargs)
+
+
+def _draw_prism_fill_2d(ax, vertices: np.ndarray, view: str, facecolor: str,
+                        edgecolor: str, alpha: float = 0.26) -> None:
+    from matplotlib.collections import PolyCollection
+    from matplotlib.colors import to_rgba
+    projected_faces = []
+    for face in _visible_prism_faces(vertices, view):
+        u, v = _project(vertices[list(face)], view)
+        poly = np.column_stack((u, v))
+        if len(poly) >= 3:
+            area2 = abs(float(np.sum(poly[:, 0] * np.roll(poly[:, 1], -1)
+                                    - poly[:, 1] * np.roll(poly[:, 0], -1))))
+            if area2 > 1e-8:
+                projected_faces.append(poly)
+    if projected_faces:
+        collection = PolyCollection(
+            projected_faces, facecolors=[to_rgba(facecolor, alpha)],
+            edgecolors=edgecolor, linewidths=0.55, zorder=5,
+        )
+        ax.add_collection(collection)
+
+
 def _draw_box_edges_2d(ax, vertices: np.ndarray, view: str, **kwargs) -> None:
     """Draw only edges belonging to visible facets; never expose hidden back edges."""
     edges = set()
@@ -304,10 +365,10 @@ def _draw_ring_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
 def _draw_table_sample_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
     """Draw the tabletop and the specimen resting on it without fictitious links."""
     style = style or _PLOT_THEMES["light"]
-    table = transform_points(table_vertices(g), g)
+    table = transform_points(plate_upper_vertices(g), g)
     specimen = transform_points(sample_vertices(g), g)
-    _draw_box_fill_2d(ax, table, view, style["table"], style["text"], 0.34)
-    _draw_box_edges_2d(ax, table, view, color=style["text"], lw=0.8, zorder=5)
+    _draw_prism_fill_2d(ax, table, view, style["table"], style["text"], 0.34)
+    _draw_prism_edges_2d(ax, table, view, color=style["text"], lw=0.8, zorder=5)
     _draw_box_fill_2d(ax, specimen, view, style["sample"], style["text"], 0.42)
     _draw_box_edges_2d(ax, specimen, view, color=style["text"], lw=1.0, zorder=7)
     _draw_diffraction_planes_2d(ax, g, view, style=style)
@@ -810,7 +871,7 @@ def _draw_ring_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
 def _draw_prism_3d(ax, vertices: np.ndarray, facecolor: str, alpha: float,
                    edgecolor: str, linewidth: float = 0.55) -> None:
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-    faces = [vertices[list(face)] for face in BOX_FACES]
+    faces = [vertices[list(face)] for face in _prism_faces(vertices)]
     collection = Poly3DCollection(faces, facecolors=facecolor, edgecolors=edgecolor,
                                   linewidths=linewidth, alpha=alpha)
     ax.add_collection3d(collection)
@@ -1150,6 +1211,11 @@ def _draw_mechanical_solid_mesh_3d(
                 continue
             add_face(box[list(face)], color, alpha, linewidth, edge)
 
+    def add_prism(vertices, color, alpha=1.0, linewidth=0.48, edge=None):
+        prism = np.asarray(vertices, dtype=float)
+        for face in _prism_faces(prism):
+            add_face(prism[list(face)], color, alpha, linewidth, edge)
+
     # Receiving ring: each quadrilateral is a physical surface facet; opaque
     # faces remove the false see-through appearance of the ring/table stack.
     q = nominal_points(g)
@@ -1198,7 +1264,7 @@ def _draw_mechanical_solid_mesh_3d(
     # sample_vertices stores its four lower vertices first, so BOX_FACES[0]
     # is exactly the underside (−n) in the domain topology. It is coplanar
     # with the tabletop and omitted to avoid z-fighting; no side wall is dropped.
-    add_box(table, style["table"], 1.0, linewidth=0.55)
+    add_prism(table, style["table"], 1.0, linewidth=0.55)
     # The specimen is deliberately rendered as a translucent body while the
     # diffraction overlay is active.  Internal lattice planes are NOT inserted
     # into this large mechanical mesh: mplot3d sorts polygons inside a
@@ -1489,7 +1555,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     q = nominal_points(g)
     st = state(g)
     ring_paths_now = [transform_points(path, g) for path in ring_paths(g)]
-    table = transform_points(table_vertices(g), g)
+    table = transform_points(plate_upper_vertices(g), g)
     specimen = transform_points(sample_vertices(g), g)
     ring_pts = np.vstack(ring_paths_now)
 
@@ -1783,7 +1849,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     housing_lo, housing_hi = omega_stage_bounds(g)
     housing_corners = _box_corners(housing_lo, housing_hi)
     a_pts = np.vstack([
-        *[transform_points(p,g) for p in (ring_paths(g)+[table_vertices(g),sample_vertices(g)])],
+        *[transform_points(p,g) for p in (ring_paths(g)+[plate_upper_vertices(g),sample_vertices(g)])],
         housing_corners,
         optical_points,
         detector_points,
@@ -1834,7 +1900,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         if monochromator_trace is not None else np.empty((0, 3), dtype=float)
     )
     b_pts = np.vstack([
-        *[transform_points(p,g) for p in (ring_paths(g)+[table_vertices(g),sample_vertices(g)])],
+        *[transform_points(p,g) for p in (ring_paths(g)+[plate_upper_vertices(g),sample_vertices(g)])],
         housing_corners,
         b_optical_points,
         detector_points,
@@ -1871,7 +1937,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
         g.omega_deg=omega_save
     _line2d(ax_c,np.asarray(omega_locus),"plan",color=style["omega"],lw=0.75,ls=(0,(2.5,2.5)),zorder=2)
     c_pts=np.vstack([
-        *[transform_points(p,g) for p in (ring_paths(g)+[table_vertices(g),sample_vertices(g)])],
+        *[transform_points(p,g) for p in (ring_paths(g)+[plate_upper_vertices(g),sample_vertices(g)])],
         housing_corners,
         np.asarray(omega_locus,dtype=float),
         optical_points,
@@ -2095,7 +2161,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
     housing_lo, housing_hi = omega_stage_bounds(g)
     housing_corners = _box_corners(housing_lo, housing_hi)
     hardware = [transform_points(p, g) for p in
-                (ring_paths(g) + [table_vertices(g), sample_vertices(g)])]
+                (ring_paths(g) + [plate_upper_vertices(g), sample_vertices(g)])]
     transverse_axis_points = _transverse_stage_axis_points(g)
     if key == "a":
         panel_extra = np.vstack((optical_points, detector_points))

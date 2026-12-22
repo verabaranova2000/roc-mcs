@@ -1,6 +1,8 @@
 """Regression tests for the four-view instrument geometry."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -46,7 +48,7 @@ def test_sample_lower_face_coincides_with_upper_washer_plane_after_motion():
     normal = st.table_normal
     assert np.allclose((sample[:4] - st.sample_seat) @ normal, 0.0, atol=2e-9)
     assert np.allclose(
-        (table[[4, 5, 6, 7]] - st.sample_seat) @ normal,
+        (table[8:] - st.sample_seat) @ normal,
         -(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm), atol=2e-9,
     )
 
@@ -86,7 +88,7 @@ def test_rigid_body_geometry_is_preserved_and_rotation_is_proper():
 
 def test_specimen_must_fit_table_width():
     g = InstrumentGeometry(specimen_y_mm=100.0, table_width_mm=95.0)
-    with pytest.raises(ValueError, match="превышает ширину столика"):
+    with pytest.raises(ValueError, match="восьмиугольной поверхности plate_upper"):
         g.validate()
 
 
@@ -97,7 +99,7 @@ def test_full_internal_geometry_regression_matrix():
 
 def test_specimen_base_must_fit_table_arm_length():
     g = InstrumentGeometry(table_length_mm=100.0, specimen_x_mm=101.0)
-    with pytest.raises(ValueError, match="не помещается на длине столика"):
+    with pytest.raises(ValueError, match="восьмиугольной поверхности plate_upper"):
         g.validate()
 
 
@@ -247,12 +249,12 @@ def test_lab_sample_transform_matches_state_centre_and_frame_axes():
 def test_sample_cannot_be_placed_with_partial_table_support():
     g = InstrumentGeometry(specimen_position_radius_mm=47.0,
                            specimen_position_azimuth_deg=90.0)
-    with pytest.raises(ValueError, match="Полное основание образца превышает ширину столика"):
+    with pytest.raises(ValueError, match="восьмиугольной поверхности plate_upper"):
         g.validate()
 
 
 def test_sample_yaw_remains_fully_supported_for_square_base():
-    # The specimen remains supported inside the measured 100 × 95 mm tabletop.
+    # The specimen remains supported inside the measured 90 × 90 mm chamfered tabletop.
     g = InstrumentGeometry(specimen_position_radius_mm=2.0,
                            specimen_position_azimuth_deg=0.0,
                            specimen_yaw_deg=45.0)
@@ -393,6 +395,13 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "washer_upper_outer_diameter_mm", "washer_bore_diameter_mm",
         "washer_lower_thickness_mm", "washer_upper_thickness_mm", "ring_web_width_mm",
         "ring_gusset_thickness_mm", "support_platform_top_below_psi_axis_mm",
+        "support_plan_datum", "plate_lower_attachment_edge_mm", "plate_lower_side_length_mm",
+        "plate_lower_thickness_mm", "plate_upper_width_mm", "plate_upper_straight_side_mm",
+        "plate_upper_thickness_mm", "plate_lower_bottom_above_omega_top_mm",
+        "washer_lower_circumference_mm", "washer_upper_radius_reduction_mm",
+        "washer_lower_outer_radius_mm", "washer_upper_outer_radius_mm",
+        "plate_lower_corner_cut_mm", "plate_upper_corner_cut_mm", "plate_lower_far_edge_mm",
+        "ring_face_to_omega_axis_mm",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
@@ -434,9 +443,6 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
     assert geometry.beam_observed_detector_dx_px == pytest.approx(17.0)
     assert notices == ()
     assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
-    assert notices == ()
-    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
-    assert notices == ()
 
 
 @pytest.mark.parametrize(
@@ -507,7 +513,7 @@ def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geome
 
 
 def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_height():
-    """The supplied nominal preset keeps the specimen centred on the measured beam."""
+    """The nominal preset contains the new mechanical datum chain and preserves motor pose."""
     import json
     from pathlib import Path
 
@@ -531,15 +537,27 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_heigh
     assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
     assert incident_beam_point(geometry) == pytest.approx((0.0, 0.0, 145.0))
     assert omega_stage_top_z(geometry) == pytest.approx(0.0)
-    assert support_platform_top_z_lab_mm(geometry) == pytest.approx(115.0)
-    assert sample_seat_z_lab_mm(geometry) == pytest.approx(135.0)
+    assert support_platform_top_z_lab_mm(geometry) == pytest.approx(98.0)
+    assert sample_seat_z_lab_mm(geometry) == pytest.approx(124.0)
+    assert geometry.ring_face_to_omega_axis_mm == pytest.approx(61.0)
+    assert geometry.ring_to_sample_mm == pytest.approx(77.75)
+    assert geometry.psi_axis_height_mm == pytest.approx(184.0)
+    assert geometry.plate_lower_bottom_above_omega_top_mm == pytest.approx(78.0)
+    assert geometry.washer_lower_outer_radius_mm == pytest.approx(173.0 / (2.0 * math.pi))
+    assert geometry.washer_upper_outer_radius_mm == pytest.approx(
+        173.0 / (2.0 * math.pi) - 2.5
+    )
 
     nominal = nominal_points(geometry)
     assert nominal["omega_axis_point"] == pytest.approx((0.0, 0.0, 0.0))
     assert nominal["omega_axis_direction"] == pytest.approx((0.0, 0.0, 1.0))
 
-    # At the shipped motor pose the configured specimen centre is aligned
-    # with the independently measured incident-beam line to within 0.1 mm.
+    # The mechanical recalibration must not silently rewrite the user's
+    # previously stored motor pose or slide setting. Beam/sample alignment is
+    # a separate subsequent kinematic calibration, not a plate-dimension input.
+    assert geometry.psi_deg == pytest.approx(-17.65)
+    assert geometry.omega_deg == pytest.approx(-11.35)
+    assert geometry.carrier_transverse_offset_mm == pytest.approx(15.83)
     st = state(geometry)
-    assert np.linalg.norm(st.sample_center - incident_beam_point(geometry)) < 0.1
     assert np.linalg.norm(st.sample_center - st.omega_axis_point) > 100.0
+    assert np.linalg.norm(st.sample_center - incident_beam_point(geometry)) > 1.0

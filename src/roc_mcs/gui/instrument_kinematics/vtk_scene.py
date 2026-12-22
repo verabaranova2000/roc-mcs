@@ -327,9 +327,11 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
 
     from roc_mcs.diffraction_geometry.instrument_kinematics import (
         arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
-        ring_paths, sample_vertices, state, table_vertices, transform_points,
+        plate_lower_vertices, ring_paths, sample_vertices, state, plate_upper_vertices,
+        transform_points,
     )
     from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+        plate_lower_outline_sample_mm, plate_upper_outline_sample_mm,
         support_assembly_dimensions,
     )
     from roc_mcs.gui.instrument_kinematics.plotting import (
@@ -343,7 +345,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     style = _plot_theme(theme)
     q = nominal_points(geometry)
     st = state(geometry)
-    table = transform_points(table_vertices(geometry), geometry)
+    plate_upper_mesh = transform_points(plate_upper_vertices(geometry), geometry)
     specimen = transform_points(sample_vertices(geometry), geometry)
     ring_paths_now = tuple(transform_points(path, geometry) for path in ring_paths(geometry))
 
@@ -549,82 +551,34 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # broad plates are a renderer-only reconstruction of the annotated slide:
     # upper platform (green outline in the sketch) rests on the lower platform
     # attached to the receiving ring (red outline).  Their vertical faces are
-    # exactly contiguous with the existing table slab: no geometry overlaps
-    # and no new kinematic degree of freedom is introduced. Their LAB positions
-    # are anchored to the independent psi-axis/platform datum, not washer height.
+    # exactly contiguous: no geometry overlaps or new kinematic degree of
+    # freedom are introduced. Their LAB positions are anchored to the measured
+    # lower-face datum of plate_lower, not to the moving ψ-axis or washer height.
     seat = q["sample_seat"]
     support_u = q["table_arm_direction"]
     support_v = q["table_width_axis"]
     support_n = q["table_normal"]
-    plate_t = support_dims.plate_thickness_mm
-    stack_depth = support_dims.stack_depth_below_seat_mm
     support_extent_points: list[np.ndarray] = []
 
-    def add_chamfered_platform(material: str, length: float, width: float,
-                               chamfer: float, z_bottom: float, z_top: float) -> None:
-        half_l, half_w = 0.5 * float(length), 0.5 * float(width)
-        cut = min(float(chamfer), 0.24 * min(half_l, half_w))
-        outline = np.asarray((
-            (-half_l + cut, -half_w), (half_l - cut, -half_w),
-            (half_l, -half_w + cut), (half_l, half_w - cut),
-            (half_l - cut, half_w), (-half_l + cut, half_w),
-            (-half_l, half_w - cut), (-half_l, -half_w + cut),
-        ), dtype=float)
-        lower = np.asarray([
-            seat + x * support_u + y * support_v + z_bottom * support_n
-            for x, y in outline
-        ])
-        upper = np.asarray([
-            seat + x * support_u + y * support_v + z_top * support_n
-            for x, y in outline
-        ])
-        lower, upper = transform_points(lower, geometry), transform_points(upper, geometry)
-        add_solid(material, upper)
-        add_solid(material, lower[::-1])
-        for index in range(len(outline)):
-            nxt = (index + 1) % len(outline)
-            add_solid(material, (lower[index], lower[nxt], upper[nxt], upper[index]))
-        add_line("support_plate_edges", np.vstack((upper, upper[0])))
-        add_line("support_plate_edges", np.vstack((lower, lower[0])))
-        support_extent_points.extend((lower, upper))
-
-    def local_box_vertices(x0: float, x1: float, y0: float, y1: float,
-                           z0: float, z1: float) -> np.ndarray:
-        corners = np.asarray([
-            seat + x * support_u + y * support_v + z * support_n
-            for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)
-        ], dtype=float)
-        return transform_points(corners[[0, 2, 6, 4, 1, 3, 7, 5]], geometry)
-
-    def add_tabletop(material: str, length: float, width: float,
-                     z_bottom: float, z_top: float) -> None:
-        """Create the full rectangular tabletop; carrier washers sit on top."""
-        half_l, half_w = 0.5 * float(length), 0.5 * float(width)
-        corners = np.asarray((
-            (-half_l, -half_w), (half_l, -half_w),
-            (half_l, half_w), (-half_l, half_w),
-        ), dtype=float)
+    def add_polygon_platform(material: str, outline: tuple[tuple[float, float], ...],
+                             z_bottom: float, z_top: float) -> None:
+        """Create a closed straight-sided prism from the authoritative planform."""
+        points = np.asarray(outline, dtype=float)
         bottom = np.asarray([
             seat + x * support_u + y * support_v + z_bottom * support_n
-            for x, y in corners
-        ])
+            for x, y in points
+        ], dtype=float)
         top = np.asarray([
             seat + x * support_u + y * support_v + z_top * support_n
-            for x, y in corners
-        ])
+            for x, y in points
+        ], dtype=float)
         bottom = transform_points(bottom, geometry)
         top = transform_points(top, geometry)
         add_solid(material, bottom[::-1])
         add_solid(material, top)
-        for i in range(4):
-            j = (i + 1) % 4
-            side = np.asarray((
-                seat + corners[i, 0] * support_u + corners[i, 1] * support_v + z_bottom * support_n,
-                seat + corners[j, 0] * support_u + corners[j, 1] * support_v + z_bottom * support_n,
-                seat + corners[j, 0] * support_u + corners[j, 1] * support_v + z_top * support_n,
-                seat + corners[i, 0] * support_u + corners[i, 1] * support_v + z_top * support_n,
-            ))
-            add_solid(material, transform_points(side, geometry))
+        for index in range(len(points)):
+            nxt = (index + 1) % len(points)
+            add_solid(material, (bottom[index], bottom[nxt], top[nxt], top[index]))
         add_line("support_plate_edges", np.vstack((top, top[0])))
         add_line("support_plate_edges", np.vstack((bottom, bottom[0])))
         support_extent_points.extend((bottom, top))
@@ -686,7 +640,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         radius = 0.5 * support_dims.press_column_diameter_mm
         height = support_dims.press_column_height_mm
         angles = np.linspace(0.0, 2.0 * math.pi, count, endpoint=False)
-        centre = seat + x_offset * support_u + y_offset * support_v + base_bottom_z * support_n
+        centre = seat + x_offset * support_u + y_offset * support_v + plate_lower_bottom_relative_seat_z * support_n
         low, high = [], []
         for angle in angles:
             radial = radius * (math.cos(float(angle)) * support_u
@@ -704,30 +658,26 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             add_solid("press_column", (centre_high, high[i], high[j]))
         support_extent_points.extend((low, high))
 
-    # The measured 20 mm lower support plate and the 10 mm reconstructed
-    # tabletop are separate stacked parts. The sample-seat/omega datum is the
-    # common planform centre; their faces meet without overlap or z-fighting.
+    # plate_lower (red) and plate_upper (green) are independent polygonal
+    # prisms. The lower-face measurement of plate_lower is the vertical datum;
+    # all interfaces are exact, with no gaps or artificial overlap.
     washer_stack = float(
         support_dims.washer_lower_thickness_mm + support_dims.washer_upper_thickness_mm
     )
-    table_top_z = -washer_stack
-    table_bottom_z = table_top_z - float(geometry.table_thickness_mm)
-    base_top_z = table_bottom_z
-    base_bottom_z = base_top_z - plate_t
-    add_chamfered_platform(
-        "support_base_plate", support_dims.base_platform_length_mm,
-        support_dims.base_platform_width_mm, support_dims.platform_chamfer_mm,
-        base_bottom_z, base_top_z,
+    plate_upper_top_z = -washer_stack
+    plate_upper_bottom_z = plate_upper_top_z - support_dims.upper_plate_thickness_mm
+    plate_lower_top_z = plate_upper_bottom_z
+    plate_lower_bottom_z = plate_lower_top_z - support_dims.plate_thickness_mm
+    add_polygon_platform(
+        "support_base_plate", plate_lower_outline_sample_mm(geometry),
+        plate_lower_bottom_z, plate_lower_top_z,
     )
-    add_tabletop(
-        "support_upper_plate", support_dims.upper_platform_length_mm,
-        support_dims.upper_platform_width_mm, table_bottom_z, table_top_z,
+    add_polygon_platform(
+        "support_upper_plate", plate_upper_outline_sample_mm(geometry),
+        plate_upper_bottom_z, plate_upper_top_z,
     )
-
-    # The rectangular lower ring body now begins exactly on the lower
-    # platform's upper plane (see the ring-profile mesh above). There is no
-    # detached bridge, end flange, or added gusset: the lower body and the
-    # 107.5 mm platform share one mounting plane directly.
+    plate_lower_bottom_relative_seat_z = plate_lower_bottom_z
+    plate_upper_top_relative_seat_z = plate_upper_top_z
 
     # Four pneumatic-press tie columns. Their centres follow the 72 mm square
     # pitch from the top view. The complete visible span is reconstructed from
@@ -741,12 +691,11 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             for y_offset in (-pitch_half, pitch_half):
                 add_press_column(x_offset, y_offset)
 
-    # Two separate washers stand on the fixed tabletop. The upper face of
-    # the upper washer defines the variable sample-seat plane; in the nominal
-    # 6+4 mm stack its LAB Z is 0 mm. The specimen underside is omitted
-    # from the renderer, so the shared contact plane does not z-fight.
-    lower_bottom = table_top_z
-    lower_top = table_top_z + float(support_dims.washer_lower_thickness_mm)
+    # washer_lower and washer_upper are concentric with the plate_upper centre
+    # (the omega axis at zero pose). washer_upper's top face is the sample-seat
+    # plane; the specimen underside is omitted to prevent z-fighting.
+    lower_bottom = plate_upper_top_relative_seat_z
+    lower_top = plate_upper_top_relative_seat_z + float(support_dims.washer_lower_thickness_mm)
     upper_top = lower_top + float(support_dims.washer_upper_thickness_mm)
     add_washer(
         "sample_carrier_washer_lower",
@@ -922,7 +871,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     ):
         add_solid("omega_flange", face)
 
-    # The top annulus is just below the table attachment plane.  This prevents
+    # The top annulus is just below the plate_upper attachment plane. This prevents
     # coincident faces while making the upper rotating stage read as a real
     # machined disk rather than two faint wireframe circles.
     for face in _annular_face_polygons(
@@ -1437,7 +1386,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # Include all visible geometry in the same bounds calculation as the
     # existing Matplotlib scene, including the schematic omega-stage envelope.
     all_parts = [
-        np.vstack(ring_paths_now), table, specimen, endpoints, psi_locus,
+        np.vstack(ring_paths_now), plate_upper_mesh, specimen, endpoints, psi_locus,
         slide_axis, slide_zero_seat.reshape(1, 3),
         beam_points, beam_point.reshape(1, 3), optical_points, detector_points,
         *support_extent_points,

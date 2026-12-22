@@ -1,10 +1,11 @@
 """Rigid-body geometry for the ROC-MCS sample/receiving-ring assembly.
 
-The receiving ring, table and specimen are one rigid body.  The table's
-longitudinal reference line joins the sample-seat centre to the ring-side
-attachment point.  In the nominal reconstruction this line is parallel to
-the horizontal azimuth axis; it therefore remains horizontal under the
-specified psi rotation and the outer vertical omega rotation.
+The receiving ring, plate_lower, plate_upper and specimen form one rigid body.
+The plan datum is the centre of the ψ-axis hole in the receiving-ring front
+face.  The attachment edge of plate_lower starts at u=0 and extends away from
+the ring along +u; the centre of plate_upper and both washer centres lie on the
+vertical omega axis at u=61 mm in the nominal drawing geometry.  Consequently
+the centre of plate_lower is not assumed to lie on the omega axis.
 
 All lengths are in millimetres and all angles are in degrees. The model keeps
 drawing dimensions, user measurements and reconstruction estimates explicitly
@@ -26,14 +27,26 @@ _EPS = 1.0e-12
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
 
 
+def _points_inside_convex_polygon(points: np.ndarray, polygon: np.ndarray,
+                                  tolerance: float = 1.0e-9) -> bool:
+    """Return True when every 2-D point lies inside/on a convex polygon."""
+    pts = np.asarray(points, dtype=float)
+    poly = np.asarray(polygon, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or poly.ndim != 2 or poly.shape[1] != 2:
+        return False
+    edges = np.roll(poly, -1, axis=0) - poly
+    rel = pts[:, None, :] - poly[None, :, :]
+    cross = edges[None, :, 0] * rel[:, :, 1] - edges[None, :, 1] * rel[:, :, 0]
+    return bool(np.all(cross >= -tolerance) or np.all(cross <= tolerance))
+
+
 @dataclass
 class InstrumentGeometry:
-    # D1 is the sample-seat to receiving-ring axis distance. 67 mm is an
-    # image-scaled top-view reconstruction: 50 mm half-table + 16.75 mm half
-    # ring axial width gives an almost flush ring/table plan relationship.
-    # The assembly drawing does not dimension D1 directly; keep it editable.
-    ring_to_sample_mm: float = 67.0
-    psi_axis_height_mm: float = 195.0
+    # Compatibility/derived D1: distance from the sample-seat/omega axis to
+    # the receiving-ring psi axis. It is derived from the ring-front-face plan
+    # datum (plate_lower attachment line) plus half the ring axial thickness.
+    ring_to_sample_mm: float = 77.75
+    psi_axis_height_mm: float = 184.0
     ring_radius_mm: float = 60.0
     psi_bearing_deg: float = 0.0
 
@@ -46,7 +59,7 @@ class InstrumentGeometry:
     # omega housing and detector-scale reference envelope.
     omega_stage_radius_mm: float = 130.0
     omega_stage_height_mm: float = 42.0
-    omega_stage_top_clearance_mm: float = 20.5
+    omega_stage_top_clearance_mm: float = 78.0
 
     # Motor pose.
     omega_deg: float = 0.0
@@ -58,8 +71,8 @@ class InstrumentGeometry:
 
     # Physical table footprint. +u follows the sample-to-ring direction and
     # +v is transverse to it. The upper washer face is the sample-seat plane; washers sit on the tabletop.
-    table_width_mm: float = 95.0
-    table_thickness_mm: float = 10.0
+    table_width_mm: float = 90.0
+    table_thickness_mm: float = 20.0
 
     # Intrinsic specimen dimensions. In its local frame x/y span the base and
     # z is the height; the local frame is yawed in the tabletop plane by chi.
@@ -236,61 +249,139 @@ class InstrumentGeometry:
     # The installed tube is fixed to Line focus; the effective spot is derived.
     tube_takeoff_angle_deg: float = 3.0
 
-    # Source-grounded mechanical reconstruction (all lengths in mm).  These
-    # fields are appended to preserve the positional API of older callers.
-    table_length_mm: float = 100.0
-    # The lower red platform is longer than the upper sample table. The
-    # 107.5 mm callout is assigned to its longitudinal dimension; its
-    # transverse width follows the Ø120 receiving-ring mounting envelope.
-    support_plate_length_mm: float = 107.5
-    support_plate_width_mm: float = 120.0
+    # Canonical mechanical plan datum and dimensions.  The plan origin is the
+    # centre of the hole in the receiving-ring front face.  Local plan u=0 is
+    # the lower-plate/ring-face joint; +u points away from the ring towards the
+    # sample, while v is transverse to the plates.  At the zero motor pose the
+    # upper-plate and washer centres lie on the omega axis.
+    support_plan_datum: str = "ring_front_face_center_u_away_v_transverse_v1"
+    plate_lower_attachment_edge_mm: float = 106.0
+    plate_lower_side_length_mm: float = 100.0
+    plate_lower_thickness_mm: float = 20.0
+    plate_upper_width_mm: float = 90.0
+    plate_upper_straight_side_mm: float = 78.0
+    plate_upper_thickness_mm: float = 20.0
+    # Vertical measurement is from the lower face of plate_lower to the top
+    # face of the graduated omega cylinder (LAB Z=0). 7.8 cm on the supplied
+    # slide is interpreted as 78 mm; see migration/documentation note.
+    plate_lower_bottom_above_omega_top_mm: float | None = None
+
+    # Washer metrology from the supplied slide. The lower washer circumference
+    # is the measured primary quantity; upper radius is 2.5 mm smaller.
+    # Optional None defaults preserve direct-constructor compatibility with
+    # older callers that still provide the legacy diameters below.
+    washer_lower_circumference_mm: float | None = None
+    washer_upper_radius_reduction_mm: float | None = None
+    washer_lower_outer_radius_mm: float = 27.533805154897895
+    washer_upper_outer_radius_mm: float = 25.033805154897895
+    washer_bore_diameter_mm: float = 18.0  # legacy estimate; not dimensioned on slide
+    washer_lower_thickness_mm: float = 3.0
+    washer_upper_thickness_mm: float = 3.0
+
+    # Derived plan dimensions (serialized for a transparent, auditable config;
+    # sync_mechanical_datums() is the sole writer).
+    plate_lower_corner_cut_mm: float = 6.0
+    plate_upper_corner_cut_mm: float = 6.0
+    plate_lower_far_edge_mm: float = 94.0
+    ring_face_to_omega_axis_mm: float = 61.0
+
+    # Legacy aliases retained for old project JSON and renderer callers.  They
+    # are mirrors of the canonical fields above, not independent controls.
+    table_length_mm: float = 90.0
+    table_width_mm: float = 90.0
+    table_thickness_mm: float = 20.0
+    support_plate_length_mm: float = 106.0
+    support_plate_width_mm: float = 106.0
     support_plate_thickness_mm: float = 20.0
     press_column_pitch_mm: float = 72.0
-    # Full visible tie-column span is reconstructed from the vertical chain in
-    # section A-A: 20 + 65 + 194 + 208 + 4 = 491 mm (from lower plate
-    # underside to the upper press cap). The 194 mm segment alone is not the
-    # full column length. Keep this chain editable pending part drawings.
     press_column_height_mm: float = 491.0
-    # The assembly drawing does not dimension the individual стойка diameter;
-    # 10 mm is a renderable reconstruction estimate, deliberately editable.
     press_column_diameter_mm: float = 10.0
     show_press_columns: bool = True
-    # Two washers are visible in the installation photo and section, but their
-    # diameters are not numerically dimensioned on the assembly drawing. Keep
-    # these estimates explicit/editable rather than implying measured values.
-    washer_lower_outer_diameter_mm: float = 50.0
-    washer_upper_outer_diameter_mm: float = 40.0
-    washer_bore_diameter_mm: float = 18.0
-    washer_lower_thickness_mm: float = 6.0
-    washer_upper_thickness_mm: float = 4.0
-    # Legacy keys retained so older project JSON files still load. Neither
-    # field controls rendered geometry; the former auxiliary plates are absent.
+    washer_lower_outer_diameter_mm: float = 55.06761030979579
+    washer_upper_outer_diameter_mm: float = 50.06761030979579
+    # Legacy key retained for JSON compatibility; the auxiliary web is absent.
     ring_web_width_mm: float = 33.5
     ring_gusset_thickness_mm: float = 4.0
-    # Independent mechanical datum: vertical distance from the horizontal
-    # psi-axis centre down to the TOP face of the red lower support platform.
-    # 80 mm preserves the nominal reconstruction (R=60 + washers 6+4 + table 10)
-    # but is not a separately dimensioned factory value; verify by measurement.
-    support_platform_top_below_psi_axis_mm: float = 80.0
+    # Derived distance from psi axis to the top of plate_lower. It remains in
+    # JSON for old code/API readers, but is no longer an operator datum.
+    support_platform_top_below_psi_axis_mm: float = 86.0
 
     # Canonical LAB datum: Z=0 is the upper face of the graduated omega
     # cylinder. The incident beam height is measured directly above that face.
-    # 145 mm is the user's laboratory measurement (14.5 cm).
     incident_beam_height_above_omega_surface_mm: float = 145.0
 
     def sync_mechanical_datums(self) -> None:
-        """Synchronize derived mechanical datum values in canonical LAB.
+        """Rebuild all dependent dimensions from the two mechanical datums.
 
-        The top face of the omega scale cylinder is always Z=0. Therefore the
-        physical free gap between that face and the lower face of the red
-        support plate is H_psi - S_platform - t_plate. It is derived, not an
-        independent placement control.
+        Plan datum: centre of the front-face ring hole. The lower plate starts
+        at u=0 and ends at u=106 mm. The upper plate is centred on the omega
+        axis; its far edge is aligned with the lower-plate far edge. Vertical
+        datum: the lower face of plate_lower, measured above LAB Z=0.
         """
-        self.omega_stage_top_clearance_mm = (
-            float(self.psi_axis_height_mm)
-            - float(self.support_platform_top_below_psi_axis_mm)
-            - float(self.support_plate_thickness_mm)
+        # Infer optional canonical washer values only for direct legacy Python
+        # callers. Configurations pass explicit canonical values after migration.
+        if self.washer_lower_circumference_mm is None:
+            self.washer_lower_circumference_mm = (
+                math.pi * float(self.washer_lower_outer_diameter_mm)
+            )
+        if self.washer_upper_radius_reduction_mm is None:
+            self.washer_upper_radius_reduction_mm = (
+                0.5 * float(self.washer_lower_outer_diameter_mm)
+                - 0.5 * float(self.washer_upper_outer_diameter_mm)
+            )
+        self.washer_lower_outer_radius_mm = (
+            float(self.washer_lower_circumference_mm) / (2.0 * math.pi)
         )
+        self.washer_upper_outer_radius_mm = (
+            self.washer_lower_outer_radius_mm
+            - float(self.washer_upper_radius_reduction_mm)
+        )
+        self.washer_lower_outer_diameter_mm = 2.0 * self.washer_lower_outer_radius_mm
+        self.washer_upper_outer_diameter_mm = 2.0 * self.washer_upper_outer_radius_mm
+
+        from .instrument_support_geometry import support_plan_derived_values
+        self.__dict__.update(support_plan_derived_values(
+            self.plate_lower_attachment_edge_mm,
+            self.plate_lower_side_length_mm,
+            self.plate_upper_width_mm,
+            self.plate_upper_straight_side_mm,
+        ))
+        # The resulting centre is the omega axis and the common centre of both
+        # washers at psi=omega=s⊥=0; the plate centres are deliberately not the same.
+
+        # The sample seat is the top face of washer_upper. The receiving-ring
+        # centre is one outer ring radius above it. The near/front ring face is
+        # half the ring's axial thickness towards the sample from its centre.
+        washer_stack = (
+            float(self.washer_lower_thickness_mm)
+            + float(self.washer_upper_thickness_mm)
+        )
+        sample_seat_z = (
+            float(self.plate_lower_bottom_above_omega_top_mm or 0.0)
+            + float(self.plate_lower_thickness_mm)
+            + float(self.plate_upper_thickness_mm)
+            + washer_stack
+        )
+        self.psi_axis_height_mm = sample_seat_z + float(self.ring_radius_mm)
+        self.support_platform_top_below_psi_axis_mm = (
+            self.psi_axis_height_mm
+            - float(self.plate_lower_bottom_above_omega_top_mm or 0.0)
+            - float(self.plate_lower_thickness_mm)
+        )
+        self.ring_to_sample_mm = (
+            self.ring_face_to_omega_axis_mm + 0.5 * float(self.ring_axial_thickness_mm)
+        )
+        self.omega_stage_top_clearance_mm = float(
+            self.plate_lower_bottom_above_omega_top_mm or 0.0
+        )
+
+        # Keep the older geometry API as exact aliases of the new named parts.
+        self.table_length_mm = float(self.plate_upper_width_mm)
+        self.table_width_mm = float(self.plate_upper_width_mm)
+        self.table_thickness_mm = float(self.plate_upper_thickness_mm)
+        self.support_plate_length_mm = float(self.plate_lower_attachment_edge_mm)
+        self.support_plate_width_mm = float(self.plate_lower_attachment_edge_mm)
+        self.support_plate_thickness_mm = float(self.plate_lower_thickness_mm)
 
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
@@ -321,6 +412,15 @@ class InstrumentGeometry:
             self.psi_axis_height_mm = old_h + shift
             self.incident_beam_height_above_omega_surface_mm = old_beam + shift
             self.incident_beam_height_offset_mm = None
+        if self.plate_lower_bottom_above_omega_top_mm is None:
+            # Legacy direct constructor: infer the lower-face height from the
+            # old vertical dimensions. The JSON migration below installs the
+            # drawing datum explicitly for archived project configurations.
+            self.plate_lower_bottom_above_omega_top_mm = (
+                float(self.psi_axis_height_mm)
+                - float(self.support_platform_top_below_psi_axis_mm)
+                - float(self.plate_lower_thickness_mm)
+            )
         self.sync_mechanical_datums()
 
         fixed_tpx3 = {
@@ -441,6 +541,14 @@ class InstrumentGeometry:
             "washer_lower_outer_diameter_mm", "washer_upper_outer_diameter_mm",
             "washer_bore_diameter_mm", "washer_lower_thickness_mm", "washer_upper_thickness_mm",
             "ring_web_width_mm", "support_platform_top_below_psi_axis_mm",
+            "plate_lower_attachment_edge_mm", "plate_lower_side_length_mm",
+            "plate_lower_thickness_mm", "plate_upper_width_mm",
+            "plate_upper_straight_side_mm", "plate_upper_thickness_mm",
+            "plate_lower_bottom_above_omega_top_mm", "washer_lower_circumference_mm",
+            "washer_lower_outer_radius_mm",
+            "washer_upper_outer_radius_mm", "plate_lower_corner_cut_mm",
+            "plate_upper_corner_cut_mm", "plate_lower_far_edge_mm",
+            "ring_face_to_omega_axis_mm",
             "specimen_x_mm", "specimen_y_mm", "specimen_z_mm",
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
@@ -449,6 +557,20 @@ class InstrumentGeometry:
         for name in positive:
             if float(getattr(self, name)) <= 0.0:
                 raise ValueError(f"{name}: размер должен быть положительным")
+        if self.support_plan_datum != "ring_front_face_center_u_away_v_transverse_v1":
+            raise ValueError("Неизвестная система планового отсчёта связки кольцо–пластины")
+        if self.plate_lower_side_length_mm >= self.plate_lower_attachment_edge_mm:
+            raise ValueError("plate_lower_side_length_mm должен быть меньше стороны стыка plate_lower")
+        if self.plate_upper_straight_side_mm >= self.plate_upper_width_mm:
+            raise ValueError("plate_upper_straight_side_mm должен быть меньше стороны plate_upper")
+        if self.plate_lower_far_edge_mm <= 0.0 or self.washer_upper_outer_radius_mm <= 0.0:
+            raise ValueError("Производные размеры пластин и шайб должны быть положительными")
+        if not math.isclose(self.plate_lower_corner_cut_mm, self.plate_upper_corner_cut_mm,
+                            rel_tol=0.0, abs_tol=1.0e-8):
+            raise ValueError(
+                "Срезы углов plate_lower и plate_upper должны иметь одинаковый катет "
+                "(45° и одна конструктивная величина)."
+            )
         seat_drop = (
             float(self.support_platform_top_below_psi_axis_mm)
             - float(self.table_thickness_mm)
@@ -510,27 +632,13 @@ class InstrumentGeometry:
         if self.specimen_position_radius_mm < 0.0:
             raise ValueError("Радиус-вектор положения образца должен быть неотрицательным")
         footprint_xy = _sample_footprint_table_xy(self)
-        # The physical tabletop is a finite 100 × 95 mm rectangle centred on
-        # the nominal sample-seat/omega-axis datum. Validate the complete
-        # specimen footprint against that measured planform.
-        table_x_min = -0.5 * float(self.table_length_mm)
-        table_x_max = +0.5 * float(self.table_length_mm)
-        table_y_min = -0.5 * float(self.table_width_mm)
-        table_y_max = +0.5 * float(self.table_width_mm)
-        tol = 1.0e-9
-        if (np.any(footprint_xy[:, 0] < table_x_min - tol)
-                or np.any(footprint_xy[:, 0] > table_x_max + tol)):
+        from .instrument_support_geometry import plate_upper_outline_sample_mm
+        if not _points_inside_convex_polygon(
+            footprint_xy, plate_upper_outline_sample_mm(self), tolerance=1.0e-9
+        ):
             raise ValueError(
-                "Полное основание образца не помещается на длине столика. "
-                "Уменьшите ρ, измените φ/χ или используйте столик большего размера. "
-                f"Допустимый интервал X столика: [{table_x_min:.3f}, {table_x_max:.3f}] мм."
-            )
-        if (np.any(footprint_xy[:, 1] < table_y_min - tol)
-                or np.any(footprint_xy[:, 1] > table_y_max + tol)):
-            raise ValueError(
-                "Полное основание образца превышает ширину столика. "
-                "Уменьшите ρ, измените φ/χ или увеличьте ширину столика. "
-                f"Допустимый интервал Y столика: [{table_y_min:.3f}, {table_y_max:.3f}] мм."
+                "Полное основание образца не помещается на восьмиугольной поверхности "
+                "plate_upper. Уменьшите ρ, измените φ/χ или увеличьте размеры пластины."
             )
         if self.detector_enabled:
             from .detector_assembly import validate_detector_geometry
@@ -567,6 +675,29 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
         raise ValueError("Файл конфигурации должен содержать JSON-объект с параметрами геометрии.")
     payload = dict(data)
     notices: list[str] = []
+    if "support_plan_datum" not in payload:
+        payload["support_plan_datum"] = "ring_front_face_center_u_away_v_transverse_v1"
+        payload.setdefault("plate_lower_attachment_edge_mm", 106.0)
+        payload.setdefault("plate_lower_side_length_mm", 100.0)
+        payload.setdefault("plate_lower_thickness_mm", 20.0)
+        payload.setdefault("plate_upper_width_mm", 90.0)
+        payload.setdefault("plate_upper_straight_side_mm", 78.0)
+        payload.setdefault("plate_upper_thickness_mm", 20.0)
+        # The supplied slide says "7ю8" next to a dimension in centimetre
+        # notation. It is interpreted as 7.8 cm = 78 mm, not 7.8 mm.
+        payload.setdefault("plate_lower_bottom_above_omega_top_mm", 78.0)
+        payload.setdefault("washer_lower_circumference_mm", 173.0)
+        payload.setdefault("washer_upper_radius_reduction_mm", 2.5)
+        # Preserve the un-dimensioned bore as the previous editable estimate.
+        payload.setdefault("washer_bore_diameter_mm", 18.0)
+        payload.setdefault("washer_lower_thickness_mm", 3.0)
+        payload.setdefault("washer_upper_thickness_mm", 3.0)
+        notices.append(
+            "Механическая связка переведена на плановый датум центра отверстия "
+            "лицевой поверхности приёмного кольца. Размер 7,8 на слайде "
+            "прочитан как 7,8 см = 78 мм; проверьте единицу по месту. "
+            "Диаметры шайб вычислены из окружности 173 мм и разности радиусов 2,5 мм."
+        )
     if "tube_takeoff_angle_deg" not in payload:
         payload["tube_takeoff_angle_deg"] = 3.0
         notices.append(
@@ -627,23 +758,11 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
             + ". Проверьте оценочную привязку D1 по месту."
         )
 
-    # Older configurations placed the lower platform by moving it with the
-    # washer stack. Convert that one-time legacy arrangement into an explicit
-    # independent axis-to-platform datum AFTER all known schematic-dimension
-    # upgrades, so the migration uses the final values and preserves the
-    # pre-update LAB position exactly.
-    if "support_platform_top_below_psi_axis_mm" not in payload:
-        payload["support_platform_top_below_psi_axis_mm"] = (
-            float(payload.get("ring_radius_mm", InstrumentGeometry.ring_radius_mm))
-            + float(payload.get("table_thickness_mm", InstrumentGeometry.table_thickness_mm))
-            + float(payload.get("washer_lower_thickness_mm", InstrumentGeometry.washer_lower_thickness_mm))
-            + float(payload.get("washer_upper_thickness_mm", InstrumentGeometry.washer_upper_thickness_mm))
-        )
-        notices.append(
-            "Добавлен независимый вертикальный датум нижней платформы: "
-            "старое положение узла сохранено, а дальнейшее изменение шайб "
-            "будет менять только высоту посадки образца."
-        )
+    # New mechanical support dimensions are canonical and independent from
+    # motor pose. The old axis-to-platform value is retained only as a derived
+    # compatibility alias and is rebuilt by sync_mechanical_datums().
+    payload.pop("support_platform_top_below_psi_axis_mm", None)
+
     # Coordinate-datum migration. All configurations without the explicit
     # marker use the former convention in which the omega cylinder top had a
     # generally non-zero Z. Translate mechanical geometry once so its cylinder
@@ -654,16 +773,18 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
     if legacy_coordinate_system:
         old_h = float(payload.get("psi_axis_height_mm", 60.0))
         old_r = float(payload.get("ring_radius_mm", InstrumentGeometry.ring_radius_mm))
-        old_support = float(payload["support_platform_top_below_psi_axis_mm"])
-        old_plate = float(payload.get("support_plate_thickness_mm", InstrumentGeometry.support_plate_thickness_mm))
+        old_support = float(payload.get("support_platform_top_below_psi_axis_mm", 80.0))
+        old_plate = float(payload.get("support_plate_thickness_mm", 20.0))
         old_clearance = float(payload.get("omega_stage_top_clearance_mm", 20.5))
         old_offset = float(payload.get("incident_beam_height_offset_mm", 0.0) or 0.0)
         old_cylinder_top = old_h - old_support - old_plate - old_clearance
         datum_shift = -old_cylinder_top
         old_beam_z = old_h - old_r + old_offset
-        payload["psi_axis_height_mm"] = old_h + datum_shift
         payload["incident_beam_height_above_omega_surface_mm"] = old_beam_z + datum_shift
         payload.pop("incident_beam_height_offset_mm", None)
+        # Mechanical Z is now governed by the explicit bottom-face datum, not
+        # by old D2/support offsets. A fresh support datum is used here.
+        payload["plate_lower_bottom_above_omega_top_mm"] = 78.0
         notices.append(
             f"Система LAB перенесена на верхнюю поверхность цилиндра ω: "
             f"старый датум смещён на {datum_shift:+.3f} мм; взаимная геометрия "
@@ -844,11 +965,11 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
     """Reference geometry in the carrier frame before motor rotations.
 
     LAB: +X is horizontal and parallel to the incident beam; +Z is vertical.
-    Z=0 is the upper face of the graduated omega cylinder. Its vertical axis
-    passes through the cylinder centre and intersects this plane at omega_axis_point.
-    The sample-seat point lies on the upper face of the washer stack. The
-    table and lower platform are fixed below the psi axis by the independent
-    mechanical datum; changing washer thickness changes only the seat height.
+    Z=0 is the upper face of the graduated omega cylinder. In the zero motor
+    pose and with zero measured eccentricity, the centre of plate_upper and
+    both washers lies on the omega axis. Plan dimensions are derived from the
+    centre of the hole in the receiving-ring front face; the lower-plate
+    attachment edge is u=0 and +u points away from the ring towards the sample.
     """
     g.validate()
     L, H = g.ring_to_sample_mm, g.psi_axis_height_mm
@@ -1039,27 +1160,46 @@ def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
     return paths
 
 
-def table_vertices(g: InstrumentGeometry) -> np.ndarray:
-    """Eight corners of the measured 100 × 95 mm tabletop.
-
-    The two carrier washers sit on the tabletop and support the specimen.
-    Consequently the physical tabletop is below the sample-seat datum by the
-    washer-stack height; the planform centre remains on the vertical omega
-    axis at the zero pose.  No motor transform or diffraction equation changes.
-    """
+def plate_lower_vertices(g: InstrumentGeometry) -> np.ndarray:
+    """Vertices of the six-sided lower plate prism in the moving carrier frame."""
+    from .instrument_support_geometry import plate_lower_outline_sample_mm, sample_seat_z_lab_mm
     q = nominal_points(g)
     u, v, n = q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
     seat = q["sample_seat"]
-    half_l = 0.5 * float(g.table_length_mm)
-    half_w = 0.5 * float(g.table_width_mm)
     washer_stack = float(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm)
-    table_top_z = -washer_stack
-    points = []
-    for x in (-half_l, half_l):
-        for y in (-half_w, half_w):
-            for z in (table_top_z - float(g.table_thickness_mm), table_top_z):
-                points.append(seat + x * u + y * v + z * n)
-    return np.asarray(points, dtype=float)[[0, 2, 6, 4, 1, 3, 7, 5]]
+    upper_plate_bottom = -washer_stack - float(g.plate_upper_thickness_mm)
+    z_top = upper_plate_bottom
+    z_bottom = z_top - float(g.plate_lower_thickness_mm)
+    outline = plate_lower_outline_sample_mm(g)
+    bottom = np.asarray([seat + x*u + y*v + z_bottom*n for x, y in outline], dtype=float)
+    top = np.asarray([seat + x*u + y*v + z_top*n for x, y in outline], dtype=float)
+    return np.vstack((bottom, top))
+
+
+def plate_upper_vertices(g: InstrumentGeometry) -> np.ndarray:
+    """Vertices of the chamfered octagonal ``plate_upper`` prism.
+
+    Coordinates are in the moving carrier frame. Vertex order is the eight
+    lower-outline vertices followed by the eight corresponding upper-outline
+    vertices; both washer centres lie on the plate centre / omega axis at the
+    zero-motor pose.
+    """
+    from .instrument_support_geometry import plate_upper_outline_sample_mm
+    q = nominal_points(g)
+    u, v, n = q["table_arm_direction"], q["table_width_axis"], q["table_normal"]
+    seat = q["sample_seat"]
+    washer_stack = float(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm)
+    z_top = -washer_stack
+    z_bottom = z_top - float(g.plate_upper_thickness_mm)
+    outline = plate_upper_outline_sample_mm(g)
+    bottom = np.asarray([seat + x*u + y*v + z_bottom*n for x, y in outline], dtype=float)
+    top = np.asarray([seat + x*u + y*v + z_top*n for x, y in outline], dtype=float)
+    return np.vstack((bottom, top))
+
+
+def table_vertices(g: InstrumentGeometry) -> np.ndarray:
+    """Backward-compatible alias for :func:`plate_upper_vertices`."""
+    return plate_upper_vertices(g)
 
 
 def sample_vertices(g: InstrumentGeometry) -> np.ndarray:
@@ -1131,19 +1271,19 @@ def self_test() -> None:
                 # The sample rests on the upper washer; the tabletop is one
                 # washer-stack height below the sample-seat datum.
                 specimen = transform_points(sample_vertices(g), g)
-                table = transform_points(table_vertices(g), g)
+                table = transform_points(plate_upper_vertices(g), g)
                 n = st.table_normal
                 seat = st.sample_seat
                 washer_stack = float(g.washer_lower_thickness_mm + g.washer_upper_thickness_mm)
                 bottom_residual = (specimen[:4] - seat) @ n
-                table_top_residual = (table[[4, 5, 6, 7]] - seat) @ n
+                table_top_residual = (table[8:] - seat) @ n
                 assert np.allclose(bottom_residual, 0.0, atol=tol)
                 assert np.allclose(table_top_residual, -washer_stack, atol=tol)
 
                 # All distances within the ring/table/specimen rigid body are invariant.
                 refs = np.vstack((
                     q["sample_seat"], q["ring_attachment"], q["ring_center"],
-                    table_vertices(g), sample_vertices(g),
+                    plate_upper_vertices(g), sample_vertices(g),
                 ))
                 moved = transform_points(refs, g)
                 d0 = np.linalg.norm(refs[:, None, :] - refs[None, :, :], axis=2)
@@ -1213,7 +1353,7 @@ def self_test() -> None:
         g.validate()
         st = state(g)
         verts = transform_points(sample_vertices(g), g)
-        table = transform_points(table_vertices(g), g)
+        table = transform_points(plate_upper_vertices(g), g)
         # Lower face is coplanar with the current tabletop plane.
         signed_base = (verts[:4] - st.sample_base_center) @ st.table_normal
         assert np.allclose(signed_base, 0.0, atol=tol)
@@ -1234,10 +1374,10 @@ def self_test() -> None:
     # the legacy fixed +X central line.
     from .sample_alignment import auto_center_transverse_offset
     reachable = auto_center_transverse_offset(InstrumentGeometry(
-        # The calibrated nominal pose places the specimen centre on the
-        # measured 145 mm incident-beam plane at psi=0; this is a deterministic
-        # reachable CLI/self-test case independent of xraylib.
-        psi_deg=0.0, incident_beam_height_above_omega_surface_mm=145.0,
+        # The self-test uses a synthetic central plane through the revised
+        # sample-seat datum at psi=0. The installed 145 mm beam calibration in
+        # the user's nominal configuration is deliberately not changed.
+        psi_deg=0.0, incident_beam_height_above_omega_surface_mm=134.0,
     ))
     assert reachable.success and reachable.offset_mm is not None
     assert reachable.chord_fraction is not None and reachable.chord_fraction >= 0.999

@@ -1,77 +1,165 @@
-"""Mechanical support reconstruction shared by geometry and VTK.
+"""Parametric support-stack geometry and omega-stage clearance envelope.
 
-The upper sample table is modelled as 100 x 95 mm; the separate lower
-support platform is 107.5 x 120 mm and 20 mm thick.  The 95 mm plan dimension,
-72 mm press-column pitch, 33.5 mm ring axial thickness, 20 mm lower-plate
-thickness, 107.5 mm lower-assembly dimension and Ø120 mm ring envelope are
-read from the supplied assembly drawing.  The ring's inner radial width, washer dimensions and press-column diameter
-are not specified by part-detail drawings in the supplied archive and remain
-explicit editable reconstruction estimates. No auxiliary triangular side
-plates are included in the current reconstruction.
+Plan datum: centre of the hole in the receiving-ring front face. In the top
+view, u=0 is the line where plate_lower meets the ring front face; +u points
+away from the ring towards the sample, and +v is transverse to the plates.
+The omega axis, plate_upper centre, and both washer centres coincide at
+u=ring_face_to_omega_axis_mm, v=0.
 
-The receiving-ring lower half is represented by a rectangular mounting body
-whose upper edge has a semicircular cut-out matching the inner ring radius.
-It meets the lower platform directly at its top face.  The ring and lower
-platform are located from an independent mechanical datum below the psi axis;
-washer thickness changes only the sample-seat height, not the metal structure.
-All coordinates are in mm.
+Vertical datum: the lower face of plate_lower is measured above the top face of
+the omega graduated cylinder (LAB Z=0). The complete stack is built upward
+from that physical reference. All lengths are in millimetres.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
 
-
 CLEARANCE_SAFETY_MARGIN_MM = 1.0
 CLEARANCE_ROUNDING_STEP_MM = 0.5
 RECOMMENDED_CLEARANCE_RESERVE_MM = 2.5
 
 
-def support_platform_top_z_lab_mm(g) -> float:
-    """LAB Z of the upper face of the fixed lower support platform.
 
-    The datum is independent of washer dimensions: the support structure is
-    attached to the receiving-ring assembly, while the washer stack sits on
-    the tabletop and changes only the sample-seat height.
+def support_plan_derived_values(
+    plate_lower_attachment_edge_mm: float,
+    plate_lower_side_length_mm: float,
+    plate_upper_width_mm: float,
+    plate_upper_straight_side_mm: float,
+) -> dict[str, float]:
+    """Derive all plan dimensions from the four measured edge lengths.
+
+    The lower plate's two side segments define a 45-degree cut; the same
+    chamfer leg is used on the upper square. The upper plate is centred so its
+    far edge lies on the lower plate's far-edge line. The input values are the
+    dimensions written on the supplied plan drawing, not bounding-box guesses.
     """
-    return float(g.psi_axis_height_mm) - float(g.support_platform_top_below_psi_axis_mm)
+    lower_joint = float(plate_lower_attachment_edge_mm)
+    lower_side = float(plate_lower_side_length_mm)
+    upper_width = float(plate_upper_width_mm)
+    upper_straight = float(plate_upper_straight_side_mm)
+    lower_cut = lower_joint - lower_side
+    upper_cut = 0.5 * (upper_width - upper_straight)
+    if not all(math.isfinite(x) for x in (lower_joint, lower_side, upper_width, upper_straight)):
+        raise ValueError("Плановые размеры пластин должны быть конечными числами")
+    # Do not reject temporarily inconsistent spin-box values here: the live
+    # preview must be able to display an in-progress edit. The model's
+    # validate() method checks positivity and equality of the 45-degree cuts
+    # before any candidate geometry is committed to the scene.
+    return {
+        "plate_lower_corner_cut_mm": lower_cut,
+        "plate_upper_corner_cut_mm": upper_cut,
+        "plate_lower_far_edge_mm": lower_joint - 2.0 * lower_cut,
+        "ring_face_to_omega_axis_mm": lower_joint - 0.5 * upper_width,
+    }
+
+def plate_lower_outline_plan_mm(g) -> tuple[tuple[float, float], ...]:
+    """Six-sided plate_lower outline in the ring-face plan datum (u,v)."""
+    edge = float(g.plate_lower_attachment_edge_mm)
+    side = float(g.plate_lower_side_length_mm)
+    cut = edge - side
+    far_edge = edge - 2.0 * cut
+    half_front = 0.5 * edge
+    half_back = 0.5 * far_edge
+    return (
+        (0.0, -half_front),
+        (side, -half_front),
+        (edge, -half_back),
+        (edge, +half_back),
+        (side, +half_front),
+        (0.0, +half_front),
+    )
+
+
+def plate_upper_outline_plan_mm(g) -> tuple[tuple[float, float], ...]:
+    """Eight-sided plate_upper outline; its far edge aligns with plate_lower."""
+    width = float(g.plate_upper_width_mm)
+    cut = 0.5 * (width - float(g.plate_upper_straight_side_mm))
+    half = 0.5 * width
+    centre_u = float(g.ring_face_to_omega_axis_mm)
+    u0, u1 = centre_u - half, centre_u + half
+    return (
+        (u0, -half + cut),
+        (u0 + cut, -half),
+        (u1 - cut, -half),
+        (u1, -half + cut),
+        (u1, +half - cut),
+        (u1 - cut, +half),
+        (u0 + cut, +half),
+        (u0, +half - cut),
+    )
+
+
+def _plan_to_sample_frame(g, outline: tuple[tuple[float, float], ...]) -> tuple[tuple[float, float], ...]:
+    """Convert ring-face datum coordinates to carrier coordinates at sample."""
+    axis = float(g.ring_face_to_omega_axis_mm)
+    return tuple((axis - float(u), float(v)) for u, v in outline)
+
+
+def plate_lower_outline_sample_mm(g) -> tuple[tuple[float, float], ...]:
+    """plate_lower vertices in the existing carrier frame (sample origin)."""
+    return _plan_to_sample_frame(g, plate_lower_outline_plan_mm(g))
+
+
+def plate_upper_outline_sample_mm(g) -> tuple[tuple[float, float], ...]:
+    """plate_upper vertices in the existing carrier frame (sample origin)."""
+    return _plan_to_sample_frame(g, plate_upper_outline_plan_mm(g))
+
+
+def plate_lower_bottom_z_lab_mm(g) -> float:
+    """LAB Z of the lower face of plate_lower; the measured vertical datum."""
+    return float(g.plate_lower_bottom_above_omega_top_mm)
+
+
+def plate_lower_top_z_lab_mm(g) -> float:
+    return plate_lower_bottom_z_lab_mm(g) + float(g.plate_lower_thickness_mm)
+
+
+def plate_upper_bottom_z_lab_mm(g) -> float:
+    return plate_lower_top_z_lab_mm(g)
+
+
+def plate_upper_top_z_lab_mm(g) -> float:
+    return plate_upper_bottom_z_lab_mm(g) + float(g.plate_upper_thickness_mm)
 
 
 def sample_seat_z_lab_mm(g) -> float:
-    """LAB Z of the upper face of the upper washer / specimen seating plane."""
+    """LAB Z of the upper face of washer_upper / sample seating plane."""
     return (
-        support_platform_top_z_lab_mm(g)
-        + float(g.table_thickness_mm)
+        plate_upper_top_z_lab_mm(g)
         + float(g.washer_lower_thickness_mm)
         + float(g.washer_upper_thickness_mm)
     )
 
 
+def support_platform_top_z_lab_mm(g) -> float:
+    """LAB Z of the upper face of plate_lower (the ring-mounting plate)."""
+    return plate_lower_top_z_lab_mm(g)
+
+
 def sample_seat_drop_below_psi_axis_mm(g) -> float:
-    """Positive vertical distance from the horizontal psi axis to the seat."""
+    """Positive vertical distance from the ψ-axis centre to the sample seat."""
     return float(g.psi_axis_height_mm) - sample_seat_z_lab_mm(g)
 
 
 @dataclass(frozen=True)
 class SupportAssemblyDimensions:
-    """Physical support dimensions consumed by the renderer and clearance model."""
-
+    """Canonical part dimensions plus compatibility aliases for renderers."""
     base_platform_length_mm: float
     base_platform_width_mm: float
     upper_platform_length_mm: float
     upper_platform_width_mm: float
     plate_thickness_mm: float
+    upper_plate_thickness_mm: float
     stack_depth_below_seat_mm: float
     sample_carrier_radius_mm: float
     support_platform_top_below_psi_axis_mm: float
     platform_chamfer_mm: float
     disk_edge_recess_mm: float
     disk_depth_bias_mm: float
-    # Deprecated rectangular-web values retained for API compatibility.
     ring_web_length_mm: float
     ring_web_width_mm: float
     ring_web_thickness_mm: float
-    # Lower ring mounting body, which meets the lower platform directly.
     ring_mount_width_mm: float
     ring_mount_bottom_z_mm: float
     ring_mount_axial_thickness_mm: float
@@ -83,52 +171,46 @@ class SupportAssemblyDimensions:
     washer_bore_diameter_mm: float
     washer_lower_thickness_mm: float
     washer_upper_thickness_mm: float
+    plate_lower_u_min_mm: float
+    plate_lower_u_max_mm: float
+    plate_lower_half_width_mm: float
+    plate_upper_u_min_mm: float
+    plate_upper_u_max_mm: float
+    plate_upper_half_width_mm: float
 
 
 def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
-    """Return the one authoritative physical support reconstruction.
-
-    The green upper table is 100 x 95 mm.  The red lower support platform is
-    modelled separately: 107.5 mm in the table-arm direction and 120 mm
-    transversely, matching the receiving-ring mounting envelope. Its top face
-    is a fixed offset below the psi axis and also meets the lower ring body.
-    The washer stack is above the tabletop, so changing washer thickness does
-    not move the table, lower platform, ring, or omega-stage clearance datum.
-    """
-    table_l = float(g.table_length_mm)
-    table_w = float(g.table_width_mm)
-    plate_l = float(g.support_plate_length_mm)
-    plate_w = float(g.support_plate_width_mm)
-    plate_t = float(g.support_plate_thickness_mm)
-    table_t = float(g.table_thickness_mm)
+    """Return the one authoritative mechanical stack and its derived extents."""
+    lower = plate_lower_outline_sample_mm(g)
+    upper = plate_upper_outline_sample_mm(g)
     washer_lower_t = float(g.washer_lower_thickness_mm)
     washer_upper_t = float(g.washer_upper_thickness_mm)
-    mount_bottom_z = -(washer_lower_t + washer_upper_t + table_t)
+    washer_stack = washer_lower_t + washer_upper_t
+    upper_t = float(g.plate_upper_thickness_mm)
+    lower_t = float(g.plate_lower_thickness_mm)
+    lower_u = [p[0] for p in lower]
+    lower_v = [p[1] for p in lower]
+    upper_u = [p[0] for p in upper]
+    upper_v = [p[1] for p in upper]
+    ring_mount_bottom = -(washer_stack + upper_t)
     return SupportAssemblyDimensions(
-        base_platform_length_mm=plate_l,
-        base_platform_width_mm=plate_w,
-        upper_platform_length_mm=table_l,
-        upper_platform_width_mm=table_w,
-        plate_thickness_mm=plate_t,
-        stack_depth_below_seat_mm=(
-            washer_lower_t + washer_upper_t + table_t + plate_t
-        ),
-        sample_carrier_radius_mm=0.5 * float(g.washer_lower_outer_diameter_mm),
-        # The independent platform datum is a reconstruction estimate; it is
-        # not separately dimensioned on the supplied assembly drawing.
-        support_platform_top_below_psi_axis_mm=float(
-            g.support_platform_top_below_psi_axis_mm
-        ),
-        platform_chamfer_mm=max(2.0, 0.05 * min(table_l, table_w)),
+        base_platform_length_mm=float(g.plate_lower_attachment_edge_mm),
+        base_platform_width_mm=float(g.plate_lower_attachment_edge_mm),
+        upper_platform_length_mm=float(g.plate_upper_width_mm),
+        upper_platform_width_mm=float(g.plate_upper_width_mm),
+        plate_thickness_mm=lower_t,
+        upper_plate_thickness_mm=upper_t,
+        stack_depth_below_seat_mm=lower_t + upper_t + washer_stack,
+        sample_carrier_radius_mm=float(g.washer_lower_outer_radius_mm),
+        support_platform_top_below_psi_axis_mm=float(g.support_platform_top_below_psi_axis_mm),
+        platform_chamfer_mm=float(g.plate_lower_corner_cut_mm),
         disk_edge_recess_mm=washer_lower_t,
-        disk_depth_bias_mm=0.02,
-        # The old rectangular web is no longer generated. Preserve its legacy
-        # values so older code that reads the dataclass does not break.
+        disk_depth_bias_mm=0.0,
         ring_web_length_mm=0.0,
         ring_web_width_mm=float(g.ring_web_width_mm),
-        ring_web_thickness_mm=plate_t,
+        ring_web_thickness_mm=lower_t,
         ring_mount_width_mm=2.0 * float(g.ring_radius_mm),
-        ring_mount_bottom_z_mm=mount_bottom_z,
+        ring_mount_bottom_z_mm=ring_mount_bottom,
         ring_mount_axial_thickness_mm=float(g.ring_axial_thickness_mm),
         press_column_pitch_mm=float(g.press_column_pitch_mm),
         press_column_height_mm=float(g.press_column_height_mm),
@@ -138,19 +220,19 @@ def support_assembly_dimensions(g) -> SupportAssemblyDimensions:
         washer_bore_diameter_mm=float(g.washer_bore_diameter_mm),
         washer_lower_thickness_mm=washer_lower_t,
         washer_upper_thickness_mm=washer_upper_t,
+        plate_lower_u_min_mm=min(lower_u),
+        plate_lower_u_max_mm=max(lower_u),
+        plate_lower_half_width_mm=max(abs(v) for v in lower_v),
+        plate_upper_u_min_mm=min(upper_u),
+        plate_upper_u_max_mm=max(upper_u),
+        plate_upper_half_width_mm=max(abs(v) for v in upper_v),
     )
 
 
 def _rectangle_swept_lower_z(
     g, *, x_min: float, x_max: float, half_width: float, depth_below_seat: float,
 ) -> float | None:
-    """Lowest z reached by a rectangular surface during a full psi sweep.
-
-    The local u coordinate along the horizontal psi axis is invariant. The
-    perpendicular (v,z) coordinates describe a circle around psi. Only the
-    portion of the orbit that lies inside the fixed omega cylinder contributes
-    to the support/collision envelope.
-    """
+    """Lowest point of a conservative rectangular envelope during full ψ sweep."""
     beta = math.radians(float(g.psi_bearing_deg))
     c, s = math.cos(beta), math.sin(beta)
     e_u = float(g.omega_eccentricity_x_mm) * c + float(g.omega_eccentricity_y_mm) * s
@@ -159,7 +241,6 @@ def _rectangle_swept_lower_z(
         + float(g.omega_eccentricity_y_mm) * c
         - float(g.carrier_transverse_offset_mm)
     )
-
     u_closest = min(max(e_u, float(x_min)), float(x_max))
     du = abs(u_closest - e_u)
     radius = float(g.omega_stage_radius_mm)
@@ -173,10 +254,6 @@ def _rectangle_swept_lower_z(
         v_nearest = v_low
     else:
         v_nearest = v_high
-
-    # The sample-seat-to-axis drop is not necessarily the physical ring
-    # radius once washer thicknesses differ from the nominal reconstruction.
-    # The swept surface lies this drop plus its own depth below the seat.
     orbit_radius = math.hypot(
         sample_seat_drop_below_psi_axis_mm(g) + float(depth_below_seat),
         float(half_width),
@@ -189,72 +266,60 @@ def _rectangle_swept_lower_z(
 
 
 def exact_minimum_omega_stage_top_clearance_mm(g) -> float:
-    """Unrounded minimum clearance for a complete 360° psi sweep.
+    """Unrounded minimum clearance for a complete 360° ψ sweep.
 
-    The checked envelope includes the lower support platform, upper table
-    and the rectangular lower ring-mounting body. No triangular side plates
-    are generated in this reconstruction. Press columns extend
-    above the table and do not contribute to the lower omega-stage envelope.
+    Bounds are conservative envelopes of the true six-/eight-sided plates and
+    the lower ring foot. The physical bottom of the assembly is the lower face
+    of plate_lower; the 1 mm safety allowance is applied after sweep analysis.
     """
     dims = support_assembly_dimensions(g)
     seat_z = sample_seat_z_lab_mm(g)
-    half_table = 0.5 * dims.upper_platform_length_mm
-    half_plate = 0.5 * dims.base_platform_length_mm
-    half_width = 0.5 * max(dims.base_platform_width_mm, dims.upper_platform_width_mm)
     surfaces = [
         _rectangle_swept_lower_z(
-            g,
-            x_min=-half_plate,
-            x_max=+half_plate,
-            half_width=half_width,
+            g, x_min=dims.plate_lower_u_min_mm, x_max=dims.plate_lower_u_max_mm,
+            half_width=dims.plate_lower_half_width_mm,
             depth_below_seat=dims.stack_depth_below_seat_mm,
         ),
         _rectangle_swept_lower_z(
-            g,
-            x_min=-half_table,
-            x_max=+half_table,
-            half_width=0.5 * dims.upper_platform_width_mm,
-            depth_below_seat=(
-                float(g.washer_lower_thickness_mm) + float(g.washer_upper_thickness_mm)
-                + float(g.table_thickness_mm)
-            ),
+            g, x_min=dims.plate_upper_u_min_mm, x_max=dims.plate_upper_u_max_mm,
+            half_width=dims.plate_upper_half_width_mm,
+            depth_below_seat=(dims.upper_plate_thickness_mm
+                              + dims.washer_lower_thickness_mm
+                              + dims.washer_upper_thickness_mm),
         ),
     ]
-    ring_half_t = 0.5 * dims.ring_mount_axial_thickness_mm
+    half_t = 0.5 * dims.ring_mount_axial_thickness_mm
     surfaces.append(_rectangle_swept_lower_z(
         g,
-        x_min=float(g.ring_to_sample_mm) - ring_half_t,
-        x_max=float(g.ring_to_sample_mm) + ring_half_t,
+        x_min=float(g.ring_to_sample_mm) - half_t,
+        x_max=float(g.ring_to_sample_mm) + half_t,
         half_width=0.5 * dims.ring_mount_width_mm,
         depth_below_seat=max(0.0, -dims.ring_mount_bottom_z_mm),
     ))
-    swept_minima = [z for z in surfaces if z is not None]
-    if not swept_minima:
+    swept = [z for z in surfaces if z is not None]
+    if not swept:
         return CLEARANCE_SAFETY_MARGIN_MM
-    lowest_swept_z = min(swept_minima)
-    support_bottom_z = seat_z - dims.stack_depth_below_seat_mm
-    geometric_sag = max(0.0, support_bottom_z - lowest_swept_z)
+    lowest_swept_z = min(swept)
+    physical_bottom_z = seat_z - dims.stack_depth_below_seat_mm
+    geometric_sag = max(0.0, physical_bottom_z - lowest_swept_z)
     return geometric_sag + CLEARANCE_SAFETY_MARGIN_MM
 
 
 def minimum_omega_stage_top_clearance_mm(g) -> float:
-    """Conservative allowed minimum rounded upward to 0.5 mm."""
     exact = exact_minimum_omega_stage_top_clearance_mm(g)
     return math.ceil((exact - 1.0e-12) / CLEARANCE_ROUNDING_STEP_MM) * CLEARANCE_ROUNDING_STEP_MM
 
 
 def recommended_omega_stage_top_clearance_mm(g) -> float:
-    """Default/migration clearance with the documented 2.5 mm reserve."""
     minimum = minimum_omega_stage_top_clearance_mm(g)
     target = minimum + RECOMMENDED_CLEARANCE_RESERVE_MM
     return math.ceil((target - 1.0e-12) / CLEARANCE_ROUNDING_STEP_MM) * CLEARANCE_ROUNDING_STEP_MM
 
 
 def omega_stage_top_z(g) -> float:
-    """LAB Z of the upper face of the graduated omega cylinder (the datum)."""
+    """LAB Z of the upper face of the graduated omega cylinder: exactly 0."""
     return 0.0
 
 
 def omega_stage_bottom_z(g) -> float:
-    """LAB Z of the lower face of the omega cylinder, below the Z=0 datum."""
     return omega_stage_top_z(g) - float(g.omega_stage_height_mm)

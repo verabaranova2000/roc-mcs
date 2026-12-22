@@ -42,6 +42,7 @@ class SettingPage:
     fields: tuple[SettingField, ...]
     description: str = ""
     icon_name: str = ""
+    preview_factory: Callable[[QWidget], QWidget] | None = None
 
 
 _FALLBACK_PALETTES: dict[str, dict[str, str]] = {
@@ -102,6 +103,7 @@ class SettingsDialog(QDialog):
         self._theme_palette = dict(theme_palette or _FALLBACK_PALETTES[self._theme])
         self._editors: dict[str, QWidget] = {}
         self._rows: dict[str, QWidget] = {}
+        self._page_previews: dict[str, QWidget] = {}
         self._page_items: list[QListWidgetItem] = []
         self._page_widgets: list[QWidget] = []
         self.setObjectName("ReusableSettingsDialog")
@@ -225,15 +227,24 @@ class SettingsDialog(QDialog):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         contents = QWidget(scroll)
-        form = QFormLayout(contents)
+        contents_layout = QVBoxLayout(contents)
+        contents_layout.setContentsMargins(0, 0, 2, 2)
+        contents_layout.setSpacing(5)
+        if page.preview_factory is not None:
+            preview = page.preview_factory(contents)
+            self._page_previews[page.key] = preview
+            contents_layout.addWidget(preview, 0)
+        form_host = QWidget(contents)
+        form = QFormLayout(form_host)
         form.setContentsMargins(0, 0, 2, 2)
         form.setHorizontalSpacing(4)
         form.setVerticalSpacing(1)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        contents_layout.addWidget(form_host, 1)
 
         for field in page.fields:
-            row = QWidget(contents)
+            row = QWidget(form_host)
             row.setObjectName("settingsFieldRow")
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(2, 1, 2, 1)
@@ -269,9 +280,21 @@ class SettingsDialog(QDialog):
             form.addRow(row)
             self._editors[field.key] = editor
             self._rows[field.key] = row
-        form.setContentsMargins(0, 0, 2, 2)
         scroll.setWidget(contents)
         layout.addWidget(scroll, 1)
+        preview = self._page_previews.get(page.key)
+        if preview is not None:
+            def refresh_preview(*_args, page_key=page.key, widget=preview):
+                values = self.values()
+                setter = getattr(widget, "set_parameters", None)
+                if callable(setter):
+                    setter(values)
+            for field in page.fields:
+                editor = self._editors[field.key]
+                signal = getattr(editor, "toggled", None) if isinstance(editor, QCheckBox) else getattr(editor, "valueChanged", None)
+                if signal is not None:
+                    signal.connect(refresh_preview)
+            refresh_preview()
         return outer
 
     def values(self) -> dict[str, Any]:
@@ -293,6 +316,14 @@ class SettingsDialog(QDialog):
             else:
                 editor.setValue(float(values[key]))
             editor.blockSignals(False)
+        self._refresh_page_previews()
+
+    def _refresh_page_previews(self) -> None:
+        values = self.values()
+        for preview in self._page_previews.values():
+            setter = getattr(preview, "set_parameters", None)
+            if callable(setter):
+                setter(values)
 
     def apply_preview(self) -> bool:
         try:
@@ -349,6 +380,10 @@ class SettingsDialog(QDialog):
         for item, page in zip(self._page_items, self._pages):
             if page.icon_name:
                 item.setIcon(resource_svg_icon(page.icon_name, size=16, color=c["muted"]))
+        for preview in self._page_previews.values():
+            theme_setter = getattr(preview, "set_theme", None)
+            if callable(theme_setter):
+                theme_setter(self._theme)
         self.setStyleSheet(self._chrome_style_sheet + f"""
             QDialog#ReusableSettingsDialog {{ background:{c['window']}; color:{c['text']}; }}
             QWidget#settingsNavigation {{ background:{c['base']}; border:1px solid {c['border']}; border-radius:7px; }}

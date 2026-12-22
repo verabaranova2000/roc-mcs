@@ -12,7 +12,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .instrument_kinematics import nominal_points, table_vertices, transform_points
+from .instrument_kinematics import plate_lower_vertices, nominal_points, plate_upper_vertices, transform_points
 from .instrument_support_geometry import support_assembly_dimensions
 
 _BOX_FACES = (
@@ -24,6 +24,19 @@ _BOX_FACES = (
 def _append_box_faces(target: list[np.ndarray], vertices: np.ndarray) -> None:
     box = np.asarray(vertices, dtype=np.float64)
     target.extend(box[list(face)] for face in _BOX_FACES)
+
+
+def _append_prism_faces(target: list[np.ndarray], vertices: np.ndarray) -> None:
+    """Append closed polygon-prism faces (bottom n vertices, then top n)."""
+    prism = np.asarray(vertices, dtype=np.float64)
+    if prism.ndim != 2 or prism.shape[1] != 3 or len(prism) < 6 or len(prism) % 2:
+        raise ValueError("Ожидались две соответствующие грани полигональной призмы")
+    n = len(prism) // 2
+    target.append(prism[:n][::-1])
+    target.append(prism[n:])
+    for index in range(n):
+        nxt = (index + 1) % n
+        target.append(np.asarray((prism[index], prism[nxt], prism[n + nxt], prism[n + index])))
 
 
 def _append_cylinder(
@@ -144,42 +157,32 @@ def build_instrument_occluder_polygons(geometry) -> tuple[np.ndarray, ...]:
     for i in range(len(notch_y) - 1):
         ring_wall((notch_y[i], notch_z[i]), (notch_y[i + 1], notch_z[i + 1]))
 
-    # Fixed lower platform: same chamfered outline and location as the VTK scene.
+    # plate_lower (red) and plate_upper (green) use the same explicit polygon
+    # outlines and vertical interfaces as the VTK scene. This keeps ray-shadow
+    # geometry identical to the rendered mechanical parts.
     seat = np.asarray(q["sample_seat"], dtype=np.float64)
     u = np.asarray(q["table_arm_direction"], dtype=np.float64)
     v = np.asarray(q["table_width_axis"], dtype=np.float64)
     n = np.asarray(q["table_normal"], dtype=np.float64)
-    plate_t = float(dims.plate_thickness_mm)
-    base_top = -(float(geometry.washer_lower_thickness_mm)
-                 + float(geometry.washer_upper_thickness_mm)
-                 + float(geometry.table_thickness_mm))
-    base_bottom = base_top - plate_t
-    half_l, half_w = 0.5 * float(dims.base_platform_length_mm), 0.5 * float(dims.base_platform_width_mm)
-    chamfer = min(float(dims.platform_chamfer_mm), 0.24 * min(half_l, half_w))
-    outline = np.asarray(((-half_l + chamfer, -half_w), (half_l - chamfer, -half_w),
-                          (half_l, -half_w + chamfer), (half_l, half_w - chamfer),
-                          (half_l - chamfer, half_w), (-half_l + chamfer, half_w),
-                          (-half_l, half_w - chamfer), (-half_l, -half_w + chamfer)))
-    lower = transform_points(np.asarray([seat + x * u + y * v + base_bottom * n for x, y in outline]), geometry)
-    upper = transform_points(np.asarray([seat + x * u + y * v + base_top * n for x, y in outline]), geometry)
-    result.extend((upper, lower[::-1]))
-    for i in range(len(outline)):
-        j = (i + 1) % len(outline)
-        result.append(np.asarray((lower[i], lower[j], upper[j], upper[i])))
-
-    # Tabletop.  table_vertices() is the authoritative prism used by the kinematics.
-    _append_box_faces(result, transform_points(table_vertices(geometry), geometry))
+    _append_prism_faces(result, transform_points(plate_lower_vertices(geometry), geometry))
+    _append_prism_faces(result, transform_points(plate_upper_vertices(geometry), geometry))
+    washer_stack = (float(geometry.washer_lower_thickness_mm)
+                    + float(geometry.washer_upper_thickness_mm))
+    plate_upper_top = -washer_stack
+    plate_upper_bottom = plate_upper_top - float(geometry.plate_upper_thickness_mm)
+    base_top = plate_upper_bottom
+    base_bottom = base_top - float(geometry.plate_lower_thickness_mm)
 
     # Two washers are potential outgoing-ray obstacles for downward reflections.
     _append_cylinder(result, geometry=geometry, center=seat, axis_u=u, axis_v=v, axis_n=n,
                      radius=0.5 * float(geometry.washer_lower_outer_diameter_mm),
                      inner_radius=0.5 * float(geometry.washer_bore_diameter_mm),
-                     z_bottom=base_top + float(geometry.table_thickness_mm),
-                     z_top=base_top + float(geometry.table_thickness_mm)
+                     z_bottom=base_top + float(geometry.plate_upper_thickness_mm),
+                     z_top=base_top + float(geometry.plate_upper_thickness_mm)
                      + float(geometry.washer_lower_thickness_mm), segments=48)
     _append_cylinder(result, geometry=geometry, center=seat, axis_u=u, axis_v=v, axis_n=n,
                      radius=0.5 * float(geometry.washer_upper_outer_diameter_mm),
-                     z_bottom=base_top + float(geometry.table_thickness_mm)
+                     z_bottom=base_top + float(geometry.plate_upper_thickness_mm)
                      + float(geometry.washer_lower_thickness_mm),
                      z_top=0.0, segments=48)
 
