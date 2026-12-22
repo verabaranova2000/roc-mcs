@@ -6,6 +6,8 @@ button restores the snapshot captured when the dialog opened.
 """
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Any
 
@@ -164,14 +166,16 @@ class SettingsDialog(QDialog):
             self.stack.addWidget(page_widget)
             self._page_widgets.append(page_widget)
 
-        # Every live schematic can depend on inputs located on another page
-        # (for example, the ring preview displays both h_psi and the seam LAB Z).
-        # Connect after all editors exist so every parameter refreshes all
-        # previews and all derived read-only values consistently.
-        for editor in self._editors.values():
-            signal = getattr(editor, "toggled", None) if isinstance(editor, QCheckBox) else getattr(editor, "valueChanged", None)
-            if signal is not None:
-                signal.connect(self._refresh_page_previews)
+        # Connect keyed signals only after every page/editor has been built.
+        # Each lightweight schematic declares the exact primary fields it
+        # consumes, so a mouse-wheel edit does not serialize/read every
+        # settings control or recompute unrelated previews.
+        for key, editor in self._editors.items():
+            signal = editor.toggled if isinstance(editor, QCheckBox) else editor.valueChanged
+            signal.connect(
+                lambda _value=None, field_key=key:
+                    self._refresh_page_previews(changed_key=field_key)
+            )
 
         self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.search_edit.textChanged.connect(self._filter_pages)
@@ -314,9 +318,31 @@ class SettingsDialog(QDialog):
             editor.blockSignals(False)
         self._refresh_page_previews()
 
-    def _refresh_page_previews(self, *_args) -> None:
-        values = self.values()
+    def _refresh_page_previews(self, *_args, changed_key: str | None = None) -> None:
+        """Refresh only the preview(s) affected by one edited primary field.
+
+        Full values() is deliberately reserved for Apply/save.  During wheel
+        tracking each preview receives only its declared dependency subset.
+        Read-only derived spin boxes are changed only when their displayed
+        value actually differs, with signals blocked to prevent feedback loops.
+        """
         for preview in self._page_previews.values():
+            dependencies = getattr(preview, "parameter_dependencies", None)
+            if dependencies is not None and changed_key is not None:
+                if changed_key not in dependencies:
+                    continue
+            if dependencies is None:
+                values = self.values()
+            else:
+                values = {}
+                for key in dependencies:
+                    editor = self._editors.get(key)
+                    if editor is None:
+                        continue
+                    values[key] = (
+                        editor.isChecked() if isinstance(editor, QCheckBox)
+                        else float(editor.value())
+                    )
             setter = getattr(preview, "set_parameters", None)
             if callable(setter):
                 setter(values)
@@ -326,9 +352,16 @@ class SettingsDialog(QDialog):
                     editor = self._editors.get(key)
                     if not isinstance(editor, QDoubleSpinBox) or not editor.isReadOnly():
                         continue
-                    editor.blockSignals(True)
-                    editor.setValue(float(value))
-                    editor.blockSignals(False)
+                    target = float(value)
+                    tolerance = 0.5 * (10.0 ** (-editor.decimals()))
+                    if math.isclose(float(editor.value()), target, rel_tol=0.0,
+                                    abs_tol=max(tolerance, 1.0e-12)):
+                        continue
+                    was_blocked = editor.blockSignals(True)
+                    try:
+                        editor.setValue(target)
+                    finally:
+                        editor.blockSignals(was_blocked)
 
     def apply_preview(self) -> bool:
         try:

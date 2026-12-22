@@ -439,10 +439,10 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
     geometry.validate()
     assert geometry.beam_envelope_enabled is True
     assert geometry.beam_input_width_mm == pytest.approx(8.25)
-    assert geometry.beam_input_height_mm == pytest.approx(14.08)
+    assert geometry.beam_input_height_mm == pytest.approx(16.08)
     assert geometry.beam_observed_detector_dx_px == pytest.approx(17.0)
-    assert notices == ()
-    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
+    assert len(notices) == 1 and "центре отверстия" in notices[0]
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(144.0)
 
 
 @pytest.mark.parametrize(
@@ -512,7 +512,7 @@ def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geome
             assert after[key] == value
 
 
-def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_height():
+def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_144mm_beam_height():
     """The nominal preset contains the new mechanical datum chain and preserves motor pose."""
     import json
     from pathlib import Path
@@ -532,10 +532,14 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_heigh
     payload["monochromator_enabled"] = False
     geometry, notices = geometry_from_mapping(payload)
 
-    assert not notices
+    assert len(notices) == 1
+    assert "RING" in notices[0] and "центре отверстия" in notices[0]
+    assert geometry.ring_coordinate_system == (
+        "ring_front_hole_center_origin_xpsi_yjoint_zvertical_v2"
+    )
     assert payload["lab_coordinate_system"] == "omega_scale_cylinder_top_surface_v1"
-    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(145.0)
-    assert incident_beam_point(geometry) == pytest.approx((0.0, 0.0, 145.0))
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(144.0)
+    assert incident_beam_point(geometry) == pytest.approx((0.0, 0.0, 144.0))
     assert omega_stage_top_z(geometry) == pytest.approx(0.0)
     assert support_platform_top_z_lab_mm(geometry) == pytest.approx(98.0)
     assert sample_seat_z_lab_mm(geometry) == pytest.approx(124.0)
@@ -557,7 +561,7 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_heigh
     # a separate subsequent kinematic calibration, not a plate-dimension input.
     assert geometry.psi_deg == pytest.approx(-17.65)
     assert geometry.omega_deg == pytest.approx(-11.35)
-    assert geometry.carrier_transverse_offset_mm == pytest.approx(15.83)
+    assert geometry.carrier_transverse_offset_mm == pytest.approx(6.83)
     st = state(geometry)
     assert np.linalg.norm(st.sample_center - st.omega_axis_point) > 100.0
     assert np.linalg.norm(st.sample_center - incident_beam_point(geometry)) > 1.0

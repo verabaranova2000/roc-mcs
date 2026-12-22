@@ -7,12 +7,15 @@ rigid-body transforms are delegated to diffraction_geometry.instrument_kinematic
 """
 
 import math
-from dataclasses import replace
+from dataclasses import fields, replace
+from collections import OrderedDict
+from threading import RLock
 import numpy as np
 
 from roc_mcs.diffraction_geometry.instrument_kinematics import (
     InstrumentGeometry, arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
     ring_paths, sample_vertices, state, plate_upper_vertices, transform_points,
+    sample_center_psi_locus,
 )
 from roc_mcs.diffraction_geometry.silicon_monochromator import (
     format_silicon_hkl, trace_silicon_bragg_monochromator,
@@ -118,22 +121,45 @@ def _line2d(ax, points: np.ndarray, view: str, **kwargs) -> None:
     ax.plot(u, v, **kwargs)
 
 
+def _cache_render_result(cache: OrderedDict, key: tuple, value):
+    """Insert one exact render result into a bounded LRU while holding the lock."""
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        existing = cache.get(key, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            cache.move_to_end(key)
+            return existing
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _DIFFRACTION_RENDER_CACHE_MAXSIZE:
+            cache.popitem(last=False)
+    return value
+
+
 def _current_diffraction_sections(g: InstrumentGeometry):
-    """Best-effort current-pose plane sections; incomplete edits never break plots."""
+    """Best-effort current-pose plane sections, shared exactly by A/B/C/3D views."""
     if not bool(getattr(g, "diffraction_enabled", False)):
         return None
     try:
-        return reflection_plane_sections(g)
+        signature = _geometry_render_signature(g)
+        with _OPTICAL_CONTEXT_CACHE_LOCK:
+            cached = _DIFFRACTION_SECTIONS_CACHE.get(signature, _CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                _DIFFRACTION_SECTIONS_CACHE.move_to_end(signature)
+                return cached
+        result = reflection_plane_sections(g)
     except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
-        return None
+        result = None
+        try:
+            signature = _geometry_render_signature(g)
+        except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
+            return None
+    return _cache_render_result(_DIFFRACTION_SECTIONS_CACHE, signature, result)
 
 
-def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
-                              beam_envelope: BeamEnvelope | None = None,
-                              occluder_polygons=None):
-    """Best-effort current-pose Ewald beam; never draw a target-pose fiction."""
-    if not bool(getattr(g, "diffraction_enabled", False)):
-        return None
+def _build_current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
+                                   beam_envelope: BeamEnvelope | None = None,
+                                   occluder_polygons=None):
+    """Build the exact current-pose Ewald beam for one occluder source."""
     try:
         exit_direction = current_reflection_exit_direction(g)
         if exit_direction is None:
@@ -181,6 +207,35 @@ def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
     except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
         return None
 
+
+def _current_diffracted_beam(g: InstrumentGeometry, monochromator_trace=None,
+                              beam_envelope: BeamEnvelope | None = None,
+                              occluder_polygons=None):
+    """Return exact current-pose Ewald geometry, cached per model/occluder source.
+
+    A/B/C ask for the domain occluder geometry; VTK passes the exact solid
+    polygons from its prepared scene. They are separate cache variants so one
+    path never substitutes a differently tessellated occluder set for another.
+    The complete model-value signature invalidates both variants after any
+    geometry change.
+    """
+    if not bool(getattr(g, "diffraction_enabled", False)):
+        return None
+    try:
+        signature = _geometry_render_signature(g)
+        occluder_kind = "vtk_scene" if occluder_polygons is not None else "domain"
+        key = (signature, occluder_kind)
+        with _OPTICAL_CONTEXT_CACHE_LOCK:
+            cached = _DIFFRACTION_BEAM_CACHE.get(key, _CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                _DIFFRACTION_BEAM_CACHE.move_to_end(key)
+                return cached
+        result = _build_current_diffracted_beam(
+            g, monochromator_trace, beam_envelope, occluder_polygons
+        )
+        return _cache_render_result(_DIFFRACTION_BEAM_CACHE, key, result)
+    except (ValueError, TypeError, RuntimeError, np.linalg.LinAlgError):
+        return None
 
 def _draw_diffraction_planes_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
     style = style or _PLOT_THEMES["light"]
@@ -454,6 +509,78 @@ def _draw_beam_2d(ax, view: str, g: InstrumentGeometry, *, style=None) -> None:
                 transform=ax.transAxes, color=color, fontsize=6.4,
                 ha="left", va="top", zorder=16)
 
+# Rendering cache shared by the independent A/B/C matplotlib panels and the
+# VTK scene.  It stores only deterministic optical geometry keyed by the full
+# InstrumentGeometry value signature; no time-based invalidation is used.
+_OPTICAL_CONTEXT_CACHE: "OrderedDict[tuple, tuple[object, BeamEnvelope | None]]" = OrderedDict()
+# The monochromator trace depends only on the incident-beam datum and the Si
+# optical prescription. Mechanical changes to the support/detector must not
+# repeat the comparatively expensive Bragg trace. The finite envelope remains
+# keyed by the full geometry because it also depends on the current mechanics.
+_SILICON_TRACE_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_DIFFRACTION_SECTIONS_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_DIFFRACTION_BEAM_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_OPTICAL_CONTEXT_CACHE_LOCK = RLock()
+_OPTICAL_CONTEXT_CACHE_MAXSIZE = 8
+_SILICON_TRACE_CACHE_MAXSIZE = 16
+_DIFFRACTION_RENDER_CACHE_MAXSIZE = 8
+_CACHE_MISS = object()
+
+
+def _geometry_render_signature(g: InstrumentGeometry) -> tuple:
+    """Typed, hashable snapshot of every model field after datum sync.
+
+    Include concrete value types as validation does: ``True == 1.0`` in Python,
+    but booleans and physical scalar values are not interchangeable. This exact
+    complete key prevents stale geometry from being reused after any edit.
+    """
+    g.validate()
+    return tuple(
+        (item.name, type(getattr(g, item.name)), getattr(g, item.name))
+        for item in fields(g)
+    )
+
+
+def _silicon_trace_signature(g: InstrumentGeometry) -> tuple:
+    """Exact subset of model values consumed by Si ray-trace construction."""
+    names = (
+        "monochromator_enabled",
+        "incident_beam_height_above_omega_surface_mm",
+        "monochromator_hkl",
+        "monochromator_asymmetry_deg",
+        "monochromator_roll_deg",
+        "monochromator_line_source",
+        "monochromator_cell_source",
+        "monochromator_source_distance_mm",
+        "monochromator_to_sample_mm",
+        "monochromator_crystal_length_mm",
+        "monochromator_crystal_thickness_mm",
+        "monochromator_crystal_width_mm",
+    )
+    return tuple((name, type(getattr(g, name)), getattr(g, name)) for name in names)
+
+
+def _cached_silicon_monochromator_trace(g: InstrumentGeometry):
+    """Cache the exact Si trace independently from unrelated mechanical edits."""
+    key = _silicon_trace_signature(g)
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        cached = _SILICON_TRACE_CACHE.get(key, _CACHE_MISS)
+        if cached is not _CACHE_MISS:
+            _SILICON_TRACE_CACHE.move_to_end(key)
+            return cached
+    trace = _silicon_monochromator_trace(g)
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        existing = _SILICON_TRACE_CACHE.get(key, _CACHE_MISS)
+        if existing is not _CACHE_MISS:
+            _SILICON_TRACE_CACHE.move_to_end(key)
+            return existing
+        _SILICON_TRACE_CACHE[key] = trace
+        _SILICON_TRACE_CACHE.move_to_end(key)
+        while len(_SILICON_TRACE_CACHE) > _SILICON_TRACE_CACHE_MAXSIZE:
+            _SILICON_TRACE_CACHE.popitem(last=False)
+    return trace
+
+
 def _silicon_monochromator_trace(g: InstrumentGeometry):
     """Return the configured Si ray trace, or ``None`` when the layer is off."""
     if not g.monochromator_enabled:
@@ -490,6 +617,45 @@ def _beam_envelope_for(g: InstrumentGeometry, trace) -> BeamEnvelope | None:
     if trace is None or not g.beam_envelope_enabled:
         return None
     return build_beam_envelope(g, trace)
+
+
+def _optical_render_context(g: InstrumentGeometry):
+    """Return the exact Si trace and finite envelope shared by all renderers.
+
+    Callers must treat the returned NumPy arrays as read-only.  The trace and
+    envelope are deterministic functions of the complete geometry signature;
+    any changed source, crystal, beam, or mechanical field selects a new cache
+    entry.  The bounded LRU prevents obsolete edits from accumulating.
+    """
+    signature = _geometry_render_signature(g)
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        cached = _OPTICAL_CONTEXT_CACHE.get(signature)
+        if cached is not None:
+            _OPTICAL_CONTEXT_CACHE.move_to_end(signature)
+            return cached
+
+    trace = _cached_silicon_monochromator_trace(g)
+    envelope = _beam_envelope_for(g, trace)
+    result = (trace, envelope)
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        # A concurrent painter may have populated the same exact signature.
+        existing = _OPTICAL_CONTEXT_CACHE.get(signature)
+        if existing is not None:
+            _OPTICAL_CONTEXT_CACHE.move_to_end(signature)
+            return existing
+        _OPTICAL_CONTEXT_CACHE[signature] = result
+        while len(_OPTICAL_CONTEXT_CACHE) > _OPTICAL_CONTEXT_CACHE_MAXSIZE:
+            _OPTICAL_CONTEXT_CACHE.popitem(last=False)
+    return result
+
+
+def _clear_optical_render_cache() -> None:
+    """Clear all bounded exact rendering caches (used by deterministic tests)."""
+    with _OPTICAL_CONTEXT_CACHE_LOCK:
+        _OPTICAL_CONTEXT_CACHE.clear()
+        _SILICON_TRACE_CACHE.clear()
+        _DIFFRACTION_SECTIONS_CACHE.clear()
+        _DIFFRACTION_BEAM_CACHE.clear()
 
 
 def _beam_envelope_extent_points(envelope: BeamEnvelope | None) -> np.ndarray:
@@ -1172,7 +1338,7 @@ def _draw_mechanical_solid_mesh_3d(
         for face in _prism_faces(prism):
             add_face(prism[list(face)], color, alpha, linewidth, edge)
 
-    # Receiving ring uses the authoritative joint-origin local-frame mesh.
+    # Receiving ring uses the authoritative hole-centred RING-frame mesh.
     # The same facets are consumed by VTK, so physical surfaces and beam
     # occlusion remain identical between renderers.
     from roc_mcs.diffraction_geometry.instrument_kinematics import ring_surface_polygons
@@ -1316,10 +1482,7 @@ def _psi_sample_locus(g: InstrumentGeometry, samples: int = 181) -> np.ndarray:
     with the table. beta_psi and omega are held fixed.
     """
     angles = np.linspace(-180.0, 180.0, max(37, int(samples)))
-    return np.asarray([
-        state(replace(g, psi_deg=float(angle))).sample_center
-        for angle in angles
-    ], dtype=float)
+    return sample_center_psi_locus(g, angles)
 
 
 def _axis_bearing_lab_deg(g: InstrumentGeometry) -> float:
@@ -1569,8 +1732,7 @@ def _draw_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     # from the nominal table-top plane; it does NOT follow the moving specimen.
     beam_span = max(1.7*g.ring_to_sample_mm, 180.0)
     beam_point = incident_beam_point(g)
-    monochromator_trace = _silicon_monochromator_trace(g)
-    beam_envelope = _beam_envelope_for(g, monochromator_trace)
+    monochromator_trace, beam_envelope = _optical_render_context(g)
     if monochromator_trace is None:
         beam_start = np.array((-beam_span, 0.0, beam_point[2]), dtype=float)
         ax.quiver(*beam_start, beam_span, 0.0, 0.0,
@@ -1720,8 +1882,7 @@ def make_figure(g: InstrumentGeometry, theme: str = "light"):
     g.validate()
     q = nominal_points(g)
     st = state(g)
-    monochromator_trace = _silicon_monochromator_trace(g)
-    beam_envelope = _beam_envelope_for(g, monochromator_trace)
+    monochromator_trace, beam_envelope = _optical_render_context(g)
     optical_points = (
         np.vstack((_monochromator_extent_points(monochromator_trace),
                    _beam_envelope_extent_points(beam_envelope)))
@@ -2085,8 +2246,7 @@ def make_panel_figure(g: InstrumentGeometry, panel_key: str, theme: str = "light
 
     q = nominal_points(g)
     st = state(g)
-    monochromator_trace = _silicon_monochromator_trace(g)
-    beam_envelope = _beam_envelope_for(g, monochromator_trace)
+    monochromator_trace, beam_envelope = _optical_render_context(g)
     optical_points = (
         np.vstack((_monochromator_extent_points(monochromator_trace),
                    _beam_envelope_extent_points(beam_envelope)))

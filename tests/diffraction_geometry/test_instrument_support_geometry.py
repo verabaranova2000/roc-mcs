@@ -309,13 +309,16 @@ def test_ring_local_frame_is_right_handed_and_tracks_the_existing_motor_chain():
         carrier_transverse_offset_mm=0.0,
     )
     frame = ring_frame_nominal_transform(geometry)
-    assert frame[:3, 3] == pytest.approx((61.0, 0.0, 98.0))
+    # The canonical RING origin is the physical hole centre on the psi axis.
+    assert frame[:3, 3] == pytest.approx((61.0, 0.0, 161.0))
     assert frame[:3, 0] == pytest.approx((1.0, 0.0, 0.0))  # X' = psi axis
-    assert frame[:3, 1] == pytest.approx((0.0, 1.0, 0.0))  # Y' = seam direction
+    assert frame[:3, 1] == pytest.approx((0.0, 1.0, 0.0))  # Y' parallel to seam
     assert frame[:3, 2] == pytest.approx((0.0, 0.0, 1.0))  # Z' = X' x Y'
     assert np.linalg.det(frame[:3, :3]) == pytest.approx(1.0)
-    hole_centre = frame[:3, 3] + geometry.ring_hole_center_above_joint_mm * frame[:3, 2]
+    hole_centre = frame[:3, 3]
+    seam_centre = hole_centre - geometry.ring_hole_center_above_joint_mm * frame[:3, 2]
     assert hole_centre == pytest.approx((61.0, 0.0, 161.0))
+    assert seam_centre == pytest.approx((61.0, 0.0, 98.0))
     assert psi_axis_offset_vector_from_lab_x(geometry) == pytest.approx((0.0, 0.0, 161.0))
 
     for beta, psi, omega, slide in ((23.0, 17.0, -31.0, 4.7), (-45.0, -60.0, 90.0, -18.0)):
@@ -323,12 +326,17 @@ def test_ring_local_frame_is_right_handed_and_tracks_the_existing_motor_chain():
             psi_bearing_deg=beta, psi_deg=psi, omega_deg=omega,
             carrier_transverse_offset_mm=slide,
         )
-        local = np.asarray(((0.0, 0.0, 0.0), (0.0, 0.0, 63.0),
+        local = np.asarray(((0.0, 0.0, -63.0), (0.0, 0.0, 0.0),
                             (0.0, 13.0, 35.0), (33.5, -10.0, 50.0)))
         direct_lab = ring_local_points_to_lab(local, moved)
         through_carrier = transform_points(ring_local_points_to_carrier(local, moved), moved)
         assert direct_lab == pytest.approx(through_carrier, abs=1.0e-9)
-        assert direct_lab[1] == pytest.approx(state(moved).psi_axis_point, abs=1.0e-9)
         current_frame = ring_frame_lab_transform(moved)
+        assert direct_lab[0] == pytest.approx(
+            state(moved).psi_axis_point - moved.ring_hole_center_above_joint_mm * current_frame[:3, 2],
+            abs=1.0e-9,
+        )
+        assert direct_lab[1] == pytest.approx(state(moved).psi_axis_point, abs=1.0e-9)
+        assert current_frame[:3, 3] == pytest.approx(state(moved).psi_axis_point, abs=1.0e-9)
         assert current_frame[:3, :3].T @ current_frame[:3, :3] == pytest.approx(np.eye(3), abs=1e-10)
         assert np.linalg.det(current_frame[:3, :3]) == pytest.approx(1.0, abs=1e-10)

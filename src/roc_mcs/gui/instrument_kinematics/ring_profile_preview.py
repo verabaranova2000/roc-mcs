@@ -26,46 +26,76 @@ _DEFAULTS = {
 
 
 class RingProfilePreview(QWidget):
-    """Compact, live front elevation of the ring's measured face profile.
+    """Compact front elevation of the ring, centred on the hole-centred RING origin.
 
-    Screen horizontal is local +Y' (along the plate/ring joint); screen
-    vertical is local +Z' (vertical from the joint). X' is normal to the view
-    and coincides with the ψ axis.
+    The view looks along +X' (the ψ axis). Screen horizontal is +Y', screen
+    vertical is +Z'. The origin O_R=(0,0,0) is the centre of the circular
+    opening; the physical joint line is parallel to Y' at Z'=-h_hole.
     """
+    parameter_dependencies = frozenset({
+        "ring_radius_mm", "ring_radial_width_mm", "ring_lower_web_height_mm",
+        "ring_axial_thickness_mm", "psi_axis_height_mm",
+        "ring_face_to_omega_axis_mm", "plate_lower_thickness_mm",
+    })
+    derived_dependencies = frozenset({
+        "ring_radius_mm", "ring_radial_width_mm", "ring_lower_web_height_mm",
+        "psi_axis_height_mm", "plate_lower_thickness_mm",
+        "ring_face_to_omega_axis_mm", "ring_axial_thickness_mm",
+    })
+
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._values = dict(_DEFAULTS)
+        self._derived: dict[str, float] = ring_profile_derived_values(
+            _DEFAULTS["ring_radius_mm"], _DEFAULTS["ring_radial_width_mm"],
+            _DEFAULTS["ring_lower_web_height_mm"], _DEFAULTS["psi_axis_height_mm"],
+            _DEFAULTS["plate_lower_thickness_mm"],
+        )
+        self._derived["ring_to_sample_mm"] = (
+            _DEFAULTS["ring_face_to_omega_axis_mm"]
+            + 0.5 * _DEFAULTS["ring_axial_thickness_mm"]
+        )
         self._dark = True
         self.setObjectName("ringProfilePreview")
         self.setMinimumHeight(216)
         self.setMaximumHeight(250)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setToolTip(
-            "Вид на лицевую поверхность кольца. Начало Z′=0 — центр линии "
-            "стыка кольца с plate_lower; +Z′ вверх. X′ совпадает с осью ψ, "
-            "Y′ направлена вдоль линии стыка."
+            "Вид на лицевую поверхность кольца вдоль +X′. Начало RING O_R=(0,0,0) "
+            "— центр отверстия и точка на оси ψ. +Y′ параллельна линии стыка; "
+            "+Z′ направлена вверх. Физическая линия стыка находится на Z′=-h_отв."
         )
 
     def set_parameters(self, values: Mapping[str, Any]) -> None:
+        changed = False
+        derived_changed = False
         for key in _DEFAULTS:
             if key in values and values[key] is not None:
-                self._values[key] = float(values[key])
-        self.update()
+                value = float(values[key])
+                if value != self._values[key]:
+                    self._values[key] = value
+                    changed = True
+                    if key in self.derived_dependencies:
+                        derived_changed = True
+        if changed:
+            if derived_changed:
+                self._derived = ring_profile_derived_values(
+                    self._values["ring_radius_mm"],
+                    self._values["ring_radial_width_mm"],
+                    self._values["ring_lower_web_height_mm"],
+                    self._values["psi_axis_height_mm"],
+                    self._values["plate_lower_thickness_mm"],
+                )
+                self._derived["ring_to_sample_mm"] = (
+                    self._values["ring_face_to_omega_axis_mm"]
+                    + 0.5 * self._values["ring_axial_thickness_mm"]
+                )
+            self.update()
 
     def derived_values(self) -> dict[str, float]:
-        """Return live values for read-only editors from the current inputs."""
-        derived = ring_profile_derived_values(
-            self._values["ring_radius_mm"],
-            self._values["ring_radial_width_mm"],
-            self._values["ring_lower_web_height_mm"],
-            self._values["psi_axis_height_mm"],
-            self._values["plate_lower_thickness_mm"],
-        )
-        derived["ring_to_sample_mm"] = (
-            float(self._values["ring_face_to_omega_axis_mm"])
-            + 0.5 * float(self._values["ring_axial_thickness_mm"])
-        )
-        return derived
+        """Return the cached derived values used by read-only Settings fields."""
+        return dict(self._derived)
 
     def set_theme(self, theme: str) -> None:
         self._dark = str(theme).lower() != "light"
@@ -133,8 +163,9 @@ class RingProfilePreview(QWidget):
         lower = max(0.1, float(self._values["ring_lower_web_height_mm"]))
         axial = max(0.1, float(self._values["ring_axial_thickness_mm"]))
         hole_diameter = 2.0 * inner
-        hole_center = lower + inner
-        top_z = hole_center + outer
+        hole_center_above_joint = lower + inner
+        seam_z = -hole_center_above_joint
+        top_z = outer
         upper_rim = outer - inner
 
         # Keep the schematic legible while the user is in the middle of
@@ -143,31 +174,36 @@ class RingProfilePreview(QWidget):
         drawing_right = min(w * 0.55, 190.0)
         drawing_top = 34.0
         drawing_bottom = h - 25.0
+        vertical_span = top_z - seam_z
         scale = min(
             (drawing_right - drawing_left - 22.0) / (2.0 * outer),
-            (drawing_bottom - drawing_top) / max(top_z, 1.0),
+            (drawing_bottom - drawing_top) / max(vertical_span, 1.0),
         )
         scale = max(0.55, min(scale, 1.65))
-        origin = QPointF((drawing_left + drawing_right) * 0.5,
-                         drawing_bottom - 1.0)
+        # Screen coordinate of O_R: the physical seam (Z'=-h_hole) sits on
+        # the drawing baseline while the hole centre remains the true origin.
+        origin = QPointF(
+            (drawing_left + drawing_right) * 0.5,
+            drawing_bottom + seam_z * scale,
+        )
 
         def xy(y_local: float, z_local: float) -> QPointF:
             return QPointF(origin.x() + y_local * scale,
                            origin.y() - z_local * scale)
 
-        # The outer profile is a semicircular crown with straight sides down
-        # to the seam line Z'=0. The central lower web remains solid up to
-        # the lower tangent of the circular through-hole.
+        # Outer crown is centred at O_R. The two spring-line ends descend to
+        # the physical joint plane Z'=-h_hole; the through-hole is centred at
+        # O_R and is therefore also the common point of all three RING axes.
         path = QPainterPath()
         for i in range(81):
             theta = math.pi - math.pi * i / 80.0
-            point = xy(outer * math.cos(theta), hole_center + outer * math.sin(theta))
+            point = xy(outer * math.cos(theta), outer * math.sin(theta))
             if i == 0:
                 path.moveTo(point)
             else:
                 path.lineTo(point)
-        path.lineTo(xy(outer, 0.0))
-        path.lineTo(xy(-outer, 0.0))
+        path.lineTo(xy(outer, seam_z))
+        path.lineTo(xy(-outer, seam_z))
         path.closeSubpath()
         p.setPen(QPen(c["ring"], 1.5))
         p.setBrush(QBrush(c["ring_fill"]))
@@ -175,7 +211,7 @@ class RingProfilePreview(QWidget):
 
         hole_rect = QRectF(
             origin.x() - inner * scale,
-            origin.y() - (hole_center + inner) * scale,
+            origin.y() - inner * scale,
             2.0 * inner * scale,
             2.0 * inner * scale,
         )
@@ -183,39 +219,43 @@ class RingProfilePreview(QWidget):
         p.setBrush(QBrush(c["hole"]))
         p.drawEllipse(hole_rect)
 
-        # Hole centre and ψ axis (normal to the face).
-        centre = xy(0.0, hole_center)
+        # O_R is the intersection of X', Y' and Z'. In this face-on view
+        # X'=ψ points out of the page (dot symbol); Y' and Z' are in the page.
+        centre = xy(0.0, 0.0)
         p.setPen(QPen(c["axis"], 1.0, Qt.PenStyle.DashLine))
-        p.drawLine(xy(-outer - 5.0, hole_center), xy(outer + 5.0, hole_center))
-        p.drawLine(xy(0.0, 0.0), xy(0.0, top_z + 4.0))
-        p.setPen(QPen(c["axis"], 1.2))
+        p.drawLine(xy(-outer - 5.0, 0.0), xy(outer + 5.0, 0.0))
+        p.drawLine(xy(0.0, seam_z - 4.0), xy(0.0, top_z + 4.0))
+        p.setPen(QPen(c["axis"], 1.25))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(centre, 4.1, 4.1)
         p.setBrush(QBrush(c["axis"]))
-        p.drawEllipse(centre, 2.5, 2.5)
+        p.drawEllipse(centre, 1.35, 1.35)
 
         # Explicit radial dimension: the arrow follows a true radius from the
         # hole centre to the outer semicircular contour. It makes the R field
         # visually identifiable rather than leaving it only in the legend.
         radial_tip = xy(
             outer / math.sqrt(2.0),
-            hole_center + outer / math.sqrt(2.0),
+            outer / math.sqrt(2.0),
         )
         self._arrow(
             p, centre, radial_tip, c["ring"], f"R={outer:.0f}",
             QPointF(18.0, -4.0),
         )
 
-        # Joint line is the explicit local vertical datum.
-        seam_y = xy(-outer, 0.0).y()
+        # The seam is a real line parallel to Y', located at Z'=-h_hole.
+        seam_y = xy(-outer, seam_z).y()
         p.setPen(QPen(c["lower"], 1.35))
-        p.drawLine(xy(-outer - 7.0, 0.0), xy(outer + 7.0, 0.0))
+        p.drawLine(xy(-outer - 7.0, seam_z), xy(outer + 7.0, seam_z))
         p.setPen(QPen(c["lower"], 1.0))
-        p.drawText(QRectF(drawing_left - 4.0, seam_y + 2.0, 56.0, 15.0),
+        p.drawText(QRectF(drawing_left - 4.0, seam_y + 2.0, 74.0, 15.0),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   "стык · Z′=0")
+                   f"стык · Z′={seam_z:.0f}")
 
-        # Dimension witnesses, deliberately placed outside the face silhouette.
+        # Dimension witnesses: lower web is seam -> lower hole tangent;
+        # upper rim is upper hole tangent -> outer crown.
         dim_x_left = origin.x() - outer * scale - 11.0
-        bottom_hole = xy(0.0, lower)
+        bottom_hole = xy(0.0, -inner)
         p.setPen(QPen(c["lower"], 0.9))
         p.drawLine(QPointF(dim_x_left, seam_y), QPointF(dim_x_left, bottom_hole.y()))
         p.drawLine(QPointF(dim_x_left - 3.0, seam_y), QPointF(dim_x_left + 3.0, seam_y))
@@ -225,7 +265,7 @@ class RingProfilePreview(QWidget):
                           45.0, 16.0), Qt.AlignmentFlag.AlignCenter, f"{lower:.0f}")
 
         dim_x_right = origin.x() + outer * scale + 11.0
-        hole_top = xy(0.0, hole_center + inner)
+        hole_top = xy(0.0, inner)
         outer_top = xy(0.0, top_z)
         p.setPen(QPen(c["upper"], 0.9))
         p.drawLine(QPointF(dim_x_right, hole_top.y()), QPointF(dim_x_right, outer_top.y()))
@@ -250,11 +290,13 @@ class RingProfilePreview(QWidget):
             (c["ring"], "Rотв", f"{inner:.1f} мм"),
             (c["ring"], "Ø отверстия", f"{hole_diameter:.1f} мм"),
             (c["lower"], "hнижн", f"{lower:.1f} мм"),
-            (c["axis"], "Z′ центра", f"{hole_center:.1f} мм"),
+            (c["axis"], "Z′ центра O_R", "0.0 мм"),
+            (c["lower"], "h стык → O_R", f"{hole_center_above_joint:.1f} мм"),
             (c["upper"], "hверх", f"{upper_rim:.1f} мм"),
-            (c["ring"], "Z′ верх кольца", f"{top_z:.1f} мм"),
+            (c["ring"], "Z′ верх кольца", f"+{top_z:.1f} мм"),
+            (c["lower"], "Z′ линии стыка", f"{seam_z:.1f} мм"),
             (c["axis"], "hψ над LAB X", f"{self._values['psi_axis_height_mm']:.1f} мм"),
-            (c["lower"], "Zстыка в LAB", f"{self.derived_values()['ring_joint_line_height_lab_mm']:.1f} мм"),
+            (c["lower"], "Zстыка в LAB", f"{self._derived['ring_joint_line_height_lab_mm']:.1f} мм"),
             (c["muted"], "t вдоль X′", f"{axial:.1f} мм"),
         )
         y = 44.0
@@ -272,5 +314,5 @@ class RingProfilePreview(QWidget):
         p.setPen(QPen(c["muted"], 1.0))
         p.drawText(QRectF(8.0, h - 19.0, w - 16.0, 14.0),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   "+Y′ — вдоль стыка   ·   +Z′ — вверх от стыка   ·   X′ — ось ψ, из плоскости к наблюдателю")
+                   "O_R — центр отверстия   ·   +X′/ψ — из плоскости   ·   +Y′ — вдоль стыка   ·   +Z′ — вверх")
         p.end()

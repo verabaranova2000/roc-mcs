@@ -30,6 +30,21 @@ _DEFAULTS = {
 
 class SupportPlanPreview(QWidget):
     """Live, scaled plan-view: ring interface at left, sample/omega axis right."""
+    parameter_dependencies = frozenset({
+        "plate_lower_attachment_edge_mm", "plate_lower_side_length_mm",
+        "plate_upper_width_mm", "plate_upper_straight_side_mm",
+        "washer_lower_circumference_mm", "washer_upper_radius_reduction_mm",
+        "washer_bore_diameter_mm", "washer_lower_thickness_mm",
+        "washer_upper_thickness_mm",
+    })
+    plan_dependencies = frozenset({
+        "plate_lower_attachment_edge_mm", "plate_lower_side_length_mm",
+        "plate_upper_width_mm", "plate_upper_straight_side_mm",
+    })
+    washer_radius_dependencies = frozenset({
+        "washer_lower_circumference_mm", "washer_upper_radius_reduction_mm",
+    })
+
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -39,42 +54,61 @@ class SupportPlanPreview(QWidget):
         self.setMinimumHeight(190)
         self.setMaximumHeight(230)
         self.setToolTip(
-            "Вид сверху. u=0 — центр отверстия лицевой поверхности приёмного кольца; "
-            "+u направлена от кольца к образцу. Центр plate_upper и обеих шайб "
+            "Вид сверху. u=0 — линия стыка plate_lower с лицевой поверхностью кольца; "
+            "+u направлена от кольца к образцу. Начало RING находится в центре отверстия. "
+            "Центр plate_upper и обеих шайб "
             "лежит на оси ω при ψ=ω=s⊥=0."
         )
 
     def set_parameters(self, values: Mapping[str, Any]) -> None:
-        """Update the plan from primary fields and rebuild derived dimensions.
-
-        The preview deliberately recalculates read-only geometry instead of
-        trusting stale values from the spin boxes. This keeps the drawing live
-        while a user edits one primary dimension and before Apply is pressed.
-        """
+        """Update only values that changed, deriving the plan only when needed."""
+        changed_keys: set[str] = set()
         for key in _DEFAULTS:
             if key in values and values[key] is not None:
-                self._values[key] = float(values[key])
+                value = float(values[key])
+                if value != self._values[key]:
+                    self._values[key] = value
+                    changed_keys.add(key)
+        if not changed_keys:
+            return
 
-        lower_joint = self._values["plate_lower_attachment_edge_mm"]
-        lower_side = self._values["plate_lower_side_length_mm"]
-        upper_width = self._values["plate_upper_width_mm"]
-        upper_straight = self._values["plate_upper_straight_side_mm"]
-        circumference = self._values.get("washer_lower_circumference_mm")
-        radius_reduction = self._values.get("washer_upper_radius_reduction_mm")
+        if changed_keys & self.plan_dependencies:
+            from roc_mcs.diffraction_geometry.instrument_support_geometry import (
+                support_plan_derived_values,
+            )
+            self._values.update(support_plan_derived_values(
+                self._values["plate_lower_attachment_edge_mm"],
+                self._values["plate_lower_side_length_mm"],
+                self._values["plate_upper_width_mm"],
+                self._values["plate_upper_straight_side_mm"],
+            ))
 
-        from roc_mcs.diffraction_geometry.instrument_support_geometry import (
-            support_plan_derived_values,
-        )
-        self._values.update(support_plan_derived_values(
-            lower_joint, lower_side, upper_width, upper_straight,
-        ))
-        if circumference is not None and circumference > 0.0:
-            lower_radius = circumference / (2.0 * math.pi)
-            self._values["washer_lower_outer_radius_mm"] = lower_radius
-            if radius_reduction is not None:
-                upper_radius = lower_radius - radius_reduction
-                self._values["washer_upper_outer_radius_mm"] = max(0.0, upper_radius)
+        if changed_keys & self.washer_radius_dependencies:
+            circumference = self._values["washer_lower_circumference_mm"]
+            reduction = self._values["washer_upper_radius_reduction_mm"]
+            if circumference > 0.0:
+                lower_radius = circumference / (2.0 * math.pi)
+                self._values["washer_lower_outer_radius_mm"] = lower_radius
+                self._values["washer_upper_outer_radius_mm"] = max(
+                    0.0, lower_radius - reduction
+                )
         self.update()
+
+    def derived_values(self) -> dict[str, float]:
+        """Expose the exact derived plan dimensions to read-only Settings fields."""
+        lower_radius = float(self._values["washer_lower_outer_radius_mm"])
+        upper_radius = float(self._values["washer_upper_outer_radius_mm"])
+        return {
+            key: float(self._values[key])
+            for key in (
+                "plate_lower_corner_cut_mm", "plate_upper_corner_cut_mm",
+                "plate_lower_far_edge_mm", "ring_face_to_omega_axis_mm",
+                "washer_lower_outer_radius_mm", "washer_upper_outer_radius_mm",
+            )
+        } | {
+            "washer_lower_outer_diameter_mm": 2.0 * lower_radius,
+            "washer_upper_outer_diameter_mm": 2.0 * upper_radius,
+        }
 
     def set_theme(self, theme: str) -> None:
         self._dark = str(theme).lower() != "light"

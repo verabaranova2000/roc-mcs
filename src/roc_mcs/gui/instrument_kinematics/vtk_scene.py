@@ -267,9 +267,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         support_assembly_dimensions,
     )
     from roc_mcs.gui.instrument_kinematics.plotting import (
-        BOX_FACES, _beam_envelope_extent_points, _beam_envelope_for,
+        BOX_FACES, _beam_envelope_extent_points,
         _detector_front_panel_frame_faces, _detector_geometry,
-        _monochromator_extent_points, _plot_theme, _silicon_monochromator_trace,
+        _monochromator_extent_points, _plot_theme, _optical_render_context,
         _psi_sample_locus, _current_diffracted_beam,
     )
 
@@ -350,7 +350,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             if face_id not in skip_faces:
                 add_solid(material, vertices[list(face)])
 
-    # The ring solid is generated from the same joint-origin local frame and
+    # The ring solid is generated from the same hole-centred local frame and
     # profile used by the analytical ring paths and the Settings preview. This
     # prevents the VTK occluder from drifting away from the measured face.
     for ring_face in ring_surface_polygons(geometry):
@@ -854,8 +854,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     # Monochromator, finite Kα envelopes and wavelength-resolved rays are the
     # exact outputs of the existing Bragg/beam-envelope calculation modules.
     beam_point = incident_beam_point(geometry)
-    monochromator_trace = _silicon_monochromator_trace(geometry)
-    beam_envelope = _beam_envelope_for(geometry, monochromator_trace)
+    monochromator_trace, beam_envelope = _optical_render_context(geometry)
     optical_points = np.empty((0, 3), dtype=float)
     beam_points = np.empty((0, 3), dtype=float)
     if monochromator_trace is None:

@@ -99,19 +99,54 @@ def test_settings_window_uses_compact_single_stack_layout():
 def test_ring_preview_is_live_and_uses_shared_derived_geometry():
     window_source = _source(WINDOW)
     dialog_source = _source(DIALOG)
+    dialog_tree = ast.parse(dialog_source)
     preview_path = (WINDOW.parents[0] / "ring_profile_preview.py")
     preview_source = _source(preview_path)
 
+    refresh_method = next(
+        node for node in ast.walk(dialog_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_refresh_page_previews"
+    )
+    refresh_source = ast.get_source_segment(dialog_source, refresh_method) or ""
+
     assert "RingProfilePreview" in window_source
     assert "RingProfilePreview if key == \"receiving_ring\"" in window_source
-    assert "for editor in self._editors.values():" in dialog_source
-    assert "signal.connect(self._refresh_page_previews)" in dialog_source
-    assert "derived_getter = getattr(preview, \"derived_values\", None)" in dialog_source
+    assert "self._refresh_page_previews(changed_key=field_key)" in dialog_source
+    assert "dependencies = getattr(preview, \"parameter_dependencies\", None)" in refresh_source
+    refresh_ast = ast.parse(refresh_source)
+    fallback = next(
+        node for node in ast.walk(refresh_ast)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "dependencies"
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value is None
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+        and node.func.attr == "values"
+        for node in ast.walk(ast.Module(body=fallback.body, type_ignores=[]))
+    )
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+        and node.func.attr == "values"
+        for node in ast.walk(ast.Module(body=fallback.orelse, type_ignores=[]))
+    )
+    assert "derived_getter = getattr(preview, \"derived_values\", None)" in refresh_source
+    assert "parameter_dependencies = frozenset" in preview_source
     assert "ring_profile_derived_values(" in preview_source
     assert "def set_parameters(self, values" in preview_source
     assert "def paintEvent(self, event)" in preview_source
-    assert "X′ — ось ψ" in preview_source
-    assert "Z′=0" in preview_source
+    assert "+X′/ψ — из плоскости" in preview_source
+    assert "центр отверстия" in preview_source
     assert "self._arrow(" in preview_source
     assert 'f"R={outer:.0f}"' in preview_source
     assert 'f"{lower:.0f}"' in preview_source
