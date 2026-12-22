@@ -26,19 +26,36 @@ def test_sidebar_exposes_editable_washer_dimensions_in_table_and_support_group()
     next_group = group_source.find('"Образец"', table_start)
     table_group = group_source[table_start:next_group]
 
+    # Canonical named-part controls replace duplicated legacy platform aliases.
+    # Derived coordinates/diameters remain visible but read-only in Settings.
     for key in (
-        "support_plate_length_mm",
-        "support_plate_width_mm",
-        "support_plate_thickness_mm",
-        "support_platform_top_below_psi_axis_mm",
-        "washer_lower_outer_diameter_mm",
+        "plate_lower_attachment_edge_mm",
+        "plate_lower_side_length_mm",
+        "plate_lower_thickness_mm",
+        "plate_upper_width_mm",
+        "plate_upper_straight_side_mm",
+        "plate_upper_thickness_mm",
+        "washer_lower_circumference_mm",
         "washer_bore_diameter_mm",
         "washer_lower_thickness_mm",
-        "washer_upper_outer_diameter_mm",
+        "washer_upper_radius_reduction_mm",
         "washer_upper_thickness_mm",
+        "press_column_pitch_mm",
+        "press_column_diameter_mm",
+        "press_column_height_mm",
+    ):
+        assert key in table_group
+    for key in (
+        "plate_lower_far_edge_mm",
+        "plate_lower_corner_cut_mm",
+        "plate_upper_corner_cut_mm",
+        "ring_face_to_omega_axis_mm",
+        "washer_lower_outer_radius_mm",
+        "washer_upper_outer_radius_mm",
     ):
         assert key in table_group
     assert "ring_gusset_thickness_mm" not in table_group
+    assert "support_platform_top_below_psi_axis_mm" not in table_group
     assert 'spin.setObjectName(f"instrumentParameter_{key}")' in source
 
 

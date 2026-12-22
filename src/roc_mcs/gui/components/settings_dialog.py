@@ -164,6 +164,15 @@ class SettingsDialog(QDialog):
             self.stack.addWidget(page_widget)
             self._page_widgets.append(page_widget)
 
+        # Every live schematic can depend on inputs located on another page
+        # (for example, the ring preview displays both h_psi and the seam LAB Z).
+        # Connect after all editors exist so every parameter refreshes all
+        # previews and all derived read-only values consistently.
+        for editor in self._editors.values():
+            signal = getattr(editor, "toggled", None) if isinstance(editor, QCheckBox) else getattr(editor, "valueChanged", None)
+            if signal is not None:
+                signal.connect(self._refresh_page_previews)
+
         self.navigation.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.search_edit.textChanged.connect(self._filter_pages)
         self.search_edit.returnPressed.connect(self.navigation.setFocus)
@@ -282,19 +291,6 @@ class SettingsDialog(QDialog):
             self._rows[field.key] = row
         scroll.setWidget(contents)
         layout.addWidget(scroll, 1)
-        preview = self._page_previews.get(page.key)
-        if preview is not None:
-            def refresh_preview(*_args, page_key=page.key, widget=preview):
-                values = self.values()
-                setter = getattr(widget, "set_parameters", None)
-                if callable(setter):
-                    setter(values)
-            for field in page.fields:
-                editor = self._editors[field.key]
-                signal = getattr(editor, "toggled", None) if isinstance(editor, QCheckBox) else getattr(editor, "valueChanged", None)
-                if signal is not None:
-                    signal.connect(refresh_preview)
-            refresh_preview()
         return outer
 
     def values(self) -> dict[str, Any]:
@@ -318,12 +314,21 @@ class SettingsDialog(QDialog):
             editor.blockSignals(False)
         self._refresh_page_previews()
 
-    def _refresh_page_previews(self) -> None:
+    def _refresh_page_previews(self, *_args) -> None:
         values = self.values()
         for preview in self._page_previews.values():
             setter = getattr(preview, "set_parameters", None)
             if callable(setter):
                 setter(values)
+            derived_getter = getattr(preview, "derived_values", None)
+            if callable(derived_getter):
+                for key, value in derived_getter().items():
+                    editor = self._editors.get(key)
+                    if not isinstance(editor, QDoubleSpinBox) or not editor.isReadOnly():
+                        continue
+                    editor.blockSignals(True)
+                    editor.setValue(float(value))
+                    editor.blockSignals(False)
 
     def apply_preview(self) -> bool:
         try:

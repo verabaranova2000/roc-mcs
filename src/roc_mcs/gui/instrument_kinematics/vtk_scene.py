@@ -13,11 +13,11 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.spatial import ConvexHull, QhullError
 
 from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
     normalize_beam_appearance,
 )
+from roc_mcs.diffraction_geometry.beam_envelope import beam_envelope_side_facets
 
 
 # Solid groups participating in outgoing-beam occlusion.  Kept as a shared
@@ -64,106 +64,38 @@ class InstrumentSceneData:
     diffracted_beam: Any | None = None
 
 
-def _convex_volume_facets(points, *, tolerance_mm: float = 1.0e-9) -> tuple[np.ndarray, ...]:
-    """Triangulated boundary of a finite convex beam segment.
-
-    This is used only to construct display surfaces between *physical* end
-    patches.  The end patches themselves are retained as input vertices, so
-    the hull cannot introduce a cap on an unrelated nominal sample plane.
-    """
-    values = np.asarray(points, dtype=np.float64)
-    if values.ndim != 2 or values.shape[1] != 3 or len(values) < 4:
-        return ()
-    if not np.isfinite(values).all():
-        return ()
-    unique = np.unique(np.round(values / max(tolerance_mm, 1.0e-12)).astype(np.int64), axis=0)
-    if len(unique) < 4:
-        return ()
-    points_unique = unique.astype(np.float64) * max(tolerance_mm, 1.0e-12)
-    try:
-        hull = ConvexHull(points_unique)
-    except QhullError:
-        return ()
-    if float(hull.volume) <= 1.0e-12:
-        return ()
-    facets: list[np.ndarray] = []
-    for simplex in hull.simplices:
-        triangle = points_unique[np.asarray(simplex, dtype=int)]
-        area2 = float(np.linalg.norm(np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])))
-        if area2 > 1.0e-12:
-            facets.append(triangle)
-    return tuple(facets)
-
-
 def _branch_beam_segment_facets(branch) -> tuple[
     tuple[np.ndarray, ...], tuple[np.ndarray, ...], tuple[np.ndarray, ...]
 ]:
-    """Return incident, in-specimen and transmitted beam surface facets.
+    """Return the incident beam volume, terminated at the virtual sample plane.
 
-    The incident segment ends on the sampled physical entry-face patches.
-    The internal segment is the convex support bounded by entry and exit
-    patches.  The transmitted segment starts on the actual exit faces and
-    ends on the detector plane.  No virtual X=0 cap is used when the specimen
-    is intersected.
+    The incoming Kα bundle retains its complete cross-section from the Si exit
+    section to ``sample_plane_polygon`` (the virtual LAB X=0 specimen plane).
+    The finite specimen is an independent opaque solid: where it physically
+    intersects the bundle, its surface occludes the incoming volume and the
+    entry-face patches show the real footprint. Rays outside the specimen
+    continue to the virtual plane and terminate there.
+
+    No primary-beam volume is drawn inside or downstream of the specimen.
+    The diffracted signal is calculated and rendered separately from the real
+    illuminated specimen volume by ``build_diffracted_beam_geometry``.
+    The two empty tuple results are retained for the existing scene-assembly
+    call contract; they intentionally contain no transmitted-primary beam.
     """
-    direction = np.asarray(branch.exit_direction, dtype=np.float64)
-    norm = float(np.linalg.norm(direction))
-    if norm <= 1.0e-14:
+    start = np.asarray(getattr(branch, "exit_corners", ()), dtype=np.float64)
+    end = np.asarray(getattr(branch, "sample_plane_polygon", ()), dtype=np.float64)
+    if (start.ndim != 2 or start.shape[1:] != (3,) or len(start) < 3
+            or end.ndim != 2 or end.shape[1:] != (3,) or len(end) < 3
+            or not np.isfinite(start).all() or not np.isfinite(end).all()):
         return (), (), ()
-    direction /= norm
-    entry_patches = tuple(branch.specimen_face_patches or ())
-    exit_patches = tuple(getattr(branch, "specimen_exit_face_patches", ()) or ())
-    detector_polygon = np.asarray(branch.detector_polygon, dtype=np.float64)
-    incident_facets: list[np.ndarray] = []
-    interaction_points: list[np.ndarray] = []
-    exit_points: list[np.ndarray] = []
 
-    for _face_id, polygon, normal in entry_patches:
-        face = np.asarray(polygon, dtype=np.float64)
-        outward = np.asarray(normal, dtype=np.float64)
-        if face.ndim != 2 or face.shape[1] != 3 or len(face) < 3:
-            continue
-        if outward.shape == (3,) and np.all(np.isfinite(outward)):
-            # One tenth of a micron only prevents coincident z-fighting with
-            # the specimen surface. It is far below the detector pixel pitch.
-            face = face + 1.0e-4 * outward[None, :]
-        # The exit_corners are the actual monochromator wavefront section;
-        # connect them directly to the entry footprint on the real sample
-        # face. Projecting the face back to the source plane would collapse
-        # both ends onto one plane and create a zero-volume ribbon.
-        incident_facets.extend(_convex_volume_facets(
-            np.vstack((np.asarray(branch.exit_corners, dtype=np.float64), face))
-        ))
-        interaction_points.append(face)
-
-    for _face_id, polygon, normal in exit_patches:
-        face = np.asarray(polygon, dtype=np.float64)
-        outward = np.asarray(normal, dtype=np.float64)
-        if face.ndim != 2 or face.shape[1] != 3 or len(face) < 3:
-            continue
-        if outward.shape == (3,) and np.all(np.isfinite(outward)):
-            face = face + 1.0e-4 * outward[None, :]
-        exit_points.append(face)
-
-    interaction_facets: tuple[np.ndarray, ...] = ()
-    if interaction_points and exit_points:
-        interaction_facets = _convex_volume_facets(
-            np.vstack((*interaction_points, *exit_points))
-        )
-
-    transmitted_facets: tuple[np.ndarray, ...] = ()
-    if exit_points and detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
-        transmitted_facets = _convex_volume_facets(
-            np.vstack((*exit_points, detector_polygon))
-        )
-
-    # If the ray bundle misses the specimen, retain a continuous free-space
-    # source-to-detector envelope instead of drawing a false sample contact.
-    if not entry_patches and detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
-        transmitted_facets = _convex_volume_facets(
-            np.vstack((np.asarray(branch.exit_corners, dtype=np.float64), detector_polygon))
-        )
-    return tuple(incident_facets), interaction_facets, transmitted_facets
+    side_facets = beam_envelope_side_facets(branch)
+    if not side_facets:
+        return (), (), ()
+    # Preserve the true complete sections as end caps. They must not be
+    # replaced by the much smaller physical entry/exit footprints.
+    incident_facets = (*side_facets, start.copy(), end.copy())
+    return tuple(incident_facets), (), ()
 
 
 def _polygon(points) -> np.ndarray:
@@ -327,7 +259,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
 
     from roc_mcs.diffraction_geometry.instrument_kinematics import (
         arm_endpoints, incident_beam_point, nominal_points, omega_stage_bounds,
-        plate_lower_vertices, ring_paths, sample_vertices, state, plate_upper_vertices,
+        plate_lower_vertices, ring_paths, ring_surface_polygons, sample_vertices, state, plate_upper_vertices,
         transform_points,
     )
     from roc_mcs.diffraction_geometry.instrument_support_geometry import (
@@ -342,6 +274,10 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     )
 
     geometry.validate()
+    # Resolve the shared support dimensions once for this scene build.  The
+    # render helpers below deliberately consume this canonical value instead
+    # of re-deriving plate/washer/column dimensions independently.
+    support_dims = support_assembly_dimensions(geometry)
     style = _plot_theme(theme)
     q = nominal_points(geometry)
     st = state(geometry)
@@ -414,134 +350,11 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             if face_id not in skip_faces:
                 add_solid(material, vertices[list(face)])
 
-    # The receiving ring is not a closed annulus.  The drawing markup and
-    # installation photos show an upper annular arch joined to a rectangular
-    # lower body whose top edge contains a semicircular cut-out.  The lower
-    # body reaches the top face of the red support platform; its axial width
-    # is the drawing's 33.5 mm ring thickness.
-    support_dims = support_assembly_dimensions(geometry)
-    ring_u = q["psi_axis_direction"]
-    ring_v = q["table_width_axis"]
-    ring_n = q["table_normal"]
-    ring_origin = q["sample_seat"]
-    ring_center = q["ring_center"]
-    ring_x = float(np.dot(ring_center - ring_origin, ring_u))
-    ring_center_z = float(np.dot(ring_center - ring_origin, ring_n))
-    outer = float(geometry.ring_radius_mm)
-    inner = outer - float(geometry.ring_radial_width_mm)
-    half_t = 0.5 * support_dims.ring_mount_axial_thickness_mm
-    mount_half_width = 0.5 * support_dims.ring_mount_width_mm
-    mount_bottom_z = support_dims.ring_mount_bottom_z_mm
-
-    def ring_profile_point(axial: float, y_value: float, z_value: float) -> np.ndarray:
-        return (
-            ring_origin + (ring_x + float(axial)) * ring_u
-            + float(y_value) * ring_v + float(z_value) * ring_n
-        )
-
-    def add_ring_profile_face(axial: float, profile_points) -> None:
-        face = np.asarray([
-            ring_profile_point(axial, y_value, z_value)
-            for y_value, z_value in profile_points
-        ], dtype=float)
-        add_solid("ring_face", transform_points(face, geometry))
-
-    def add_ring_profile_wall(profile_start, profile_end) -> None:
-        y0, z0 = profile_start
-        y1, z1 = profile_end
-        wall = np.asarray((
-            ring_profile_point(-half_t, y0, z0),
-            ring_profile_point(-half_t, y1, z1),
-            ring_profile_point(+half_t, y1, z1),
-            ring_profile_point(+half_t, y0, z0),
-        ), dtype=float)
-        add_solid("ring_face", transform_points(wall, geometry))
-
-    # Upper half: annular arch with cylindrical inner/outer walls.  Each
-    # profile strip is a convex quad, so VTK receives no self-intersecting
-    # n-gons at the ring bore.
-    arch_angles = np.linspace(0.0, math.pi, 65)
-    outer_arc = [
-        (outer * math.cos(float(a)), ring_center_z + outer * math.sin(float(a)))
-        for a in arch_angles
-    ]
-    inner_arc = [
-        (inner * math.cos(float(a)), ring_center_z + inner * math.sin(float(a)))
-        for a in arch_angles
-    ]
-    for axial in (-half_t, +half_t):
-        for index in range(len(arch_angles) - 1):
-            add_ring_profile_face(axial, (
-                outer_arc[index], outer_arc[index + 1],
-                inner_arc[index + 1], inner_arc[index],
-            ))
-    for index in range(len(arch_angles) - 1):
-        add_ring_profile_wall(outer_arc[index], outer_arc[index + 1])
-        add_ring_profile_wall(inner_arc[index], inner_arc[index + 1])
-    # Radial end faces at the two spring-line ends of the arch.
-    for side in (-1.0, +1.0):
-        y_outer, y_inner = side * outer, side * inner
-        end_wall = np.asarray((
-            ring_profile_point(-half_t, y_outer, ring_center_z),
-            ring_profile_point(-half_t, y_inner, ring_center_z),
-            ring_profile_point(+half_t, y_inner, ring_center_z),
-            ring_profile_point(+half_t, y_outer, ring_center_z),
-        ), dtype=float)
-        add_solid("ring_face", transform_points(end_wall, geometry))
-
-    # Lower rectangular mount: its top boundary is the LOWER semicircle of
-    # the ring bore.  It is tessellated as strips below the circular cut-out.
-    notch_y = np.linspace(-inner, inner, 65)
-    notch_z = [
-        ring_center_z - math.sqrt(max(0.0, inner * inner - float(y) * float(y)))
-        for y in notch_y
-    ]
-    for axial in (-half_t, +half_t):
-        # Left and right rectangular shoulders outside the semicircular notch.
-        add_ring_profile_face(axial, (
-            (-mount_half_width, mount_bottom_z),
-            (-inner, mount_bottom_z),
-            (-inner, ring_center_z),
-            (-mount_half_width, ring_center_z),
-        ))
-        add_ring_profile_face(axial, (
-            (inner, mount_bottom_z),
-            (mount_half_width, mount_bottom_z),
-            (mount_half_width, ring_center_z),
-            (inner, ring_center_z),
-        ))
-        for index in range(len(notch_y) - 1):
-            add_ring_profile_face(axial, (
-                (float(notch_y[index]), mount_bottom_z),
-                (float(notch_y[index + 1]), mount_bottom_z),
-                (float(notch_y[index + 1]), float(notch_z[index + 1])),
-                (float(notch_y[index]), float(notch_z[index])),
-            ))
-    # Side and bottom walls of the lower block, including the concave bore
-    # surface.  These make the rectangular mounting body a closed solid.
-    add_ring_profile_wall(
-        (-mount_half_width, mount_bottom_z),
-        (+mount_half_width, mount_bottom_z),
-    )
-    add_ring_profile_wall(
-        (-mount_half_width, mount_bottom_z),
-        (-mount_half_width, ring_center_z),
-    )
-    add_ring_profile_wall(
-        (+mount_half_width, mount_bottom_z),
-        (+mount_half_width, ring_center_z),
-    )
-    add_ring_profile_wall(
-        (-mount_half_width, ring_center_z), (-inner, ring_center_z),
-    )
-    add_ring_profile_wall(
-        (+inner, ring_center_z), (+mount_half_width, ring_center_z),
-    )
-    for index in range(len(notch_y) - 1):
-        add_ring_profile_wall(
-            (float(notch_y[index]), float(notch_z[index])),
-            (float(notch_y[index + 1]), float(notch_z[index + 1])),
-        )
+    # The ring solid is generated from the same joint-origin local frame and
+    # profile used by the analytical ring paths and the Settings preview. This
+    # prevents the VTK occluder from drifting away from the measured face.
+    for ring_face in ring_surface_polygons(geometry):
+        add_solid("ring_face", transform_points(ring_face, geometry))
 
     # No triangular gusset plates are generated.  The lower ring mounting body
     # meets the red lower support platform directly at their shared plane.
@@ -1080,10 +893,12 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         ]
         optical_points = np.vstack([part for part in optical_parts if len(part)])
 
-    # Finite beam volumes terminate and restart on the *actual* oriented
-    # specimen faces.  The old sample_plane_polygon was the LAB X=0 reference
-    # section, not necessarily a physical crystal face; drawing it as a cap
-    # produced the visible gap/penetration when the sample was tilted.
+    # The complete incident beam terminates on the virtual specimen reference
+    # plane (LAB X=0), not on the much smaller patch where it intersects the
+    # finite specimen.  The opaque specimen hides the part of this full-volume
+    # envelope that lies inside the crystal. Its real entry-face decal is kept
+    # separately. Only the diffracted signal from the real illuminated volume
+    # is allowed to continue towards the detector.
     if beam_envelope is not None:
         for branch, material in zip(beam_envelope.branches, ("beam", "kalpha2")):
             incident_facets, interaction_facets, transmitted_facets = (
@@ -1091,36 +906,26 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
             )
             for facet in incident_facets:
                 add_translucent(material, facet)
-            interaction_material = (
-                "beam_interaction_kalpha1" if material == "beam"
-                else "beam_interaction_kalpha2"
-            )
-            for facet in interaction_facets:
-                add_translucent(interaction_material, facet)
-            for facet in transmitted_facets:
-                add_translucent(material, facet)
+            # These are intentionally empty: no un-diffracted primary beam is
+            # rendered inside the specimen or downstream of the virtual cap.
+            # The diffracted beam is assembled below from the physical sample
+            # intersection and has its own source polygon and detector path.
+            _ = interaction_facets, transmitted_facets
 
-            # Crisp outlines are placed on the same physical face patch used
-            # by the volume mesh, with only a 0.0001 mm z-fighting offset.
+            virtual_sample_plane = np.asarray(
+                getattr(branch, "sample_plane_polygon", ()), dtype=np.float64
+            )
+            if virtual_sample_plane.ndim == 2 and virtual_sample_plane.shape[1:] == (3,) and len(virtual_sample_plane) >= 3:
+                add_line(material, np.vstack((virtual_sample_plane, virtual_sample_plane[0])))
+
+            # Show only the real *incident* footprint on the actual specimen
+            # entry faces. The small offset is a render-only z-fighting bias.
             for _face_id, polygon, normal in branch.specimen_face_patches:
-                patch = np.asarray(polygon, dtype=np.float64) + 1.0e-4 * np.asarray(normal)[None, :]
-                if len(patch) >= 3:
-                    add_line(material, np.vstack((patch, patch[0])))
-            for _face_id, polygon, normal in getattr(branch, "specimen_exit_face_patches", ()):
                 patch = np.asarray(polygon, dtype=np.float64) + 1.0e-4 * np.asarray(normal)[None, :]
                 if len(patch) >= 3:
                     add_line(material, np.vstack((patch, patch[0])))
             if not branch.specimen_face_patches and len(branch.exit_corners) >= 3:
                 add_line(material, np.vstack((branch.exit_corners, branch.exit_corners[0])))
-
-            # The detector footprint is an independent terminal section.  It
-            # must be rendered even when the beam intersects specimen faces;
-            # tying it to the "no specimen face" fallback made the footprint
-            # disappear for the normal experimental geometry.
-            detector_polygon = np.asarray(branch.detector_polygon, dtype=np.float64)
-            if detector_polygon.ndim == 2 and detector_polygon.shape[1:] == (3,) and len(detector_polygon) >= 3:
-                add_translucent(material, detector_polygon)
-                add_line(material, np.vstack((detector_polygon, detector_polygon[0])))
 
     # A diffracted bundle is displayed only for a current pose satisfying the
     # elastic Ewald condition; the calculation panel separately reports the

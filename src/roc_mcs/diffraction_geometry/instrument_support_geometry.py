@@ -107,7 +107,7 @@ def plate_upper_outline_sample_mm(g) -> tuple[tuple[float, float], ...]:
 
 
 def plate_lower_bottom_z_lab_mm(g) -> float:
-    """LAB Z of the lower face of plate_lower; the measured vertical datum."""
+    """LAB Z of plate_lower's lower face, derived below the ring joint line."""
     return float(g.plate_lower_bottom_above_omega_top_mm)
 
 

@@ -38,7 +38,7 @@ def _install_fake_trace(monkeypatch):
 def test_central_ray_autocenter_selects_transverse_offset_and_maximal_chord():
     geometry = InstrumentGeometry(
         psi_deg=30.0,
-        incident_beam_height_offset_mm=10.0,
+        incident_beam_height_above_omega_surface_mm=137.6173141,
         carrier_transverse_offset_mm=0.0,
     )
     result = alignment.auto_center_transverse_offset(geometry)
@@ -56,7 +56,7 @@ def test_central_ray_autocenter_selects_transverse_offset_and_maximal_chord():
 def test_central_ray_grazing_the_sample_base_is_not_counted_as_illumination():
     # With the nominal height the +X line lies exactly in the lower sample/table
     # contact plane. A zero-volume tangency must not be reported as an 8 mm chord.
-    geometry = InstrumentGeometry(psi_deg=0.0, incident_beam_height_offset_mm=0.0)
+    geometry = InstrumentGeometry(psi_deg=0.0, incident_beam_height_above_omega_surface_mm=124.0)
     result = alignment.auto_center_transverse_offset(geometry)
 
     assert not result.success
@@ -69,7 +69,7 @@ def test_central_ray_grazing_the_sample_base_is_not_counted_as_illumination():
 def test_transverse_motion_cannot_repair_a_vertical_miss_after_psi_rotation():
     geometry = InstrumentGeometry(
         psi_deg=30.0,
-        incident_beam_height_offset_mm=0.0,
+        incident_beam_height_above_omega_surface_mm=124.0,
         carrier_transverse_offset_mm=7.25,
     )
     before = state(geometry).sample_center.copy()
@@ -86,7 +86,7 @@ def test_transverse_motion_cannot_repair_a_vertical_miss_after_psi_rotation():
 def test_axis_parallel_to_beam_reports_already_centered_without_fabricating_a_move():
     geometry = InstrumentGeometry(
         psi_bearing_deg=90.0,
-        incident_beam_height_offset_mm=10.0,
+        incident_beam_height_above_omega_surface_mm=134.0,
         carrier_transverse_offset_mm=25.0,
     )
     result = alignment.auto_center_transverse_offset(geometry)
@@ -100,7 +100,7 @@ def test_axis_parallel_to_beam_reports_already_centered_without_fabricating_a_mo
 def test_axis_parallel_to_beam_fails_when_sample_is_not_intersected():
     geometry = InstrumentGeometry(
         psi_bearing_deg=90.0,
-        incident_beam_height_offset_mm=30.0,
+        incident_beam_height_above_omega_surface_mm=164.0,
         carrier_transverse_offset_mm=25.0,
     )
     result = alignment.auto_center_transverse_offset(geometry)
@@ -111,16 +111,18 @@ def test_axis_parallel_to_beam_fails_when_sample_is_not_intersected():
     assert geometry.carrier_transverse_offset_mm == pytest.approx(25.0)
 
 
-def test_search_interval_respects_editor_limits_and_never_changes_input():
-    geometry = InstrumentGeometry(psi_deg=30.0, incident_beam_height_offset_mm=10.0)
+def test_search_interval_is_clipped_to_editor_limits_and_never_changes_input():
+    geometry = InstrumentGeometry(psi_deg=30.0, specimen_y_mm=0.1, incident_beam_height_above_omega_surface_mm=137.6173141)
     result = alignment.auto_center_transverse_offset(
         geometry, offset_limits_mm=(-10.0, 10.0)
     )
 
     assert not result.success
     assert result.offset_mm is None
-    assert result.search_interval_mm is None
-    assert "не пересекается" in result.details
+    assert result.search_interval_mm is not None
+    assert result.search_interval_mm[0] >= -10.0 - 1.0e-9
+    assert result.search_interval_mm[1] <= 10.0 + 1.0e-9
+    assert "Текущее значение" in result.details
     assert geometry.carrier_transverse_offset_mm == pytest.approx(0.0)
 
 
@@ -137,7 +139,7 @@ def test_finite_beam_fraction_is_exact_spatial_aperture_overlap(monkeypatch):
     geometry = InstrumentGeometry(
         monochromator_enabled=True,
         beam_envelope_enabled=True,
-        incident_beam_height_offset_mm=10.0,
+        incident_beam_height_above_omega_surface_mm=134.0,
     )
     trace = fake_trace(beam_point=(0.0, 0.0, 10.0))
     result = alignment.auto_center_transverse_offset(geometry)
@@ -157,11 +159,13 @@ def test_finite_beam_centering_accounts_for_tilt_and_can_reject_vertical_miss(mo
         psi_deg=30.0,
         monochromator_enabled=True,
         beam_envelope_enabled=True,
-        incident_beam_height_offset_mm=10.0,
+        incident_beam_height_above_omega_surface_mm=137.6173141,
     )
     result = alignment.auto_center_transverse_offset(geometry)
     assert result.success
-    assert result.offset_mm is not None and result.offset_mm < -20.0
+    # The required lateral correction is the negative of the current sample
+    # centre's transverse coordinate in the new mechanical datum.
+    assert result.offset_mm == pytest.approx(-13.5, abs=0.1)
     assert result.beam_fraction >= 0.20
     assert len(result.branch_fractions) == 2
 
@@ -169,7 +173,7 @@ def test_finite_beam_centering_accounts_for_tilt_and_can_reject_vertical_miss(mo
         psi_deg=30.0,
         monochromator_enabled=True,
         beam_envelope_enabled=True,
-        incident_beam_height_offset_mm=0.0,
+        incident_beam_height_above_omega_surface_mm=110.0,
         carrier_transverse_offset_mm=4.0,
     )
     rejected = alignment.auto_center_transverse_offset(impossible)
@@ -186,7 +190,7 @@ def test_finite_mode_rejects_edge_only_fraction_below_quality_threshold(monkeypa
         specimen_z_mm=1.0,
         monochromator_enabled=True,
         beam_envelope_enabled=True,
-        incident_beam_height_offset_mm=0.5,
+        incident_beam_height_above_omega_surface_mm=124.5,
     )
     result = alignment.auto_center_transverse_offset(geometry)
 
@@ -252,7 +256,7 @@ def test_ideal_ray_starts_upstream_of_every_candidate_in_the_full_search_interva
     # candidate in the complete allowed interval, not just the current pose.
     geometry = InstrumentGeometry(
         ring_radius_mm=1000.0,
-        psi_axis_height_mm=1000.0,
+        psi_axis_height_mm=2000.0,
         psi_bearing_deg=-90.0,
         psi_deg=-90.0,
         carrier_transverse_offset_mm=500.0,
@@ -276,7 +280,7 @@ def test_ideal_ray_starts_upstream_of_every_candidate_in_the_full_search_interva
 def test_central_ray_autocenter_rejects_a_range_without_any_candidate():
     geometry = InstrumentGeometry(
         psi_deg=30.0,
-        incident_beam_height_offset_mm=10.0,
+        incident_beam_height_above_omega_surface_mm=137.6173141,
         carrier_transverse_offset_mm=0.0,
     )
     result = alignment.auto_center_transverse_offset(

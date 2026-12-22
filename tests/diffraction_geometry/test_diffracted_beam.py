@@ -39,25 +39,30 @@ def test_detector_orbit_intersection_centres_ray_on_active_matrix():
 
 
 def test_finite_incident_bundle_is_clipped_to_sample_and_detector_active_area():
-    # Keep the canonical beam plane and specimen seat coincident at Z=145 mm
-    # for this finite-footprint clipping regression.
+    # Keep the specimen seat at Z=145 mm for this beam-clipping regression.
+    # The current ring datum puts the joint at 137 mm for hψ=200 mm; with
+    # 2 mm plate_upper and 6 mm of washers the specimen seat is exactly 145.
+    # This synthetic thickness is test-only and isolates beam clipping from
+    # the nominal installation's measured 20 mm upper plate.
     geometry = InstrumentGeometry(
         psi_axis_height_mm=200.0,
+        plate_upper_thickness_mm=2.0,
         beam_envelope_enabled=True,
         beam_input_width_mm=4.0,
         beam_input_height_mm=4.0,
     )
     current = state(geometry)
-    # A 3×3 uniform set of parallel rays crosses the specimen at z=145 mm.
+    # A 3×3 uniform set of parallel rays crosses the interior of the specimen
+    # at z=151 mm (the specimen base is z=145 mm in this synthetic setup).
     y_values = (-2.0, 0.0, 2.0)
-    z_values = (8.0, 10.0, 12.0)
+    z_values = (14.0, 16.0, 18.0)
     origins = np.asarray([(
         -20.0, y, z + 135.0
     ) for y in y_values for z in z_values], dtype=float)
     directions = np.tile(np.asarray((1.0, 0.0, 0.0)), (len(origins), 1))
     profile = np.asarray((
-        (-20.0, -2.0, 143.0), (-20.0, 2.0, 143.0),
-        (-20.0, 2.0, 147.0), (-20.0, -2.0, 147.0),
+        (-20.0, -2.0, 149.0), (-20.0, 2.0, 149.0),
+        (-20.0, 2.0, 153.0), (-20.0, -2.0, 153.0),
     ), dtype=float)
     outgoing = np.asarray((math.cos(math.radians(30.0)),
                            math.sin(math.radians(30.0)), 0.0))
@@ -66,16 +71,19 @@ def test_finite_incident_bundle_is_clipped_to_sample_and_detector_active_area():
         geometry, outgoing,
         incident_profile_polygon_lab_mm=profile,
         incident_direction_lab=(1.0, 0.0, 0.0),
-        incident_ray_origin_lab_mm=(-20.0, 0.0, 145.0),
+        incident_ray_origin_lab_mm=(-20.0, 0.0, 151.0),
         incident_rays=(origins, directions),
     )
 
     assert result.illuminated_volume_mm3 == pytest.approx(128.0, rel=1.0e-8)
-    assert result.illuminated_centroid_lab_mm == pytest.approx((0.0, 0.0, 145.0), abs=1.0e-8)
+    assert result.illuminated_centroid_lab_mm == pytest.approx((0.0, 0.0, 151.0), abs=1.0e-8)
     assert result.finite_footprint_used
     assert result.detector_target.reachable
     assert result.detector_target.detector_angle_deg == pytest.approx(30.0, abs=1.0e-8)
-    assert result.detector_target.detector_vertical_offset_mm == pytest.approx(0.0, abs=1.0e-8)
+    # The synthetic incident bundle is centred at LAB Z=151 mm, whereas the
+    # detector vertical editor remains referenced to the configured direct
+    # incident-beam axis at Z=145 mm.  The resulting +6 mm offset is expected.
+    assert result.detector_target.detector_vertical_offset_mm == pytest.approx(6.0, abs=1.0e-8)
     assert len(result.detector_active_intersection_lab_mm) >= 3
     assert len(result.outgoing_beam_side_faces_lab_mm) >= 3
 
@@ -117,7 +125,7 @@ def test_current_diffracted_direction_requires_ewald_and_selected_surface_side()
     assert np.linalg.norm(exit_direction) == pytest.approx(1.0, abs=1.0e-12)
 
 
-def test_laue_beam_clips_table_shadow_and_returns_detector_recommendation():
+def test_laue_beam_clips_to_sample_and_returns_detector_recommendation():
     geometry = InstrumentGeometry(
         diffraction_enabled=True,
         diffraction_h=0, diffraction_k=0, diffraction_l=3,
@@ -129,7 +137,9 @@ def test_laue_beam_clips_table_shadow_and_returns_detector_recommendation():
         beam_envelope_enabled=True,
         beam_input_width_mm=2.0,
         beam_input_height_mm=3.0,
-        incident_beam_height_offset_mm=3.0,
+        # Use the primary LAB beam-height datum rather than the removed legacy
+        # offset relative to the old ring-radius/sample-seat convention.
+        incident_beam_height_above_omega_surface_mm=145.0,
     )
     result = calculate_instrument_reflection(geometry)
     beam = result.diffracted_beam
@@ -139,8 +149,7 @@ def test_laue_beam_clips_table_shadow_and_returns_detector_recommendation():
     assert beam is not None
     assert beam.finite_footprint_used
     assert beam.illuminated_volume_mm3 > 0.0
-    assert "затеняется столиком" in beam.note
-    assert "выпуклой огибающей" in beam.note
+    assert "геометрическая огибающая" in beam.note
     assert beam.detector_target.reachable
     assert beam.detector_target.detector_angle_deg is not None
     assert beam.detector_target.detector_vertical_offset_mm is not None
@@ -149,7 +158,8 @@ def test_laue_beam_clips_table_shadow_and_returns_detector_recommendation():
 
 def test_diffracted_beam_model_exposes_obstacle_contact_and_shadow_detector_patch():
     geometry = InstrumentGeometry(
-        psi_axis_height_mm=200.0,
+        # For this test-only setup the specimen seat is Z=145 mm.
+        psi_axis_height_mm=182.0,
         detector_enabled=True,
         detector_distance_mm=200.0,
         detector_angle_deg=30.0,

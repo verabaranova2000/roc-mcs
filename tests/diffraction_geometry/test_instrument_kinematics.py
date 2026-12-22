@@ -304,7 +304,7 @@ def test_omega_axis_is_the_centreline_of_the_graduated_cylinder_not_the_sample_w
 def test_omega_stage_clearance_rejects_a_full_psi_sweep_collision():
     # In the canonical convention the cylinder top is fixed at Z=0;
     # lowering H_psi brings the support plate into its keep-out envelope.
-    g = InstrumentGeometry(psi_axis_height_mm=110.0)
+    g = InstrumentGeometry(psi_axis_height_mm=90.0)
     with pytest.raises(ValueError, match="полного поворота ψ"):
         g.validate()
 
@@ -541,8 +541,8 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_145mm_beam_heigh
     assert sample_seat_z_lab_mm(geometry) == pytest.approx(124.0)
     assert geometry.ring_face_to_omega_axis_mm == pytest.approx(61.0)
     assert geometry.ring_to_sample_mm == pytest.approx(77.75)
-    assert geometry.psi_axis_height_mm == pytest.approx(184.0)
-    assert geometry.plate_lower_bottom_above_omega_top_mm == pytest.approx(78.0)
+    assert geometry.psi_axis_height_mm == pytest.approx(161.0)
+    assert geometry.plate_lower_bottom_above_omega_top_mm == pytest.approx(88.0)
     assert geometry.washer_lower_outer_radius_mm == pytest.approx(173.0 / (2.0 * math.pi))
     assert geometry.washer_upper_outer_radius_mm == pytest.approx(
         173.0 / (2.0 * math.pi) - 2.5

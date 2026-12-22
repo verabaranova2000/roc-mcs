@@ -94,3 +94,63 @@ def test_settings_window_uses_compact_single_stack_layout():
     assert "row_layout.setContentsMargins(2, 1, 2, 1)" in source
     assert "font-size:10px" in source
     assert "QListWidget#settingsPageNavigation::item {{ min-height:22px;" in source
+
+
+def test_ring_preview_is_live_and_uses_shared_derived_geometry():
+    window_source = _source(WINDOW)
+    dialog_source = _source(DIALOG)
+    preview_path = (WINDOW.parents[0] / "ring_profile_preview.py")
+    preview_source = _source(preview_path)
+
+    assert "RingProfilePreview" in window_source
+    assert "RingProfilePreview if key == \"receiving_ring\"" in window_source
+    assert "for editor in self._editors.values():" in dialog_source
+    assert "signal.connect(self._refresh_page_previews)" in dialog_source
+    assert "derived_getter = getattr(preview, \"derived_values\", None)" in dialog_source
+    assert "ring_profile_derived_values(" in preview_source
+    assert "def set_parameters(self, values" in preview_source
+    assert "def paintEvent(self, event)" in preview_source
+    assert "X′ — ось ψ" in preview_source
+    assert "Z′=0" in preview_source
+    assert "self._arrow(" in preview_source
+    assert 'f"R={outer:.0f}"' in preview_source
+    assert 'f"{lower:.0f}"' in preview_source
+    assert 'f"{upper_rim:.0f}"' in preview_source
+
+
+def test_psi_axis_height_is_a_primary_editable_lab_datum():
+    """hψ must pass through Settings Apply; only dependent datums are skipped."""
+    window_source = _source(WINDOW)
+    tree = ast.parse(window_source)
+    apply_method = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_apply_instrument_settings_preview"
+    )
+    derived_assignment = next(
+        node for node in ast.walk(apply_method)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "derived_keys"
+            for target in node.targets
+        )
+    )
+    derived_keys = ast.literal_eval(derived_assignment.value)
+
+    assert "psi_axis_height_mm" not in derived_keys
+
+    groups = ast.literal_eval(_assign(tree, "PARAMETER_GROUPS"))
+    all_settings = {field[0] for _title, _expanded, fields in groups for field in fields}
+    assert "psi_axis_height_mm" in all_settings
+
+    # The field is an operator-entered primary datum, not a read-only preview.
+    read_only_set = next(
+        node.comparators[0] for node in ast.walk(tree)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and node.left.id == "field_key"
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Set)
+    )
+    read_only_keys = ast.literal_eval(read_only_set)
+    assert "psi_axis_height_mm" not in read_only_keys

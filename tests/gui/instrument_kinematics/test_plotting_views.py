@@ -416,11 +416,17 @@ def test_combined_mechanical_mesh_keeps_table_and_specimen_opaque_and_omits_only
     # sample_vertices stores its four lower vertices first: face 0 is the
     # −n underside, coincident with the table top.
     underside = sample[list(BOX_FACES[0])]
-    assert not any(np.allclose(poly, underside) for poly in polygons)
+    def contains_polygon(expected):
+        return any(
+            poly.shape == expected.shape and np.allclose(poly, expected)
+            for poly in polygons
+        )
+
+    assert not contains_polygon(underside)
     # The other five specimen faces are present; no lateral wall is discarded.
     for face_index in (1, 2, 3, 4, 5):
         expected = sample[list(BOX_FACES[face_index])]
-        assert any(np.allclose(poly, expected) for poly in polygons)
+        assert contains_polygon(expected)
     # All physical surfaces are opaque; there is no alpha-through tabletop/sample mesh.
     colors = captured["kwargs"]["facecolors"]
     assert all(float(color[3]) == pytest.approx(1.0) for color in colors)
@@ -559,8 +565,8 @@ def test_vtk_scene_preserves_the_configured_silicon_optic_and_two_wavelength_bea
             assert np.all(np.isfinite(primitive))
 
 
-def test_detector_footprint_outline_survives_specimen_intersection(_xraylib_for_mono_plots):
-    """The detector section is terminal geometry, not a no-sample fallback."""
+def test_incident_beam_terminates_at_full_virtual_sample_section_when_sample_intersects(_xraylib_for_mono_plots):
+    """The incident beam keeps its full section; detector continuation is not rendered."""
     import numpy as np
     from roc_mcs.gui.instrument_kinematics.plotting import (
         _beam_envelope_for, _silicon_monochromator_trace,
@@ -583,9 +589,23 @@ def test_detector_footprint_outline_survives_specimen_intersection(_xraylib_for_
 
     for branch, material in zip(envelope.branches, ("beam", "kalpha2")):
         assert branch.specimen_face_patches, "fixture must exercise the sample-intersection path"
-        expected_outline = np.vstack((branch.detector_polygon, branch.detector_polygon[0]))
+        expected_outline = np.vstack((branch.sample_plane_polygon, branch.sample_plane_polygon[0]))
         assert any(
             path.shape == expected_outline.shape
             and np.allclose(path, expected_outline, rtol=0.0, atol=1e-8)
             for path in scene.lines[material]
-        ), f"{material} detector footprint outline was omitted"
+        ), f"{material} full virtual sample-plane section was omitted"
+
+        # All full-section cap vertices remain in the incident volume.  The
+        # actual specimen footprint is smaller and appears only as its own
+        # entry-face outline; it cannot become the free-space beam terminal.
+        rendered_vertices = np.vstack(scene.translucent[material])
+        for point in branch.sample_plane_polygon:
+            assert np.min(np.linalg.norm(rendered_vertices - point[None, :], axis=1)) <= 1.0e-7
+
+        detector_outline = np.vstack((branch.detector_polygon, branch.detector_polygon[0]))
+        assert not any(
+            path.shape == detector_outline.shape
+            and np.allclose(path, detector_outline, rtol=0.0, atol=1e-8)
+            for path in scene.lines[material]
+        ), f"{material} primary bundle must not continue to the detector"

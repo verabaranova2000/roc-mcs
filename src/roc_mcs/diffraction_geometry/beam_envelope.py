@@ -112,6 +112,82 @@ def _hull_3d(points: np.ndarray, axis_u: np.ndarray, axis_v: np.ndarray) -> np.n
     return points[indices]
 
 
+def beam_envelope_side_facets(branch) -> tuple[np.ndarray, ...]:
+    """Return the side facets of the *unclipped* incident beam envelope.
+
+    The envelope starts at the Si exit section (``exit_corners``) and ends at
+    the complete virtual specimen-reference section
+    (``sample_plane_polygon``; LAB X=0).  It is deliberately independent of
+    ``specimen_face_patches``: those patches describe only the part of the
+    incident bundle that actually intersects the finite specimen and must not
+    be used as the terminal section of the incoming beam.
+
+    The two end caps are returned separately by the renderers.  This function
+    returns only the triangulated lateral boundary of the convex ray-bundle
+    envelope, so every view uses the same full-section geometry without
+    drawing internal triangulation edges on the end caps.
+    """
+    start = np.asarray(getattr(branch, "exit_corners", ()), dtype=np.float64)
+    end = np.asarray(getattr(branch, "sample_plane_polygon", ()), dtype=np.float64)
+    if (start.ndim != 2 or start.shape[1:] != (3,) or len(start) < 3
+            or end.ndim != 2 or end.shape[1:] != (3,) or len(end) < 3
+            or not np.isfinite(start).all() or not np.isfinite(end).all()):
+        return ()
+
+    points = np.vstack((start, end))
+    scale = max(float(np.max(np.abs(points))), 1.0)
+    tolerance = max(1.0e-8, scale * 1.0e-10)
+    # Deduplicate shared corners without quantising the coordinates used by
+    # the returned mesh.
+    keys = np.round(points / tolerance).astype(np.int64)
+    _unique_keys, unique_indices = np.unique(keys, axis=0, return_index=True)
+    points = points[np.sort(unique_indices)]
+    if len(points) < 4:
+        return ()
+
+    def plane(poly: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+        origin = poly[0]
+        for index in range(1, len(poly) - 1):
+            normal = np.cross(poly[index] - origin, poly[index + 1] - origin)
+            norm = float(np.linalg.norm(normal))
+            if norm > tolerance * tolerance:
+                return origin, normal / norm
+        return None
+
+    start_plane = plane(start)
+    end_plane = plane(end)
+    if start_plane is None or end_plane is None:
+        return ()
+
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+    except ImportError:  # pragma: no cover - SciPy is a required runtime dependency
+        return ()
+    try:
+        hull = ConvexHull(points)
+    except (QhullError, ValueError):
+        return ()
+    if float(hull.volume) <= tolerance ** 3:
+        return ()
+
+    facets: list[np.ndarray] = []
+    for simplex in hull.simplices:
+        triangle = points[np.asarray(simplex, dtype=int)]
+        area2 = float(np.linalg.norm(np.cross(
+            triangle[1] - triangle[0], triangle[2] - triangle[0]
+        )))
+        if area2 <= tolerance * tolerance:
+            continue
+        # Exclude the two planar end caps.  They are drawn as their original
+        # polygons, preserving the full input and virtual sample sections.
+        on_start = np.all(np.abs((triangle - start_plane[0]) @ start_plane[1]) <= tolerance)
+        on_end = np.all(np.abs((triangle - end_plane[0]) @ end_plane[1]) <= tolerance)
+        if on_start or on_end:
+            continue
+        facets.append(triangle.copy())
+    return tuple(facets)
+
+
 def _clip_polygon_to_rectangle(points: np.ndarray, half_u: float, half_v: float) -> np.ndarray:
     """Clip a 2-D convex polygon to the specimen face rectangle."""
     polygon = [np.asarray(point, dtype=float) for point in np.asarray(points, dtype=float)]

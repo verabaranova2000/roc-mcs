@@ -1,15 +1,23 @@
 """Rigid-body geometry for the ROC-MCS sample/receiving-ring assembly.
 
-The receiving ring, plate_lower, plate_upper and specimen form one rigid body.
-The plan datum is the centre of the ψ-axis hole in the receiving-ring front
-face.  The attachment edge of plate_lower starts at u=0 and extends away from
-the ring along +u; the centre of plate_upper and both washer centres lie on the
-vertical omega axis at u=61 mm in the nominal drawing geometry.  Consequently
-the centre of plate_lower is not assumed to lie on the omega axis.
+LAB frame XYZ:
+  X is parallel to the incident beam and lies in the top plane of the omega
+  scale cylinder; Y is transverse; Z is the vertical omega axis.  LAB Z=0 is
+  the upper face of the scale cylinder.
 
-All lengths are in millimetres and all angles are in degrees. The model keeps
-drawing dimensions, user measurements and reconstruction estimates explicitly
-distinguished.
+Ring-local frame X'Y'Z':
+  X' is the horizontal ψ axis; Y' runs along the plate/ring joint line;
+  Z'=X'×Y' is vertical in the zero-motor pose.  Its origin is the midpoint of
+  that joint line.  Thus the hole centre is (0, 0, h_hole) in this frame.
+  The frame is rigidly attached to the carrier and moves through the same ψ,
+  transverse-slide and ω transforms as the rest of the mechanical assembly.
+
+The separate plan datum (u,v) uses u=0 at the attachment edge of plate_lower,
++u towards the sample, and +v transverse to the plates.  At the zero-motor
+pose the plate_upper/washer centre lies on the vertical ω axis at u=61 mm.
+These are distinct local conventions and are not interchangeable.
+
+All lengths are in millimetres and all angles are in degrees.
 """
 from __future__ import annotations
 
@@ -22,6 +30,7 @@ import numpy as np
 from .kinematics import rotation_matrix
 
 LAB_COORDINATE_SYSTEM_ID = "omega_scale_cylinder_top_surface_v1"
+RING_COORDINATE_SYSTEM_ID = "ring_front_joint_origin_xpsi_yjoint_zvertical_v1"
 
 _EPS = 1.0e-12
 _Z = np.array((0.0, 0.0, 1.0), dtype=float)
@@ -40,14 +49,58 @@ def _points_inside_convex_polygon(points: np.ndarray, polygon: np.ndarray,
     return bool(np.all(cross >= -tolerance) or np.all(cross <= tolerance))
 
 
+
+def ring_profile_derived_values(
+    ring_radius_mm: float,
+    ring_radial_width_mm: float,
+    ring_lower_web_height_mm: float,
+    psi_axis_height_mm: float,
+    plate_lower_thickness_mm: float,
+) -> dict[str, float]:
+    """Derive the measured ring profile and vertical support datums.
+
+    This pure function is shared by the authoritative geometry model and the
+    live Settings preview, so displayed read-only fields cannot drift from the
+    committed mechanical equations. It deliberately does not validate
+    transient editor values; :meth:`InstrumentGeometry.validate` is the
+    commit-time domain boundary.
+    """
+    outer = float(ring_radius_mm)
+    rim = float(ring_radial_width_mm)
+    lower_web = float(ring_lower_web_height_mm)
+    h_psi = float(psi_axis_height_mm)
+    lower_plate = float(plate_lower_thickness_mm)
+    hole_radius = outer - rim
+    hole_centre = lower_web + hole_radius
+    joint_z = h_psi - hole_centre
+    lower_plate_bottom = joint_z - lower_plate
+    return {
+        "ring_hole_diameter_mm": 2.0 * hole_radius,
+        "ring_hole_center_above_joint_mm": hole_centre,
+        "ring_joint_line_height_lab_mm": joint_z,
+        "ring_outer_top_above_joint_mm": hole_centre + outer,
+        "plate_lower_bottom_above_omega_top_mm": lower_plate_bottom,
+        "support_platform_top_below_psi_axis_mm": hole_centre,
+        "omega_stage_top_clearance_mm": lower_plate_bottom,
+    }
+
+
 @dataclass
 class InstrumentGeometry:
-    # Compatibility/derived D1: distance from the sample-seat/omega axis to
-    # the receiving-ring psi axis. It is derived from the ring-front-face plan
-    # datum (plate_lower attachment line) plus half the ring axial thickness.
+    # Legacy D1 name retained for renderer/API compatibility. This derived
+    # value is the coordinate of the ring axial mid-plane along +X' relative
+    # to the omega-axis projection in the nominal plan. It equals the distance
+    # from the ring front-face datum to the omega axis plus half the ring's
+    # axial thickness. It is NOT h_psi and is NOT the perpendicular distance
+    # from the specimen to the psi-axis line.
     ring_to_sample_mm: float = 77.75
-    psi_axis_height_mm: float = 184.0
-    ring_radius_mm: float = 60.0
+    # Primary LAB datum: shortest perpendicular separation from the LAB X
+    # axis (the incident-beam line on the omega-cylinder top plane, Z=0) to
+    # the horizontal ψ axis. At beta_psi=0 the axes are parallel and h_psi is
+    # their direct translation; beta_psi controls the azimuth independently.
+    # This is measured, not derived from the sample-seat stack.
+    psi_axis_height_mm: float = 161.0
+    ring_radius_mm: float = 53.0
     psi_bearing_deg: float = 0.0
 
     # Position of the vertical omega axis relative to the nominal sample-seat
@@ -59,15 +112,25 @@ class InstrumentGeometry:
     # omega housing and detector-scale reference envelope.
     omega_stage_radius_mm: float = 130.0
     omega_stage_height_mm: float = 42.0
-    omega_stage_top_clearance_mm: float = 78.0
+    omega_stage_top_clearance_mm: float = 88.0
 
     # Motor pose.
     omega_deg: float = 0.0
     psi_deg: float = 0.0
 
-    # Drawing dimensions of the receiving ring.
-    ring_radial_width_mm: float = 4.0
+    # Front-face ring profile. ring_radius_mm is the outer radius;
+    # ring_radial_width_mm is the radial rim thickness, so the hole radius is
+    # R_outer - rim_thickness. The lower web is measured from the plate/ring
+    # joint line to the lower tangent of the circular hole.
+    ring_radial_width_mm: float = 22.0
     ring_axial_thickness_mm: float = 33.5
+    ring_lower_web_height_mm: float = 32.0
+    # Derived ring dimensions, synchronized from the three primary inputs.
+    ring_hole_diameter_mm: float = 62.0
+    ring_hole_center_above_joint_mm: float = 63.0
+    ring_joint_line_height_lab_mm: float = 98.0
+    ring_outer_top_above_joint_mm: float = 116.0
+    ring_coordinate_system: str = RING_COORDINATE_SYSTEM_ID
 
     # Physical table footprint. +u follows the sample-to-ring direction and
     # +v is transverse to it. The upper washer face is the sample-seat plane; washers sit on the tabletop.
@@ -257,13 +320,14 @@ class InstrumentGeometry:
     support_plan_datum: str = "ring_front_face_center_u_away_v_transverse_v1"
     plate_lower_attachment_edge_mm: float = 106.0
     plate_lower_side_length_mm: float = 100.0
-    plate_lower_thickness_mm: float = 20.0
+    plate_lower_thickness_mm: float = 10.0
     plate_upper_width_mm: float = 90.0
     plate_upper_straight_side_mm: float = 78.0
     plate_upper_thickness_mm: float = 20.0
-    # Vertical measurement is from the lower face of plate_lower to the top
-    # face of the graduated omega cylinder (LAB Z=0). 7.8 cm on the supplied
-    # slide is interpreted as 78 mm; see migration/documentation note.
+    # Derived LAB Z of the lower face of plate_lower. The primary vertical
+    # inputs are psi_axis_height_mm and ring_lower_web_height_mm; the ring-hole
+    # radius then fixes the joint line, and this datum follows from the actual
+    # plate_lower thickness. Kept in JSON for inspection/compatibility.
     plate_lower_bottom_above_omega_top_mm: float | None = None
 
     # Washer metrology from the supplied slide. The lower washer circumference
@@ -304,19 +368,30 @@ class InstrumentGeometry:
     ring_gusset_thickness_mm: float = 4.0
     # Derived distance from psi axis to the top of plate_lower. It remains in
     # JSON for old code/API readers, but is no longer an operator datum.
-    support_platform_top_below_psi_axis_mm: float = 86.0
+    support_platform_top_below_psi_axis_mm: float = 63.0
 
     # Canonical LAB datum: Z=0 is the upper face of the graduated omega
     # cylinder. The incident beam height is measured directly above that face.
     incident_beam_height_above_omega_surface_mm: float = 145.0
 
     def sync_mechanical_datums(self) -> None:
-        """Rebuild all dependent dimensions from the two mechanical datums.
+        """Rebuild dependent geometry from the measured LAB and ring datums.
 
-        Plan datum: centre of the front-face ring hole. The lower plate starts
-        at u=0 and ends at u=106 mm. The upper plate is centred on the omega
-        axis; its far edge is aligned with the lower-plate far edge. Vertical
-        datum: the lower face of plate_lower, measured above LAB Z=0.
+        ``psi_axis_height_mm`` is the direct perpendicular separation between
+        LAB X (Z=0) and the ψ axis. In the zero-motor pose the vector from LAB
+        X to ψ is ``(0, 0, psi_axis_height_mm)``. The ring-local origin is the
+        midpoint of the plate/ring joint line. Its right-handed axes are
+        X'=ψ, Y'=along the joint, Z'=X'×Y' (vertical at zero motors).
+
+        In that frame the hole centre is at Z'=h_lower_web+R_hole. Therefore
+        the LAB seam height is h_psi-Z'_hole, the lower face of plate_lower is
+        one lower-plate thickness below the seam, and the remaining stack is
+        built upward from the seam. The outer ring radius does not determine
+        the ψ-axis height.
+
+        Plan dimensions use a separate (u,v) datum: u=0 is the joint edge,
+        +u points from the ring towards the sample, and the upper plate / both
+        washer centres are on the ω axis at u=61 mm in the nominal drawing.
         """
         # Infer optional canonical washer values only for direct legacy Python
         # callers. Configurations pass explicit canonical values after migration.
@@ -349,31 +424,28 @@ class InstrumentGeometry:
         # The resulting centre is the omega axis and the common centre of both
         # washers at psi=omega=s⊥=0; the plate centres are deliberately not the same.
 
-        # The sample seat is the top face of washer_upper. The receiving-ring
-        # centre is one outer ring radius above it. The near/front ring face is
-        # half the ring's axial thickness towards the sample from its centre.
+        ring_datums = ring_profile_derived_values(
+            self.ring_radius_mm,
+            self.ring_radial_width_mm,
+            self.ring_lower_web_height_mm,
+            self.psi_axis_height_mm,
+            self.plate_lower_thickness_mm,
+        )
+        for name, value in ring_datums.items():
+            setattr(self, name, value)
+
+        # The top of plate_lower is the ring/front-face joint plane. The
+        # plate_upper and washer stack continue upward from that plane.
         washer_stack = (
             float(self.washer_lower_thickness_mm)
             + float(self.washer_upper_thickness_mm)
         )
-        sample_seat_z = (
-            float(self.plate_lower_bottom_above_omega_top_mm or 0.0)
-            + float(self.plate_lower_thickness_mm)
-            + float(self.plate_upper_thickness_mm)
-            + washer_stack
-        )
-        self.psi_axis_height_mm = sample_seat_z + float(self.ring_radius_mm)
-        self.support_platform_top_below_psi_axis_mm = (
-            self.psi_axis_height_mm
-            - float(self.plate_lower_bottom_above_omega_top_mm or 0.0)
-            - float(self.plate_lower_thickness_mm)
-        )
+        # Sample-seat Z is exposed by sample_seat_z_lab_mm(); no duplicate
+        # stored value is needed here.
         self.ring_to_sample_mm = (
             self.ring_face_to_omega_axis_mm + 0.5 * float(self.ring_axial_thickness_mm)
         )
-        self.omega_stage_top_clearance_mm = float(
-            self.plate_lower_bottom_above_omega_top_mm or 0.0
-        )
+        self.omega_stage_top_clearance_mm = float(self.plate_lower_bottom_above_omega_top_mm)
 
         # Keep the older geometry API as exact aliases of the new named parts.
         self.table_length_mm = float(self.plate_upper_width_mm)
@@ -412,15 +484,6 @@ class InstrumentGeometry:
             self.psi_axis_height_mm = old_h + shift
             self.incident_beam_height_above_omega_surface_mm = old_beam + shift
             self.incident_beam_height_offset_mm = None
-        if self.plate_lower_bottom_above_omega_top_mm is None:
-            # Legacy direct constructor: infer the lower-face height from the
-            # old vertical dimensions. The JSON migration below installs the
-            # drawing datum explicitly for archived project configurations.
-            self.plate_lower_bottom_above_omega_top_mm = (
-                float(self.psi_axis_height_mm)
-                - float(self.support_platform_top_below_psi_axis_mm)
-                - float(self.plate_lower_thickness_mm)
-            )
         self.sync_mechanical_datums()
 
         fixed_tpx3 = {
@@ -535,6 +598,9 @@ class InstrumentGeometry:
             "ring_to_sample_mm", "psi_axis_height_mm", "ring_radius_mm",
             "omega_stage_radius_mm", "omega_stage_height_mm",
             "ring_radial_width_mm", "ring_axial_thickness_mm",
+            "ring_lower_web_height_mm", "ring_hole_diameter_mm",
+            "ring_hole_center_above_joint_mm", "ring_joint_line_height_lab_mm",
+            "ring_outer_top_above_joint_mm",
             "table_width_mm", "table_thickness_mm", "table_length_mm",
             "support_plate_length_mm", "support_plate_width_mm", "support_plate_thickness_mm",
             "press_column_pitch_mm", "press_column_height_mm", "press_column_diameter_mm",
@@ -559,6 +625,8 @@ class InstrumentGeometry:
                 raise ValueError(f"{name}: размер должен быть положительным")
         if self.support_plan_datum != "ring_front_face_center_u_away_v_transverse_v1":
             raise ValueError("Неизвестная система планового отсчёта связки кольцо–пластины")
+        if self.ring_coordinate_system != RING_COORDINATE_SYSTEM_ID:
+            raise ValueError("Неизвестная локальная система координат приёмного кольца")
         if self.plate_lower_side_length_mm >= self.plate_lower_attachment_edge_mm:
             raise ValueError("plate_lower_side_length_mm должен быть меньше стороны стыка plate_lower")
         if self.plate_upper_straight_side_mm >= self.plate_upper_width_mm:
@@ -793,6 +861,30 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
     else:
         payload.pop("incident_beam_height_offset_mm", None)
 
+    # Version the local ring frame. Before this datum existed, the lower web
+    # was implicit in the old axis-to-platform distance. Reconstruct it from
+    # the old seam height so opening an older custom file preserves its ring
+    # profile. New measured configurations provide the value explicitly.
+    if "ring_coordinate_system" not in payload:
+        lower_bottom = float(payload.get("plate_lower_bottom_above_omega_top_mm", 78.0))
+        lower_thickness = float(payload.get("plate_lower_thickness_mm", 20.0))
+        old_joint_height = lower_bottom + lower_thickness
+        old_outer = float(payload.get("ring_radius_mm", InstrumentGeometry.ring_radius_mm))
+        old_width = float(payload.get("ring_radial_width_mm", InstrumentGeometry.ring_radial_width_mm))
+        old_inner = old_outer - old_width
+        old_psi_height = float(payload.get("psi_axis_height_mm", InstrumentGeometry.psi_axis_height_mm))
+        inferred_web = old_psi_height - old_joint_height - old_inner
+        if math.isfinite(inferred_web) and inferred_web > 0.0:
+            payload.setdefault("ring_lower_web_height_mm", inferred_web)
+        else:
+            payload.setdefault("ring_lower_web_height_mm", 32.0)
+        payload["ring_coordinate_system"] = RING_COORDINATE_SYSTEM_ID
+        notices.append(
+            "Система координат кольца переведена на локальный датум Z′=0 по линии "
+            "стыка с plate_lower; для старой конфигурации сохранён прежний профиль "
+            "кольца через восстановленную высоту нижней перемычки."
+        )
+
     geometry = InstrumentGeometry(**payload)
     if legacy_coordinate_system:
         # Old projects could place the scale cylinder with zero or insufficient
@@ -899,6 +991,104 @@ def sample_pose_matrix(g: InstrumentGeometry) -> np.ndarray:
     return _sample_pose_matrix_unchecked(g)
 
 
+def _ring_frame_nominal_transform_unchecked(g: InstrumentGeometry) -> np.ndarray:
+    """Return the homogeneous transform ``RING-local -> LAB`` at zero motors.
+
+    The local origin is the midpoint of the plate/ring joint line.  The
+    right-handed basis columns are X'=ψ, Y'=Z×X' (along the seam), and
+    Z'=X'×Y' (upward when beta=0).  The centre of the front-face hole is at
+    local (0, 0, ring_hole_center_above_joint_mm), so it lies on the ψ axis.
+    The origin is at LAB Z = h_psi - h_hole; its horizontal position is the
+    ring-face datum relative to the ω axis.
+    """
+    beta = math.radians(float(g.psi_bearing_deg))
+    x_prime = _unit((math.cos(beta), math.sin(beta), 0.0))
+    y_prime = _unit(np.cross(_Z, x_prime))
+    z_prime = _unit(np.cross(x_prime, y_prime))
+    rotation = np.column_stack((x_prime, y_prime, z_prime))
+    origin = (
+        float(g.ring_face_to_omega_axis_mm) * x_prime
+        + float(g.ring_joint_line_height_lab_mm) * z_prime
+    )
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = origin
+    return transform
+
+
+def ring_frame_nominal_transform(g: InstrumentGeometry) -> np.ndarray:
+    """Homogeneous transform from ring-local coordinates to LAB at ψ=ω=0."""
+    g.validate()
+    return _ring_frame_nominal_transform_unchecked(g)
+
+
+def psi_axis_offset_vector_from_lab_x(g: InstrumentGeometry) -> np.ndarray:
+    """Return the nominal shortest vector from LAB X to the ψ axis.
+
+    LAB X is the horizontal axis on the omega-cylinder top plane (Z=0).
+    At zero installation azimuth (beta_psi=0), LAB X and the ψ axis are
+    parallel and this is their direct translation vector. For a nonzero
+    beta_psi the two horizontal lines are not parallel, but the construction
+    keeps their common shortest connector vertical with the same magnitude.
+    The returned vector is the primary ring/axis separation datum.
+    """
+    g.validate()
+    return np.array((0.0, 0.0, float(g.psi_axis_height_mm)), dtype=float)
+
+
+def ring_frame_lab_transform(g: InstrumentGeometry) -> np.ndarray:
+    """Current ``RING -> LAB`` frame, including ψ, transverse slide and ω.
+
+    The motor order exactly matches :func:`transform_points`: ψ about its
+    horizontal axis, then the horizontal cross-slide, then outer ω about the
+    fixed vertical LAB axis. This helper exposes the frame for diagnostics
+    and downstream integrations without introducing a second kinematic path.
+    """
+    q = nominal_points(g)
+    nominal = _ring_frame_nominal_transform_unchecked(g)
+    rotation_psi = rotation_matrix(q["psi_axis_direction"], g.psi_deg)
+    rotation_omega = rotation_matrix(q["omega_axis_direction"], g.omega_deg)
+    rotation = rotation_omega @ rotation_psi @ nominal[:3, :3]
+    origin_after_psi = _rotate_about_line(
+        nominal[:3, 3][None, :], q["psi_axis_point"],
+        q["psi_axis_direction"], g.psi_deg,
+    )[0]
+    origin_after_slide = origin_after_psi + (
+        float(g.carrier_transverse_offset_mm) * q["table_width_axis"]
+    )
+    origin_lab = _rotate_about_line(
+        origin_after_slide[None, :], q["omega_axis_point"],
+        q["omega_axis_direction"], g.omega_deg,
+    )[0]
+    transform = np.eye(4, dtype=float)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = origin_lab
+    return transform
+
+
+def ring_local_points_to_lab(points: np.ndarray, g: InstrumentGeometry) -> np.ndarray:
+    """Transform arbitrary ring-local points to the current LAB pose.
+
+    This is exactly the same rigid-body path used by ``transform_points``:
+    ψ rotation, transverse carrier translation, then the outer ω rotation.
+    It is provided for geometry builders and for coordinate-frame audits.
+    """
+    values = np.asarray(points, dtype=float)
+    if values.shape[-1] != 3 or not np.isfinite(values).all():
+        raise ValueError("Координаты кольца должны иметь конечную форму (..., 3)")
+    frame = ring_frame_lab_transform(g)
+    return values @ frame[:3, :3].T + frame[:3, 3]
+
+
+def ring_local_points_to_carrier(points: np.ndarray, g: InstrumentGeometry) -> np.ndarray:
+    """Map ``(...,3)`` points from the joint-origin ring frame to the carrier."""
+    values = np.asarray(points, dtype=float)
+    if values.shape[-1] != 3 or not np.isfinite(values).all():
+        raise ValueError("Координаты кольца должны иметь конечную форму (..., 3)")
+    frame = _ring_frame_nominal_transform_unchecked(g)
+    return values @ frame[:3, :3].T + frame[:3, 3]
+
+
 def sample_transform_reference(g: InstrumentGeometry) -> np.ndarray:
     """Return ``LAB_reference <- specimen`` at ``psi=omega=0``.
 
@@ -972,20 +1162,32 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
     attachment edge is u=0 and +u points away from the ring towards the sample.
     """
     g.validate()
-    L, H = g.ring_to_sample_mm, g.psi_axis_height_mm
+    ring_midplane_offset = float(g.ring_to_sample_mm)  # legacy D1 compatibility alias
+    h_psi = float(g.psi_axis_height_mm)
     beta = math.radians(g.psi_bearing_deg)
     psi_axis = _unit((math.cos(beta), math.sin(beta), 0.0))
     table_width_axis = _unit(np.cross(_Z, psi_axis))
     from .instrument_support_geometry import sample_seat_z_lab_mm
     sample_seat = np.array((0.0, 0.0, sample_seat_z_lab_mm(g)), dtype=float)
-    # The receiving-ring centre and its horizontal axis are fixed by D2.
-    # The top of the washer stack is a separate, variable sample-seat datum:
-    # changing a shim raises/lowers the sample but does not translate the ring
-    # or the ring/table support structure.
-    ring_center = np.array((L * psi_axis[0], L * psi_axis[1], H), dtype=float)
-    # The arm line is a horizontal kinematic reference through the current
-    # sample-seat level. It is not a separate rendered bracket or gusset.
-    ring_attachment = sample_seat + L * psi_axis
+    # The local ring frame is rooted at the centre of the seam line on the
+    # front face. Its +Z' coordinate to the hole centre is measured directly
+    # from the lower web and the derived hole radius. The axis point is the
+    # actual hole centre on that front face; the mid-plane point is retained
+    # separately for compatibility with the legacy D1 geometry API.
+    ring_frame = _ring_frame_nominal_transform_unchecked(g)
+    ring_joint_origin = ring_frame[:3, 3].copy()
+    ring_hole_center = (
+        ring_joint_origin
+        + float(g.ring_hole_center_above_joint_mm) * ring_frame[:3, 2]
+    )
+    ring_center = np.array(
+        (ring_midplane_offset * psi_axis[0], ring_midplane_offset * psi_axis[1], h_psi),
+        dtype=float,
+    )
+    # The arm endpoint is a horizontal kinematic reference through the
+    # sample-seat level, projected to the ring axial mid-plane. It is not the
+    # hole centre/psi-axis point and is not used to define h_psi.
+    ring_attachment = sample_seat + ring_midplane_offset * psi_axis
     # The omega axis is the actual vertical rotation axis of the graduated
     # cylinder, not the sample/table/washer axis. The cylinder's upper face is
     # the LAB Z=0 datum, so this point is its physical centre on that face.
@@ -995,8 +1197,10 @@ def nominal_points(g: InstrumentGeometry) -> dict[str, np.ndarray]:
     return {
         "sample_seat": sample_seat,
         "ring_center": ring_center,
+        "ring_joint_origin": ring_joint_origin,
+        "ring_hole_center": ring_hole_center,
         "ring_attachment": ring_attachment,
-        "psi_axis_point": ring_center,
+        "psi_axis_point": ring_hole_center,
         "psi_axis_direction": psi_axis,
         "table_arm_direction": psi_axis,
         "table_width_axis": table_width_axis,
@@ -1093,71 +1297,132 @@ def transverse_stage_axis(g: InstrumentGeometry) -> tuple[np.ndarray, np.ndarray
 
 
 def ring_paths(g: InstrumentGeometry, samples: int = 181) -> list[np.ndarray]:
-    """Physical ring outlines: upper arch, rectangular lower mount and bore.
+    """Ring front/rear outlines expressed through the joint-origin RING frame.
 
-    The analytical ψ axis remains at the centre of the original Ø120 ring.
-    Only the rendered lower outline changes: the lower half is a rectangular
-    mounting body whose upper edge follows the lower semicircle of the bore.
+    Local coordinates are X' along the ψ axis, Y' along the ring/plate seam,
+    Z' vertical from that seam. The front face is X'=0; the rear face is
+    X'=ring_axial_thickness_mm. The circular hole is never filled.
     """
-    q = nominal_points(g)
-    u = q["psi_axis_direction"]
-    v = q["table_width_axis"]
-    n = q["table_normal"]
-    seat = q["sample_seat"]
-    centre = q["ring_center"]
-    ring_x = float(np.dot(centre - seat, u))
+    g.validate()
     outer = float(g.ring_radius_mm)
-    inner = outer - float(g.ring_radial_width_mm)
-    centre_z = float(np.dot(centre - seat, n))
-    base_z = -(
-        float(g.washer_lower_thickness_mm) + float(g.washer_upper_thickness_mm)
-        + float(g.table_thickness_mm)
-    )
+    inner = 0.5 * float(g.ring_hole_diameter_mm)
+    centre_z = float(g.ring_hole_center_above_joint_mm)
+    thickness = float(g.ring_axial_thickness_mm)
     theta = np.linspace(0.0, math.pi, max(17, int(samples)))
     paths: list[np.ndarray] = []
-    half_t = 0.5 * float(g.ring_axial_thickness_mm)
-    for axial in (-half_t, half_t):
-        face_origin = seat + (ring_x + axial) * u
-        # Exterior silhouette: semicircular crown, straight lower sides and
-        # the flat foot that is embedded in the lower support platform.
-        outer_arc = face_origin + (
-            outer * np.cos(theta)[:, None] * v[None, :]
-            + (centre_z + outer * np.sin(theta))[:, None] * n[None, :]
-        )
-        outer_profile = np.vstack((
-            outer_arc,
-            face_origin + (-outer * v + base_z * n),
-            face_origin + (+outer * v + base_z * n),
-            outer_arc[0],
+    for axial in (0.0, thickness):
+        outer_profile = np.column_stack((
+            np.full(len(theta) + 3, axial),
+            np.concatenate((outer * np.cos(theta), (-outer, +outer, outer))),
+            np.concatenate((
+                centre_z + outer * np.sin(theta),
+                (0.0, 0.0, centre_z),
+            )),
         ))
-        paths.append(outer_profile)
-        # The bore remains circular: its lower semicircle is the cut-out in
-        # the rectangular mounting body, not a solid plug.
+        # Close the outline at the first spring-line endpoint. The polygon
+        # still contains the lower, solid mounting web down to Z'=0.
+        outer_profile[-1, 1:] = outer_profile[0, 1:]
+        paths.append(ring_local_points_to_carrier(outer_profile, g))
         bore_angles = np.linspace(0.0, 2.0 * math.pi, max(33, int(samples)))
-        bore = face_origin + (
-            inner * np.cos(bore_angles)[:, None] * v[None, :]
-            + (centre_z + inner * np.sin(bore_angles))[:, None] * n[None, :]
-        )
-        paths.append(bore)
+        bore = np.column_stack((
+            np.full(len(bore_angles), axial),
+            inner * np.cos(bore_angles),
+            centre_z + inner * np.sin(bore_angles),
+        ))
+        paths.append(ring_local_points_to_carrier(bore, g))
 
-    # Axial silhouette connectors at the crown, both spring-line corners and
-    # both bottom corners. Keep the four inner cardinal connectors as visual
-    # witness edges of the circular cut-out.
+    # Witness edges connecting the two axial faces at the crown, spring line,
+    # seam corners, and four cardinal points of the bore.
     for y_value, z_value in (
-        (0.0, centre_z + outer),
-        (-outer, centre_z), (+outer, centre_z),
-        (-outer, base_z), (+outer, base_z),
-    ):
-        point = seat + ring_x * u + y_value * v + z_value * n
-        paths.append(np.vstack((point - half_t * u, point + half_t * u)))
-    for y_value, z_value in (
-        (0.0, centre_z + inner),
-        (-inner, centre_z), (+inner, centre_z),
+        (0.0, centre_z + outer), (-outer, centre_z), (+outer, centre_z),
+        (-outer, 0.0), (+outer, 0.0),
+        (0.0, centre_z + inner), (-inner, centre_z), (+inner, centre_z),
         (0.0, centre_z - inner),
     ):
-        point = seat + ring_x * u + y_value * v + z_value * n
-        paths.append(np.vstack((point - half_t * u, point + half_t * u)))
+        local = np.asarray(((0.0, y_value, z_value),
+                            (thickness, y_value, z_value)), dtype=float)
+        paths.append(ring_local_points_to_carrier(local, g))
     return paths
+
+
+def ring_surface_polygons(g: InstrumentGeometry, samples: int = 64) -> list[np.ndarray]:
+    """Return the closed ring body's convex surface facets in the carrier frame.
+
+    This is the single authoritative solid model used by VTK and static
+    plotting. The profile is an upper annular arch plus a lower mounting web
+    whose bottom is exactly Z'=0 (the measured plate/ring joint line), with a
+    semicircular lower cut-out matching the measured hole.
+    """
+    g.validate()
+    outer = float(g.ring_radius_mm)
+    inner = 0.5 * float(g.ring_hole_diameter_mm)
+    centre_z = float(g.ring_hole_center_above_joint_mm)
+    thickness = float(g.ring_axial_thickness_mm)
+    count = max(17, int(samples))
+    angles = np.linspace(0.0, math.pi, count)
+    notch_y = np.linspace(-inner, inner, count)
+    notch_z = centre_z - np.sqrt(np.maximum(0.0, inner * inner - notch_y * notch_y))
+
+    def face(axial: float, points: Iterable[tuple[float, float]]) -> np.ndarray:
+        values = np.asarray([(axial, y, z) for y, z in points], dtype=float)
+        return ring_local_points_to_carrier(values, g)
+
+    def wall(a: tuple[float, float], b: tuple[float, float]) -> np.ndarray:
+        y0, z0 = a
+        y1, z1 = b
+        return ring_local_points_to_carrier(np.asarray((
+            (0.0, y0, z0), (0.0, y1, z1),
+            (thickness, y1, z1), (thickness, y0, z0),
+        ), dtype=float), g)
+
+    outer_arc = [
+        (outer * math.cos(float(a)), centre_z + outer * math.sin(float(a)))
+        for a in angles
+    ]
+    inner_arc = [
+        (inner * math.cos(float(a)), centre_z + inner * math.sin(float(a)))
+        for a in angles
+    ]
+    polygons: list[np.ndarray] = []
+    for axial in (0.0, thickness):
+        for i in range(len(angles) - 1):
+            polygons.append(face(axial, (
+                outer_arc[i], outer_arc[i + 1], inner_arc[i + 1], inner_arc[i],
+            )))
+        # Lower web shoulders on each side of the circular cut-out.
+        polygons.append(face(axial, (
+            (-outer, 0.0), (-inner, 0.0), (-inner, centre_z), (-outer, centre_z),
+        )))
+        polygons.append(face(axial, (
+            (inner, 0.0), (outer, 0.0), (outer, centre_z), (inner, centre_z),
+        )))
+        for i in range(len(notch_y) - 1):
+            polygons.append(face(axial, (
+                (float(notch_y[i]), 0.0),
+                (float(notch_y[i + 1]), 0.0),
+                (float(notch_y[i + 1]), float(notch_z[i + 1])),
+                (float(notch_y[i]), float(notch_z[i])),
+            )))
+    # Outer and bore cylindrical walls, segmented into convex quads.
+    for i in range(len(angles) - 1):
+        polygons.append(wall(outer_arc[i], outer_arc[i + 1]))
+        polygons.append(wall(inner_arc[i], inner_arc[i + 1]))
+    # Radial spring-line faces close the two annular ends through the axial
+    # thickness. They are separate from the front/rear end-face polygons.
+    polygons.append(wall((-outer, centre_z), (-inner, centre_z)))
+    polygons.append(wall((inner, centre_z), (outer, centre_z)))
+    # Axial side and bottom surfaces of the lower web.
+    polygons.append(wall((-outer, 0.0), (+outer, 0.0)))
+    polygons.append(wall((-outer, 0.0), (-outer, centre_z)))
+    polygons.append(wall((+outer, 0.0), (+outer, centre_z)))
+    # The two annular end faces have already received the arch and lower web
+    # facets. The inner lower semicircle wall closes the through-hole boundary.
+    for i in range(len(notch_y) - 1):
+        polygons.append(wall(
+            (float(notch_y[i]), float(notch_z[i])),
+            (float(notch_y[i + 1]), float(notch_z[i + 1])),
+        ))
+    return polygons
 
 
 def plate_lower_vertices(g: InstrumentGeometry) -> np.ndarray:

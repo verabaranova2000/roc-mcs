@@ -33,16 +33,16 @@ def test_default_support_reconstruction_is_stack_contiguous_and_minimum_is_analy
     assert dims.base_platform_width_mm == pytest.approx(106.0)
     assert dims.upper_platform_length_mm == pytest.approx(90.0)
     assert dims.upper_platform_width_mm == pytest.approx(90.0)
-    assert dims.plate_thickness_mm == pytest.approx(20.0)
+    assert dims.plate_thickness_mm == pytest.approx(10.0)
     assert dims.upper_plate_thickness_mm == pytest.approx(20.0)
-    assert dims.ring_mount_width_mm == pytest.approx(120.0)
+    assert dims.ring_mount_width_mm == pytest.approx(106.0)
     assert dims.ring_mount_bottom_z_mm == pytest.approx(-26.0)
-    assert dims.support_platform_top_below_psi_axis_mm == pytest.approx(86.0)
+    assert dims.support_platform_top_below_psi_axis_mm == pytest.approx(63.0)
     assert dims.base_platform_width_mm > geometry.table_width_mm
     assert dims.upper_platform_width_mm < dims.base_platform_width_mm
-    assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(14.0)
-    assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(16.5)
-    assert geometry.omega_stage_top_clearance_mm == pytest.approx(78.0)
+    assert minimum_omega_stage_top_clearance_mm(geometry) == pytest.approx(18.5)
+    assert recommended_omega_stage_top_clearance_mm(geometry) == pytest.approx(21.0)
+    assert geometry.omega_stage_top_clearance_mm == pytest.approx(88.0)
     assert omega_stage_top_z(geometry) == pytest.approx(0.0)
 
     # Vertical sandwich from the bottom face of plate_lower.
@@ -50,12 +50,14 @@ def test_default_support_reconstruction_is_stack_contiguous_and_minimum_is_analy
         plate_lower_bottom_z_lab_mm, plate_lower_top_z_lab_mm,
         plate_upper_bottom_z_lab_mm, plate_upper_top_z_lab_mm, sample_seat_z_lab_mm,
     )
-    assert plate_lower_bottom_z_lab_mm(geometry) == pytest.approx(78.0)
+    assert plate_lower_bottom_z_lab_mm(geometry) == pytest.approx(88.0)
     assert plate_lower_top_z_lab_mm(geometry) == pytest.approx(98.0)
     assert plate_upper_bottom_z_lab_mm(geometry) == pytest.approx(98.0)
     assert plate_upper_top_z_lab_mm(geometry) == pytest.approx(118.0)
     assert sample_seat_z_lab_mm(geometry) == pytest.approx(124.0)
-    assert geometry.psi_axis_height_mm == pytest.approx(184.0)
+    assert geometry.psi_axis_height_mm == pytest.approx(161.0)
+    assert geometry.ring_hole_diameter_mm == pytest.approx(62.0)
+    assert geometry.ring_hole_center_above_joint_mm == pytest.approx(63.0)
 
 
 
@@ -66,8 +68,10 @@ def test_legacy_zero_clearance_config_is_migrated_to_explicit_bottom_plate_datum
     payload.pop("lab_coordinate_system", None)
     payload["omega_stage_top_clearance_mm"] = 0.0
     migrated, notices = geometry_from_mapping(payload)
-    assert migrated.plate_lower_bottom_above_omega_top_mm == pytest.approx(78.0)
-    assert migrated.omega_stage_top_clearance_mm == pytest.approx(78.0)
+    assert migrated.plate_lower_bottom_above_omega_top_mm == pytest.approx(88.0)
+    assert migrated.omega_stage_top_clearance_mm == pytest.approx(88.0)
+    assert migrated.psi_axis_height_mm == pytest.approx(161.0)
+    assert migrated.ring_lower_web_height_mm == pytest.approx(32.0)
     assert any("Система LAB перенесена" in notice for notice in notices)
     migrated.validate()
 
@@ -96,21 +100,21 @@ def test_previous_schematic_geometry_defaults_migrate_without_changing_motor_pos
     })
     migrated, notices = geometry_from_mapping(legacy)
     assert migrated.ring_to_sample_mm == pytest.approx(77.75)
-    assert migrated.support_platform_top_below_psi_axis_mm == pytest.approx(86.0)
+    assert migrated.support_platform_top_below_psi_axis_mm == pytest.approx(70.0)
     from roc_mcs.diffraction_geometry.instrument_support_geometry import sample_seat_z_lab_mm, support_platform_top_z_lab_mm
-    assert sample_seat_z_lab_mm(migrated) == pytest.approx(124.0)
-    assert support_platform_top_z_lab_mm(migrated) == pytest.approx(98.0)
-    assert migrated.psi_axis_height_mm == pytest.approx(184.0)
+    assert sample_seat_z_lab_mm(migrated) == pytest.approx(55.5)
+    assert support_platform_top_z_lab_mm(migrated) == pytest.approx(29.5)
+    assert migrated.psi_axis_height_mm == pytest.approx(99.5)
     assert migrated.ring_radius_mm == pytest.approx(60.0)
     assert migrated.omega_stage_radius_mm == pytest.approx(130.0)
     assert migrated.ring_axial_thickness_mm == pytest.approx(33.5)
     assert migrated.table_width_mm == pytest.approx(90.0)
     assert migrated.table_thickness_mm == pytest.approx(20.0)
-    assert migrated.omega_stage_top_clearance_mm == pytest.approx(78.0)
+    assert migrated.omega_stage_top_clearance_mm == pytest.approx(19.5)
     # The beam is translated only by the LAB datum shift; the extra 11.5 mm
     # safety lift applies to the mechanical support/psi assembly, not to the
     # independently fixed laboratory beam.
-    assert migrated.incident_beam_height_above_omega_surface_mm == pytest.approx(49.0)
+    assert migrated.incident_beam_height_above_omega_surface_mm == pytest.approx(39.0)
     assert migrated.omega_deg == pytest.approx(-11.35)
     assert migrated.psi_deg == pytest.approx(-17.65)
     assert any("Схематические размеры прежней модели" in notice for notice in notices)
@@ -229,7 +233,7 @@ def test_ring_front_face_hole_is_the_plan_origin_and_plate_edges_follow_drawing(
     from roc_mcs.diffraction_geometry.instrument_kinematics import nominal_points
     q = nominal_points(geometry)
     p0 = q["ring_center"] - 0.5 * geometry.ring_axial_thickness_mm * q["psi_axis_direction"]
-    assert p0 == pytest.approx((61.0, 0.0, 184.0))
+    assert p0 == pytest.approx((61.0, 0.0, 161.0))
 
 
 def test_zero_pose_plate_upper_and_washers_are_concentric_with_omega_axis():
@@ -265,19 +269,66 @@ def test_measured_washer_circumference_and_radius_step_are_synchronised():
     )
 
 
-def test_changing_stack_thickness_keeps_lower_plate_bottom_datum_fixed():
+def test_changing_stack_thickness_keeps_lab_psi_and_ring_joint_datums_fixed():
+    from roc_mcs.diffraction_geometry.instrument_support_geometry import sample_seat_z_lab_mm
+
     geometry = InstrumentGeometry()
     old_bottom = geometry.plate_lower_bottom_above_omega_top_mm
-    old_seat = geometry.psi_axis_height_mm - geometry.ring_radius_mm
+    old_seat = sample_seat_z_lab_mm(geometry)
+    old_psi = geometry.psi_axis_height_mm
+    old_joint = geometry.ring_joint_line_height_lab_mm
     geometry.plate_lower_thickness_mm = 21.0
     geometry.plate_upper_thickness_mm = 22.0
     geometry.washer_lower_thickness_mm = 3.5
     geometry.washer_upper_thickness_mm = 3.5
     geometry.sync_mechanical_datums()
 
-    assert geometry.plate_lower_bottom_above_omega_top_mm == pytest.approx(old_bottom)
-    assert geometry.psi_axis_height_mm - geometry.ring_radius_mm == pytest.approx(
-        old_seat + 4.0
+    # hψ is a direct LAB measurement and does not follow stack thickness.
+    assert geometry.psi_axis_height_mm == pytest.approx(old_psi)
+    assert geometry.ring_joint_line_height_lab_mm == pytest.approx(old_joint)
+    # The upper face of plate_lower is the seam; its bottom follows thickness.
+    assert geometry.plate_lower_bottom_above_omega_top_mm == pytest.approx(
+        old_bottom - 11.0
     )
-    assert geometry.omega_stage_top_clearance_mm == pytest.approx(old_bottom)
+    assert geometry.omega_stage_top_clearance_mm == pytest.approx(
+        geometry.plate_lower_bottom_above_omega_top_mm
+    )
+    assert sample_seat_z_lab_mm(geometry) == pytest.approx(old_seat + 3.0)
     geometry.validate()
+
+
+def test_ring_local_frame_is_right_handed_and_tracks_the_existing_motor_chain():
+    from roc_mcs.diffraction_geometry.instrument_kinematics import (
+        ring_frame_nominal_transform, ring_frame_lab_transform,
+        ring_local_points_to_carrier, ring_local_points_to_lab,
+        psi_axis_offset_vector_from_lab_x, transform_points, state,
+    )
+
+    geometry = InstrumentGeometry(
+        psi_bearing_deg=0.0, psi_deg=0.0, omega_deg=0.0,
+        carrier_transverse_offset_mm=0.0,
+    )
+    frame = ring_frame_nominal_transform(geometry)
+    assert frame[:3, 3] == pytest.approx((61.0, 0.0, 98.0))
+    assert frame[:3, 0] == pytest.approx((1.0, 0.0, 0.0))  # X' = psi axis
+    assert frame[:3, 1] == pytest.approx((0.0, 1.0, 0.0))  # Y' = seam direction
+    assert frame[:3, 2] == pytest.approx((0.0, 0.0, 1.0))  # Z' = X' x Y'
+    assert np.linalg.det(frame[:3, :3]) == pytest.approx(1.0)
+    hole_centre = frame[:3, 3] + geometry.ring_hole_center_above_joint_mm * frame[:3, 2]
+    assert hole_centre == pytest.approx((61.0, 0.0, 161.0))
+    assert psi_axis_offset_vector_from_lab_x(geometry) == pytest.approx((0.0, 0.0, 161.0))
+
+    for beta, psi, omega, slide in ((23.0, 17.0, -31.0, 4.7), (-45.0, -60.0, 90.0, -18.0)):
+        moved = InstrumentGeometry(
+            psi_bearing_deg=beta, psi_deg=psi, omega_deg=omega,
+            carrier_transverse_offset_mm=slide,
+        )
+        local = np.asarray(((0.0, 0.0, 0.0), (0.0, 0.0, 63.0),
+                            (0.0, 13.0, 35.0), (33.5, -10.0, 50.0)))
+        direct_lab = ring_local_points_to_lab(local, moved)
+        through_carrier = transform_points(ring_local_points_to_carrier(local, moved), moved)
+        assert direct_lab == pytest.approx(through_carrier, abs=1.0e-9)
+        assert direct_lab[1] == pytest.approx(state(moved).psi_axis_point, abs=1.0e-9)
+        current_frame = ring_frame_lab_transform(moved)
+        assert current_frame[:3, :3].T @ current_frame[:3, :3] == pytest.approx(np.eye(3), abs=1e-10)
+        assert np.linalg.det(current_frame[:3, :3]) == pytest.approx(1.0, abs=1e-10)

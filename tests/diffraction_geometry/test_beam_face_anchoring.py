@@ -60,17 +60,24 @@ def test_diffracted_source_polygon_lies_on_real_tilted_specimen_exit_face():
     assert float(np.dot(outward_normal, outgoing)) < 0.99
 
 
-def test_beam_envelope_segments_touch_actual_sample_entry_and_exit_patches():
+def test_incident_beam_keeps_full_section_to_virtual_sample_plane_not_sample_footprint():
     exit_corners = np.asarray((
         (-10.0, -2.0, -2.0), (-10.0, 2.0, -2.0),
         (-10.0, 2.0, 2.0), (-10.0, -2.0, 2.0),
     ))
+    # The virtual specimen reference plane carries the complete 4 x 4 mm
+    # incident section. The physical sample footprint is deliberately only
+    # 1 x 1 mm and must not pinch the incoming beam envelope.
+    virtual_sample = np.asarray((
+        (0.0, -2.0, -2.0), (0.0, 2.0, -2.0),
+        (0.0, 2.0, 2.0), (0.0, -2.0, 2.0),
+    ))
     entry = np.asarray((
-        (0.0, -1.0, -1.0), (0.0, 1.0, -1.0),
-        (0.0, 1.0, 1.0), (0.0, -1.0, 1.0),
+        (-1.0, -0.5, -0.5), (-1.0, 0.5, -0.5),
+        (-1.0, 0.5, 0.5), (-1.0, -0.5, 0.5),
     ))
     exit_face = entry.copy()
-    exit_face[:, 0] = 2.0
+    exit_face[:, 0] = 1.0
     detector = entry.copy()
     detector[:, 0] = 10.0
     branch = SimpleNamespace(
@@ -78,36 +85,35 @@ def test_beam_envelope_segments_touch_actual_sample_entry_and_exit_patches():
         exit_direction=np.asarray((1.0, 0.0, 0.0)),
         exit_corners=exit_corners,
         detector_polygon=detector,
-        # Deliberately irrelevant virtual X=0 section: the helper must not
-        # use it as the physical cap when entry and exit patches exist.
-        sample_plane_polygon=np.full((4, 3), 123.0),
+        sample_plane_polygon=virtual_sample,
         specimen_face_patches=((0, entry, np.asarray((-1.0, 0.0, 0.0))),),
         specimen_exit_face_patches=((1, exit_face, np.asarray((1.0, 0.0, 0.0))),),
     )
 
     incident, interaction, transmitted = _branch_beam_segment_facets(branch)
 
-    assert incident and interaction and transmitted
-    all_facets = np.vstack(incident + interaction + transmitted)
+    assert incident
+    assert not interaction
+    assert not transmitted
+    all_facets = np.vstack(incident)
     assert np.all(np.isfinite(all_facets))
-    assert np.max(all_facets[:, 0]) < 10.0 + 1.0e-8
-    assert np.min(all_facets[:, 0]) > -10.0 - 1.0e-8
-    # The entry/exit cap corners must coincide with the actual physical faces;
-    # the 1e-4 mm offset is solely a renderer depth-bias, not a physical gap.
-    for face, outward in ((entry, np.asarray((-1.0, 0.0, 0.0))),
-                           (exit_face, np.asarray((1.0, 0.0, 0.0)))):
-        biased_face = face + 1.0e-4 * outward[None, :]
-        for point in biased_face:
-            assert np.min(np.linalg.norm(all_facets - point[None, :], axis=1)) <= 1.0e-8
-    # No vertex from the nominal virtual plane can leak into the rendered beam.
-    assert not np.any(np.isclose(all_facets, 123.0))
+    # The incoming envelope ends at the full virtual plane, not at the small
+    # physical footprint and not at the counterfactual detector projection.
+    assert np.min(all_facets[:, 0]) == pytest.approx(-10.0)
+    assert np.max(all_facets[:, 0]) == pytest.approx(0.0)
+    for point in (*exit_corners, *virtual_sample):
+        assert np.min(np.linalg.norm(all_facets - point[None, :], axis=1)) <= 1.0e-8
+    assert np.max(np.abs(all_facets[:, 1:])) == pytest.approx(2.0)
+    assert not np.any(np.isclose(all_facets[:, 0], 10.0))
 
 
-def test_beam_segment_geometry_falls_back_to_free_space_when_sample_is_missed():
+def test_incident_beam_reaches_virtual_plane_and_stops_when_sample_is_missed():
     exit_corners = np.asarray((
         (-10.0, -1.0, -1.0), (-10.0, 1.0, -1.0),
         (-10.0, 1.0, 1.0), (-10.0, -1.0, 1.0),
     ))
+    virtual_sample = exit_corners.copy()
+    virtual_sample[:, 0] = 0.0
     detector = exit_corners.copy()
     detector[:, 0] = 10.0
     branch = SimpleNamespace(
@@ -115,10 +121,16 @@ def test_beam_segment_geometry_falls_back_to_free_space_when_sample_is_missed():
         exit_direction=np.asarray((1.0, 0.0, 0.0)),
         exit_corners=exit_corners,
         detector_polygon=detector,
+        sample_plane_polygon=virtual_sample,
         specimen_face_patches=(),
         specimen_exit_face_patches=(),
     )
     incident, interaction, transmitted = _branch_beam_segment_facets(branch)
-    assert not incident
+    assert incident
     assert not interaction
-    assert transmitted
+    assert not transmitted
+    all_facets = np.vstack(incident)
+    assert np.min(all_facets[:, 0]) == pytest.approx(-10.0)
+    assert np.max(all_facets[:, 0]) == pytest.approx(0.0)
+    for point in virtual_sample:
+        assert np.min(np.linalg.norm(all_facets - point[None, :], axis=1)) <= 1.0e-8

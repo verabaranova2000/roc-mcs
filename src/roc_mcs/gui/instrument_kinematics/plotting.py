@@ -18,7 +18,9 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     format_silicon_hkl, trace_silicon_bragg_monochromator,
 )
 from roc_mcs.diffraction_geometry.detector_assembly import detector_assembly_geometry
-from roc_mcs.diffraction_geometry.beam_envelope import BeamEnvelope, build_beam_envelope
+from roc_mcs.diffraction_geometry.beam_envelope import (
+    BeamEnvelope, beam_envelope_side_facets, build_beam_envelope,
+)
 from roc_mcs.diffraction_geometry.instrument_diffraction import (
     current_reflection_exit_direction, reflection_plane_sections,
 )
@@ -495,8 +497,11 @@ def _beam_envelope_extent_points(envelope: BeamEnvelope | None) -> np.ndarray:
         return np.empty((0, 3), dtype=float)
     points = []
     for branch in envelope.branches:
+        # The incident primary bundle terminates at the virtual sample plane.
+        # detector_polygon is a free-space diagnostic extrapolation only; the
+        # physically outgoing detector path belongs to the diffracted beam.
         for value in (branch.exit_corners, branch.sample_plane_polygon,
-                      branch.detector_polygon, branch.specimen_entry_points):
+                      branch.specimen_entry_points):
             if len(value):
                 points.append(np.asarray(value, dtype=float))
     return np.vstack(points) if points else np.empty((0, 3), dtype=float)
@@ -539,29 +544,19 @@ def _draw_beam_envelope_2d(ax, envelope: BeamEnvelope | None, view: str, *, styl
     style = style or _PLOT_THEMES["light"]
     colors = (style["beam"], style["kalpha2"])
 
-    # Pass 1: free-space and reference-plane geometry for both wavelengths.
+    # Pass 1: full free-space envelopes from Si to the virtual sample plane.
     for branch, color in zip(envelope.branches, colors):
-        if len(branch.sample_edge_rays) == 4:
-            for i in range(4):
-                j = (i + 1) % 4
-                face = np.asarray((branch.exit_corners[i], branch.exit_corners[j],
-                                   branch.sample_edge_rays[j], branch.sample_edge_rays[i]))
-                _add_projected_beam_polygon(ax, face, view, color,
-                                            alpha=0.045, linewidth=0.45, zorder=14)
+        for face in beam_envelope_side_facets(branch):
+            _add_projected_beam_polygon(ax, face, view, color,
+                                        alpha=0.045, linewidth=0.35, zorder=14)
         _add_projected_beam_polygon(ax, branch.sample_plane_polygon, view, color,
                                     alpha=0.12, linewidth=0.75, zorder=16)
-        _add_projected_beam_polygon(ax, branch.detector_polygon, view, color,
-                                    alpha=0.09, linewidth=0.75, linestyle="--", zorder=18)
         _line2d(ax, np.vstack((branch.exit_corners, branch.exit_corners[0])), view,
                 color=color, lw=0.75, alpha=0.92, zorder=17)
         if len(branch.sample_plane_polygon) >= 3:
             _line2d(ax, np.vstack((branch.sample_plane_polygon,
                                    branch.sample_plane_polygon[0])), view,
                     color=color, lw=0.85, zorder=17)
-        if len(branch.detector_polygon) >= 3:
-            _line2d(ax, np.vstack((branch.detector_polygon,
-                                   branch.detector_polygon[0])), view,
-                    color=color, lw=0.75, ls="--", zorder=18)
 
     # Pass 2: only the face that is actually visible in this projection.
     viewer = _projection_view_vector(view)
@@ -580,7 +575,6 @@ def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope |
         return
     from matplotlib.patches import Polygon
     style = style or _PLOT_THEMES["light"]
-    detector = _detector_geometry(g)
     # The detail belongs to the dedicated B-panel window, not the compact
     # four-view overview. Keep it in the otherwise unused upper-right margin.
     inset = ax.inset_axes([0.71, 0.63, 0.27, 0.31], zorder=30)
@@ -592,15 +586,11 @@ def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope |
     colors = (style["beam"], style["kalpha2"])
     extents = []
     for branch, color in zip(envelope.branches, colors):
-        polygon = branch.detector_polygon if detector is not None else branch.sample_plane_polygon
+        polygon = branch.sample_plane_polygon
         if len(polygon) < 3:
             continue
-        if detector is not None:
-            u = (polygon - detector.active_center) @ detector.tangent
-            v = (polygon - detector.active_center) @ np.array((0.0, 0.0, 1.0))
-        else:
-            u = polygon[:, 1]
-            v = polygon[:, 2]
+        u = polygon[:, 1]
+        v = polygon[:, 2]
         points = np.column_stack((u, v))
         extents.append(points)
         inset.add_patch(Polygon(
@@ -622,14 +612,11 @@ def _draw_beam_profile_inset(ax, g: InstrumentGeometry, envelope: BeamEnvelope |
     inset.set_ylim(low[1] - pad[1], high[1] + pad[1])
     inset.set_aspect("equal", adjustable="box")
     inset.tick_params(labelsize=5.0, length=2.0, pad=1.0, colors=style["muted"])
-    inset.set_xlabel("uD, мм" if detector is not None else "Y, мм",
-                      fontsize=5.4, labelpad=0.5, color=style["muted"])
-    inset.set_ylabel("vD, мм" if detector is not None else "Z, мм",
-                      fontsize=5.4, labelpad=0.5, color=style["muted"])
+    inset.set_xlabel("Y, мм", fontsize=5.4, labelpad=0.5, color=style["muted"])
+    inset.set_ylabel("Z, мм", fontsize=5.4, labelpad=0.5, color=style["muted"])
     inset.axvline(0.0, color=style["grid"], lw=0.45, ls=(0, (2, 2)), zorder=0)
     inset.axhline(0.0, color=style["grid"], lw=0.45, ls=(0, (2, 2)), zorder=0)
-    inset.set_title("Сечение на активной плоскости" if detector is not None
-                    else "Сечение в плоскости образца",
+    inset.set_title("Полное сечение на виртуальной плоскости образца (LAB X=0)",
                     fontsize=5.8, color=style["text"], pad=1.7)
     inset.grid(False)
 
@@ -647,16 +634,10 @@ def _draw_beam_envelope_3d(ax, envelope: BeamEnvelope | None, *, style=None) -> 
     style = style or _PLOT_THEMES["light"]
     colors = (style["beam"], style["kalpha2"])
     for branch, color in zip(envelope.branches, colors):
-        faces = [branch.exit_corners]
+        faces = list(beam_envelope_side_facets(branch))
+        faces.append(branch.exit_corners)
         if len(branch.sample_plane_polygon) >= 3:
             faces.append(branch.sample_plane_polygon)
-        if len(branch.sample_edge_rays) == 4:
-            for i in range(4):
-                j = (i + 1) % 4
-                faces.append(np.asarray((branch.exit_corners[i], branch.exit_corners[j],
-                                         branch.sample_edge_rays[j], branch.sample_edge_rays[i])))
-        if len(branch.detector_polygon) >= 3:
-            faces.append(branch.detector_polygon)
         if faces:
             collection = Poly3DCollection(
                 faces, facecolors=color, edgecolors=color,
@@ -664,14 +645,9 @@ def _draw_beam_envelope_3d(ax, envelope: BeamEnvelope | None, *, style=None) -> 
             )
             collection.set_zorder(1.0)
             ax.add_collection3d(collection)
-        if len(branch.sample_edge_rays) == 4:
-            for start, end in zip(branch.exit_corners, branch.sample_edge_rays):
-                line, = ax.plot((start[0], end[0]), (start[1], end[1]), (start[2], end[2]),
-                                color=color, lw=0.45, alpha=0.52, zorder=1.1)
         for polygon, linestyle, linewidth in (
             (branch.exit_corners, "-", 0.65),
             (branch.sample_plane_polygon, "-", 0.72),
-            (branch.detector_polygon, "--", 0.65),
         ):
             if len(polygon) >= 3:
                 closed = np.vstack((polygon, polygon[0]))
@@ -841,29 +817,9 @@ def _arm_line_2d(ax, g: InstrumentGeometry, view: str, *, style=None) -> None:
 def _draw_ring_3d(ax, g: InstrumentGeometry, *, style=None) -> None:
     style = style or _PLOT_THEMES["light"]
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from roc_mcs.diffraction_geometry.instrument_kinematics import ring_surface_polygons
 
-    q = nominal_points(g)
-    u, v = q["psi_axis_direction"], q["table_width_axis"]
-    centre = q["ring_center"]
-    theta = np.linspace(0.0, 2.0*math.pi, 72, endpoint=False)
-    outer, inner = g.ring_radius_mm, g.ring_radius_mm - g.ring_radial_width_mm
-    half_t = 0.5*g.ring_axial_thickness_mm
-    polygons = []
-    # Outer and inner cylindrical walls, plus the two annular end faces.
-    for radius, reverse in ((outer, False), (inner, True)):
-        for i in range(len(theta)):
-            a0, a1 = theta[i], theta[(i+1) % len(theta)]
-            def pt(a, axial):
-                return centre + axial*u + radius*(math.cos(a)*_Z + math.sin(a)*v)
-            poly = np.array([pt(a0,-half_t), pt(a1,-half_t), pt(a1,half_t), pt(a0,half_t)])
-            polygons.append(transform_points(poly, g))
-    for axial in (-half_t, half_t):
-        for i in range(len(theta)):
-            a0, a1 = theta[i], theta[(i+1) % len(theta)]
-            def pt(a, radius):
-                return centre + axial*u + radius*(math.cos(a)*_Z + math.sin(a)*v)
-            poly = np.array([pt(a0,inner), pt(a1,inner), pt(a1,outer), pt(a0,outer)])
-            polygons.append(transform_points(poly, g))
+    polygons = [transform_points(poly, g) for poly in ring_surface_polygons(g)]
     collection = Poly3DCollection(polygons, facecolors=style["ring_face"], edgecolors=style["ring_edge"],
                                   linewidths=0.16, alpha=0.63)
     ax.add_collection3d(collection)
@@ -1216,31 +1172,12 @@ def _draw_mechanical_solid_mesh_3d(
         for face in _prism_faces(prism):
             add_face(prism[list(face)], color, alpha, linewidth, edge)
 
-    # Receiving ring: each quadrilateral is a physical surface facet; opaque
-    # faces remove the false see-through appearance of the ring/table stack.
-    q = nominal_points(g)
-    ring_u, ring_v = q["psi_axis_direction"], q["table_width_axis"]
-    ring_center = q["ring_center"]
-    theta = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
-    outer = float(g.ring_radius_mm)
-    inner = outer - float(g.ring_radial_width_mm)
-    half_t = 0.5 * float(g.ring_axial_thickness_mm)
-    for radius in (outer, inner):
-        for index, angle in enumerate(theta):
-            next_angle = theta[(index + 1) % len(theta)]
-            def ring_point(a, axial):
-                return ring_center + axial * ring_u + radius * (math.cos(a) * _Z + math.sin(a) * ring_v)
-            face = np.asarray((ring_point(angle, -half_t), ring_point(next_angle, -half_t),
-                               ring_point(next_angle, half_t), ring_point(angle, half_t)))
-            add_face(transform_points(face, g), style["ring_face"], 1.0, 0.20, style["ring_edge"])
-    for axial in (-half_t, half_t):
-        for index, angle in enumerate(theta):
-            next_angle = theta[(index + 1) % len(theta)]
-            def annulus_point(a, radius):
-                return ring_center + axial * ring_u + radius * (math.cos(a) * _Z + math.sin(a) * ring_v)
-            face = np.asarray((annulus_point(angle, inner), annulus_point(next_angle, inner),
-                               annulus_point(next_angle, outer), annulus_point(angle, outer)))
-            add_face(transform_points(face, g), style["ring_face"], 1.0, 0.20, style["ring_edge"])
+    # Receiving ring uses the authoritative joint-origin local-frame mesh.
+    # The same facets are consumed by VTK, so physical surfaces and beam
+    # occlusion remain identical between renderers.
+    from roc_mcs.diffraction_geometry.instrument_kinematics import ring_surface_polygons
+    for ring_facet in ring_surface_polygons(g):
+        add_face(transform_points(ring_facet, g), style["ring_face"], 1.0, 0.20, style["ring_edge"])
 
     # Detector scale cylinder. Keep both end caps; the common collection
     # handles their mutual occlusion with the table instead of drawing order.

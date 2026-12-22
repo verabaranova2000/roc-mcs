@@ -63,14 +63,22 @@ def test_psi_motor_moves_sample_on_circle_but_keeps_psi_axis_fixed():
     rz = np.array(((math.cos(w), -math.sin(w), 0.0),
                    (math.sin(w), math.cos(w), 0.0),
                    (0.0, 0.0, 1.0)))
-    expected_delta = moved.ring_radius_mm * (rz @ (math.sin(p) * v + (1.0 - math.cos(p)) * np.array((0.0, 0.0, 1.0))))
+    sample_seat_radius = (
+        moved.support_platform_top_below_psi_axis_mm
+        - moved.table_thickness_mm
+        - moved.washer_lower_thickness_mm
+        - moved.washer_upper_thickness_mm
+    )
+    expected_delta = sample_seat_radius * (
+        rz @ (math.sin(p) * v + (1.0 - math.cos(p)) * np.array((0.0, 0.0, 1.0)))
+    )
     assert np.allclose(s1.sample_seat - s0.sample_seat, expected_delta, atol=2e-9)
 
     # Perpendicular distance from the sample seat to the psi-axis line is D3.
     rel = s1.sample_seat - s1.psi_axis_point
     axis = s1.psi_axis_direction
     perpendicular = rel - float(rel @ axis) * axis
-    assert np.linalg.norm(perpendicular) == pytest.approx(moved.ring_radius_mm, abs=2e-9)
+    assert np.linalg.norm(perpendicular) == pytest.approx(sample_seat_radius, abs=2e-9)
 
 
 def test_equal_numeric_beta_and_psi_do_not_make_equal_geometries():
