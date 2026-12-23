@@ -1,0 +1,578 @@
+from __future__ import annotations
+
+"""Standalone PyQt6/VTK workbench for the monochromator head and exit rays."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QAction
+from PyQt6.QtWidgets import (
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
+)
+
+from roc_mcs.monochromator_optics.model import (
+    MonochromatorOpticsConfig,
+    MonochromatorOpticsResult,
+    calculate_optics,
+    config_from_mapping,
+    config_to_mapping,
+)
+from roc_mcs.monochromator_optics.plotting import make_panel_figure
+
+
+ROOT = Path(__file__).resolve().parents[4]
+DEFAULT_CONFIG = ROOT / "config" / "monochromator_optics_nominal.json"
+
+
+class _PlotPanel(QWidget):
+    def __init__(self, key: str, parent=None):
+        super().__init__(parent)
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        from roc_mcs.gui.instrument_kinematics.tools_widget import InstrumentPlotToolsWidget
+
+        self.key = key
+        self.setObjectName(f"monochromatorOpticsPanel_{key}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        self.tools_widget = InstrumentPlotToolsWidget(
+            include_orientation=False, capture_enabled=False, parent=self,
+        )
+        layout.addWidget(self.tools_widget, 0)
+        self.figure = Figure(figsize=(7, 5), dpi=100, constrained_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout.addWidget(self.canvas, 1)
+        self.result: MonochromatorOpticsResult | None = None
+        self.tools_widget.reset_view_requested.connect(self.reset_view)
+
+    def set_result(self, result: MonochromatorOpticsResult):
+        new_figure = make_panel_figure(result, self.key)
+        old_figure = self.figure
+        self.canvas.figure = new_figure
+        new_figure.set_canvas(self.canvas)
+        self.figure = new_figure
+        self.result = result
+        self.canvas.draw_idle()
+        old_figure.clear()
+
+    def reset_view(self):
+        for ax in self.figure.axes:
+            ax.relim()
+            ax.autoscale_view()
+        self.canvas.draw_idle()
+
+
+class _TrackedVTKWidget:
+    """Factory namespace so QVTK import remains optional until the D panel."""
+
+    @staticmethod
+    def create(parent):
+        import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+        import vtkmodules.vtkInteractionStyle  # noqa: F401
+        import vtkmodules.qt as vtk_qt
+        vtk_qt.PyQtImpl = "PyQt6"
+        from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+        from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+        from roc_mcs.gui.monochromator_optics.vtk_scene import MonochromatorVTKScene
+
+        class TrackedQVTK(QVTKRenderWindowInteractor):
+            def __init__(self, widget_parent=None):
+                super().__init__(widget_parent)
+                self._roc_finalized = False
+                self._roc_resources_finalized = False
+
+            def paintEvent(self, event):  # noqa: N802
+                if self._roc_finalized or self._roc_resources_finalized:
+                    event.accept()
+                    return
+                super().paintEvent(event)
+
+            def resizeEvent(self, event):  # noqa: N802
+                if self._roc_finalized or self._roc_resources_finalized:
+                    event.accept()
+                    return
+                super().resizeEvent(event)
+
+            def TimerEvent(self):  # noqa: N802
+                if not self._roc_finalized and not self._roc_resources_finalized:
+                    super().TimerEvent()
+
+            def prepare_for_shutdown(self):
+                if self._roc_finalized:
+                    return
+                self._roc_finalized = True
+                try:
+                    timer = getattr(self, "_Timer", None)
+                    if timer is not None:
+                        timer.stop()
+                except RuntimeError:
+                    pass
+                try:
+                    self.setUpdatesEnabled(False)
+                except RuntimeError:
+                    pass
+
+            def finalize_vtk_resources(self):
+                if self._roc_resources_finalized:
+                    return
+                self._roc_resources_finalized = True
+                self.prepare_for_shutdown()
+                try:
+                    if self._Iren is not None:
+                        style = self._Iren.GetInteractorStyle()
+                        if style is not None:
+                            try:
+                                style.StopState()
+                                style.ReleaseFocus()
+                            except Exception:
+                                pass
+                        self._Iren.Disable()
+                        self._Iren.TerminateApp()
+                except Exception:
+                    pass
+                try:
+                    render_window = self.GetRenderWindow()
+                    if render_window is not None:
+                        render_window.Finalize()
+                except Exception:
+                    pass
+
+            def closeEvent(self, event):  # noqa: N802
+                # The MDI subwindow hides this reusable canvas; the owning main
+                # window performs the one and only native VTK teardown.
+                event.accept()
+
+        canvas = TrackedQVTK(parent)
+        canvas.setObjectName("monochromatorOpticsVTKCanvas")
+        canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        canvas.setMouseTracking(True)
+        canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        canvas.GetRenderWindow().SetAlphaBitPlanes(1)
+        canvas.GetRenderWindow().SetMultiSamples(0)
+        canvas.Initialize()
+        interactor = canvas._Iren
+        interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
+        scene = MonochromatorVTKScene(canvas.GetRenderWindow(), interactor)
+        return canvas, scene
+
+
+class _VTKPanel(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from roc_mcs.gui.instrument_kinematics.tools_widget import InstrumentPlotToolsWidget
+
+        self.setObjectName("monochromatorOpticsPanel_d")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        self.tools_widget = InstrumentPlotToolsWidget(
+            include_orientation=True, capture_enabled=False, parent=self,
+        )
+        layout.addWidget(self.tools_widget, 0)
+        self.canvas = None
+        self.scene = None
+        self.vtk_error = None
+        try:
+            self.canvas, self.scene = _TrackedVTKWidget.create(self)
+            layout.addWidget(self.canvas, 1)
+            self.tools_widget.reset_view_requested.connect(self.scene.fit_view)
+            self.tools_widget.camera_axis_direction_requested.connect(self.scene.set_camera_axis)
+            self.tools_widget.perspective_view_requested.connect(self.scene.set_isometric_view)
+            self.tools_widget.beam_appearance_changed.connect(self.scene.set_beam_appearance)
+            appearance = self.tools_widget.beam_appearance
+            # The shared toolbar was designed for volumetric beams (low opacity).
+            # A central-ray scene uses visible line trajectories, so initialise
+            # those controls with line-appropriate opacity while retaining the
+            # same validated colour/visibility editor.
+            appearance.update({
+                "kalpha1_color": "#D1495B", "kalpha2_color": "#277DA1",
+                "kalpha1_opacity": 0.95, "kalpha2_opacity": 0.95,
+            })
+            self.tools_widget.set_beam_appearance(appearance, emit=False)
+            self.scene.set_beam_appearance(appearance)
+            self.tools_widget.set_scene_available(True)
+        except Exception as exc:
+            self.vtk_error = exc
+            fallback = QLabel(
+                "3D-сцена недоступна в этом Python-окружении.\n"
+                "Проверьте установку совместимых VTK и PyQt6.\n\n"
+                f"{type(exc).__name__}: {exc}", self,
+            )
+            fallback.setWordWrap(True)
+            fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fallback.setObjectName("monochromatorVTKUnavailable")
+            layout.addWidget(fallback, 1)
+            self.tools_widget.set_scene_available(False)
+        self.result: MonochromatorOpticsResult | None = None
+
+    def set_result(self, result):
+        self.result = result
+        if self.scene is not None:
+            self.scene.set_result(result)
+
+    def shutdown(self):
+        self.tools_widget.prepare_for_shutdown()
+        if self.scene is not None:
+            self.scene.close()
+        if self.canvas is not None:
+            self.canvas.finalize_vtk_resources()
+
+
+class MonochromatorOpticsWindow(QMainWindow):
+    def __init__(self, initial_config: MonochromatorOpticsConfig | None = None, parent=None):
+        super().__init__(parent)
+        from roc_mcs.gui.instrument_kinematics.workspace import InstrumentMdiArea
+
+        self.setWindowTitle("ROC-MCS · Монохроматор, щель и выходной коллиматор")
+        self.setMinimumSize(1180, 760)
+        self._config = initial_config or MonochromatorOpticsConfig()
+        self._result: MonochromatorOpticsResult | None = None
+        self._mdi = InstrumentMdiArea(self, settings_scope="monochromator_optics")
+        self._panels: dict[str, QWidget] = {}
+        self._fields: dict[str, Any] = {}
+        self._shutdown_done = False
+
+        central = QWidget(self)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
+        root.addWidget(self._build_toolbar(), 0)
+        splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_parameter_sidebar())
+        splitter.addWidget(self._mdi)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([365, 1080])
+        root.addWidget(splitter, 1)
+        self.setCentralWidget(central)
+        self._build_mdi_panels()
+        self._set_controls(self._config)
+        self._recalculate(show_message=False)
+        self._install_menu()
+
+    def _build_toolbar(self):
+        bar = QWidget(self)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(5)
+        for key, title in (("a", "A"), ("b", "B"), ("c", "C"), ("d", "3D")):
+            button = QToolButton(bar)
+            button.setText(title)
+            button.setCheckable(True)
+            button.setChecked(True)
+            button.setToolTip(f"Показать или скрыть окно {title}")
+            button.toggled.connect(lambda visible, panel_key=key: self._mdi.show_panel(panel_key, visible))
+            row.addWidget(button)
+        row.addSpacing(8)
+        row.addWidget(QLabel("Компоновка:", bar))
+        self.layout_combo = QComboBox(bar)
+        self.layout_combo.addItem("Сетка 2×2", "grid")
+        self.layout_combo.addItem("В ряд", "row")
+        self.layout_combo.addItem("В столбец", "column")
+        self.layout_combo.addItem("Фокус 3D", "focus_3d")
+        self.layout_combo.addItem("Фокус A", "focus_a")
+        self.layout_combo.currentIndexChanged.connect(self._layout_changed)
+        self.layout_combo.setMinimumWidth(130)
+        row.addWidget(self.layout_combo)
+        arrange = QPushButton("Выровнять", bar)
+        arrange.clicked.connect(self._mdi.arrange)
+        row.addWidget(arrange)
+        maximize = QPushButton("Макс. окно", bar)
+        maximize.clicked.connect(self._mdi.maximize_active)
+        row.addWidget(maximize)
+        restore = QPushButton("Восстановить", bar)
+        restore.clicked.connect(self._mdi.restore_active)
+        row.addWidget(restore)
+        row.addStretch(1)
+        self.status_label = QLabel("Геометрическая модель · центральные лучи", bar)
+        row.addWidget(self.status_label)
+        return bar
+
+    def _build_parameter_sidebar(self):
+        from PyQt6.QtWidgets import QScrollArea
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(325)
+        scroll.setMaximumWidth(440)
+        body = QWidget(scroll)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(4, 4, 8, 4)
+        layout.setSpacing(8)
+        header = QLabel("ПАРАМЕТРЫ ОПТИЧЕСКОЙ СИСТЕМЫ", body)
+        header.setStyleSheet("font-weight:700; font-size:12px;")
+        layout.addWidget(header)
+
+        self._add_group(layout, "Кристалл и геометрия Брэгга", (
+            ("hkl", "Рефлекс Si (hkl)", "text", "440", None),
+            ("asymmetry_deg", "Асимметрия α", "float", 20.713270835304993, "°"),
+            ("roll_deg", "Roll ρ", "float", 90.0, "°"),
+            ("source_to_crystal_mm", "Источник → кристалл", "float", 80.0, "мм"),
+            ("crystal_to_reference_mm", "Кристалл → опорная плоскость", "float", 250.0, "мм"),
+            ("crystal_length_mm", "Длина кристалла", "float", 36.0, "мм"),
+            ("crystal_thickness_mm", "Толщина кристалла", "float", 3.0, "мм"),
+            ("crystal_width_mm", "Ширина кристалла", "float", 20.0, "мм"),
+            ("wavelength_source", "Таблица λ Mo Kα", "choice",
+             "oxford_xcalibur", (("Oxford Xcalibur", "oxford_xcalibur"), ("xraylib", "xraylib"))),
+            ("cell_source", "Параметр решётки Si", "choice",
+             "nist_codata_2018", (("NIST CODATA 2018", "nist_codata_2018"), ("xraylib database", "xraylib_database"))),
+        ))
+        self._add_group(layout, "Источник рентгеновского излучения", (
+            ("takeoff_angle_deg", "Угол выхода φ", "float", 3.0, "°"),
+        ))
+        self._add_group(layout, "Корпус и выходной коллиматор · чертёж", (
+            ("housing_outer_diameter_mm", "Наружный Ø корпуса*", "float", 103.0, "мм"),
+            ("housing_height_mm", "Габарит по высоте*", "float", 71.5, "мм"),
+            ("housing_cover_width_mm", "Ширина крышки*", "float", 62.0, "мм"),
+            ("collimator_start_x_mm", "Начало трубки X · допущение", "float", 51.5, "мм"),
+            ("collimator_length_mm", "Длина трубки · допущение", "float", 180.0, "мм"),
+            ("collimator_bore_diameter_mm", "Проходное отверстие Ø", "float", 18.0, "мм"),
+            ("collimator_outer_diameter_mm", "Наружный Ø трубки", "float", 24.0, "мм"),
+        ))
+        self._add_group(layout, "Экран / эффективная щель · допущение", (
+            ("slit_position_x_mm", "Положение щели X", "float", 30.0, "мм"),
+            ("slit_opening_y_mm", "Ширина щели по Y", "float", 0.5, "мм"),
+            ("slit_opening_z_mm", "Высота щели по Z", "float", 0.5, "мм"),
+            ("slit_center_y_mm", "Центр щели Y", "float", 0.0, "мм"),
+            ("slit_center_z_mm", "Центр щели Z", "float", 0.0, "мм"),
+        ))
+        self._add_group(layout, "Привязка оптики к корпусу · допущение", (
+            ("crystal_offset_x_mm", "Смещение оптики X относительно корпуса", "float", 0.0, "мм"),
+            ("crystal_offset_y_mm", "Смещение оптики Y относительно корпуса", "float", 0.0, "мм"),
+            ("crystal_offset_z_mm", "Смещение оптики Z относительно корпуса", "float", 0.0, "мм"),
+        ))
+        note = QLabel(
+            "* Размеры со звёздочкой — справочные на сборочном чертеже.\n"
+            "Положение кристалла и геометрия отверстия экрана в этом чертеже не заданы. "
+            "Начало трубки X=51,5 мм и её длина 180 мм — временные параметры, не снятые с чертежа; "
+            "на сборочном чертеже указаны Ø24* и Ø18*, но не полная продольная размерная цепь. "
+            "Эти поля нужно заменить "
+            "по чертежам деталей АБШВ.301524.001, АБШВ.305126.006 и ТРС03.04.000.", body,
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#73551a; background:#fff6dd; padding:7px; border-radius:4px;")
+        layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        self.calculate_button = QPushButton("Пересчитать", body)
+        self.calculate_button.setDefault(True)
+        self.calculate_button.clicked.connect(lambda _checked=False: self._recalculate())
+        buttons.addWidget(self.calculate_button)
+        self.defaults_button = QPushButton("Сброс", body)
+        self.defaults_button.clicked.connect(self._reset_controls)
+        buttons.addWidget(self.defaults_button)
+        layout.addLayout(buttons)
+        self.save_button = QPushButton("Сохранить параметры…", body)
+        self.save_button.clicked.connect(self._save_config_dialog)
+        layout.addWidget(self.save_button)
+        self.load_button = QPushButton("Загрузить параметры…", body)
+        self.load_button.clicked.connect(self._load_config_dialog)
+        layout.addWidget(self.load_button)
+
+        summary_group = QGroupBox("Результаты текущего расчёта", body)
+        summary_layout = QVBoxLayout(summary_group)
+        self.summary_label = QLabel("Расчёт ещё не выполнен.", summary_group)
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        summary_layout.addWidget(self.summary_label)
+        layout.addWidget(summary_group)
+        layout.addStretch(1)
+        scroll.setWidget(body)
+        return scroll
+
+    def _add_group(self, parent_layout, title, rows):
+        group = QGroupBox(title, self)
+        form = QFormLayout(group)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(4)
+        for name, label, kind, default, unit in rows:
+            if kind == "text":
+                widget = QLineEdit(str(default), group)
+            elif kind == "choice":
+                widget = QComboBox(group)
+                for display, value in unit:
+                    widget.addItem(display, value)
+                widget.setCurrentIndex(max(0, widget.findData(default)))
+            else:
+                widget = QDoubleSpinBox(group)
+                widget.setDecimals(6 if unit == "°" else 4)
+                widget.setRange(-10000.0, 10000.0)
+                widget.setSingleStep(0.1 if unit == "°" else 0.5)
+                widget.setValue(float(default))
+                widget.setKeyboardTracking(False)
+                if unit:
+                    widget.setSuffix(f" {unit}")
+            widget.setObjectName(f"monoOptics_{name}")
+            self._fields[name] = widget
+            form.addRow(label, widget)
+        parent_layout.addWidget(group)
+
+    def _build_mdi_panels(self):
+        specs = (
+            ("a", "A · ВИД СБОКУ · X–Z", _PlotPanel("a", self._mdi)),
+            ("b", "B · СЕЧЕНИЕ ЩЕЛИ · Y–Z", _PlotPanel("b", self._mdi)),
+            ("c", "C · ВИД СВЕРХУ · X–Y", _PlotPanel("c", self._mdi)),
+            ("d", "D · 3D · МОДЕЛЬ УЗЛА И ЛУЧЕЙ", _VTKPanel(self._mdi)),
+        )
+        for key, title, panel in specs:
+            self._panels[key] = panel
+            self._mdi.add_panel(key, panel, title=title, initial_visible=True)
+
+    def _install_menu(self):
+        file_menu = self.menuBar().addMenu("Файл")
+        for title, callback in (
+            ("Открыть конфигурацию…", self._load_config_dialog),
+            ("Сохранить конфигурацию…", self._save_config_dialog),
+            ("Пересчитать", self._recalculate),
+        ):
+            action = QAction(title, self)
+            action.triggered.connect(lambda _checked=False, cb=callback: cb())
+            file_menu.addAction(action)
+        file_menu.addSeparator()
+        quit_action = QAction("Выход", self)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+    def _layout_changed(self, index: int):
+        choice = self.layout_combo.itemData(index)
+        if choice:
+            self._mdi.set_layout_choice(str(choice))
+            self._mdi.arrange()
+
+    def _read_controls(self) -> MonochromatorOpticsConfig:
+        values = config_to_mapping(self._config)
+        for name, widget in self._fields.items():
+            if isinstance(widget, QLineEdit):
+                values[name] = widget.text().strip()
+            elif isinstance(widget, QComboBox):
+                values[name] = widget.currentData()
+            else:
+                values[name] = float(widget.value())
+        return config_from_mapping(values)
+
+    def _set_controls(self, config: MonochromatorOpticsConfig):
+        mapping = config_to_mapping(config)
+        for name, widget in self._fields.items():
+            value = mapping[name]
+            if isinstance(widget, QLineEdit):
+                widget.setText(str(value))
+            elif isinstance(widget, QComboBox):
+                index = widget.findData(value)
+                if index < 0:
+                    raise ValueError(f"Неизвестный вариант для {name}: {value!r}")
+                widget.setCurrentIndex(index)
+            else:
+                widget.setValue(float(value))
+        self._config = config
+
+    def _reset_controls(self):
+        self._set_controls(MonochromatorOpticsConfig())
+        self._recalculate()
+
+    def _recalculate(self, *, show_message: bool = True):
+        try:
+            config = self._read_controls()
+            result = calculate_optics(config)
+        except Exception as exc:
+            self.status_label.setText(f"Ошибка расчёта: {type(exc).__name__}")
+            self.summary_label.setText(
+                f"Расчёт недоступен. Проверьте параметры и зависимости.\n"
+                f"{type(exc).__name__}: {exc}"
+            )
+            if show_message:
+                QMessageBox.critical(self, "Не удалось рассчитать оптику",
+                                     f"{type(exc).__name__}: {exc}")
+            return False
+        self._config = config
+        self._result = result
+        for key in ("a", "b", "c"):
+            self._panels[key].set_result(result)
+        self._panels["d"].set_result(result)
+        self._update_summary(result)
+        self.status_label.setText("Расчёт выполнен · центральные лучи Mo Kα₁/Kα₂")
+        return True
+
+    def _update_summary(self, result: MonochromatorOpticsResult):
+        t = result.bragg_trace
+        lines = [
+            result.source_description,
+            f"Si({t.hkl[0]} {t.hkl[1]} {t.hkl[2]}) · d = {t.d_spacing_angstrom:.9f} Å",
+            f"θБ(Kα₁) = {t.theta_kalpha1_deg:.8f}°; θБ(Kα₂) = {t.theta_kalpha2_deg:.8f}°",
+            f"b(Kα₁) = {t.asymmetry_factor_magnitude:.7f}; roll = {t.roll_deg:.4f}°",
+            f"Δугла Kα₂−Kα₁ = {result.angular_separation_arcsec:.3f}″",
+            f"ΔY, ΔZ на опорной плоскости = {result.sample_plane_separation_mm[1]:.5f}; "
+            f"{result.sample_plane_separation_mm[2]:.5f} мм",
+            f"Фокус (проекция) = {result.focal_spot_short_mm:.4f} × {result.focal_spot_long_mm:.3f} мм",
+            "",
+        ]
+        for ray in result.rays:
+            lines.append(
+                f"{ray.name}: смещение на щели (Y,Z)=({ray.slit_y_offset_mm:.4f}; "
+                f"{ray.slit_z_offset_mm:.4f}) мм; зазор в трубе={ray.tube_clearance_mm:.4f} мм; "
+                f"щель={'да' if ray.passes_slit else 'НЕТ'}, "
+                f"трубка={'да' if ray.passes_collimator else 'НЕТ'}"
+            )
+        lines.extend(("", "Модель: центральные геометрические лучи. Не рассчитаны Darwin/rocking curve, "
+                      "отражательная способность, спектральная интенсивность и аберрации конечного фокуса."))
+        self.summary_label.setText("\n".join(lines))
+
+    def _save_config_dialog(self):
+        if not self._recalculate(show_message=False):
+            QMessageBox.warning(self, "Параметры не сохранены", "Сначала исправьте параметры и выполните расчёт.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить конфигурацию монохроматора", str(DEFAULT_CONFIG), "JSON (*.json)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(config_to_mapping(self._config), ensure_ascii=False,
+                                             indent=2) + "\n", encoding="utf-8")
+            self.status_label.setText(f"Параметры сохранены: {Path(path).name}")
+        except OSError as exc:
+            QMessageBox.critical(self, "Ошибка сохранения", str(exc))
+
+    def _load_config_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Загрузить конфигурацию монохроматора", str(DEFAULT_CONFIG), "JSON (*.json)",
+        )
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            config = config_from_mapping(raw)
+            self._set_controls(config)
+            self._recalculate()
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка конфигурации", f"{type(exc).__name__}: {exc}")
+
+    def load_config_path(self, path: Path):
+        raw = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
+        config = config_from_mapping(raw)
+        self._set_controls(config)
+
+    def closeEvent(self, event):  # noqa: N802
+        if not self._shutdown_done:
+            self._shutdown_done = True
+            for panel in self._panels.values():
+                if isinstance(panel, _VTKPanel):
+                    panel.shutdown()
+                elif hasattr(panel, "tools_widget"):
+                    panel.tools_widget.prepare_for_shutdown()
+        event.accept()
+
+
+def run_window(config: MonochromatorOpticsConfig | None = None) -> int:
+    app = QApplication.instance() or QApplication([])
+    window = MonochromatorOpticsWindow(initial_config=config)
+    window.show()
+    return app.exec()

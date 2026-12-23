@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+"""Pure configuration and aperture-aware post-monochromator ray model.
+
+Coordinate convention:
+    +X: output-beam propagation; this is LEFT on drawing 2_1_33.
+    +Y: transverse direction in the monochromator roll plane.
+    +Z: vertical direction in the unrolled diffraction plane.
+
+The actual Bragg vectors, crystal pose, K-alpha source point and central rays
+are delegated to ``silicon_monochromator.trace_silicon_bragg_monochromator``.
+This module only places the drawing envelope and performs ray/plane/aperture
+intersections in that same LAB frame.
+"""
+
+from dataclasses import asdict, dataclass
+import math
+from typing import Any, Mapping
+
+import numpy as np
+
+from roc_mcs.diffraction_geometry.silicon_monochromator import (
+    parse_silicon_hkl,
+    trace_silicon_bragg_monochromator,
+)
+from roc_mcs.diffraction_geometry.xray_tube_source import (
+    effective_focal_spot_dimensions_mm,
+    tube_profile_summary,
+)
+
+_EPS = 1.0e-12
+
+
+@dataclass(frozen=True)
+class MonochromatorOpticsConfig:
+    """Editable optical and drawing-envelope parameters, all lengths in mm."""
+
+    # Optical parameters inherited from config/instrument_kinematics_nominal.json.
+    hkl: str = "440"
+    asymmetry_deg: float = 20.713270835304993
+    roll_deg: float = 90.0
+    source_to_crystal_mm: float = 80.0
+    crystal_to_reference_mm: float = 250.0
+    crystal_length_mm: float = 36.0
+    crystal_thickness_mm: float = 3.0
+    crystal_width_mm: float = 20.0
+    wavelength_source: str = "oxford_xcalibur"
+    cell_source: str = "nist_codata_2018"
+
+    # Source preset from the existing ROC-MCS xray_tube_source module.
+    takeoff_angle_deg: float = 3.0
+
+    # Drawing 2_1_33: starred values are reference dimensions ("для справок").
+    housing_outer_diameter_mm: float = 103.0
+    housing_height_mm: float = 71.5
+    housing_cover_width_mm: float = 62.0
+    collimator_start_x_mm: float = 51.5
+    collimator_length_mm: float = 180.0
+    collimator_bore_diameter_mm: float = 18.0
+    collimator_outer_diameter_mm: float = 24.0
+
+    # Collimator diameters are on the assembly drawing; its axial length is not.
+    # The editable length is a visual placeholder until ТРС03.04.000 detail arrives.
+
+    # Assembly drawing identifies an "Экран", but does not dimension a slit.
+    # The opening and its location are therefore explicit editable assumptions.
+    slit_position_x_mm: float = 30.0
+    slit_opening_y_mm: float = 0.50
+    slit_opening_z_mm: float = 0.50
+    slit_center_y_mm: float = 0.0
+    slit_center_z_mm: float = 0.0
+
+    # Position of the optical subsystem (crystal/source) relative to the mechanical
+    # housing axis. The housing, slit and collimator remain fixed at the drawing datum.
+    crystal_offset_x_mm: float = 0.0
+    crystal_offset_y_mm: float = 0.0
+    crystal_offset_z_mm: float = 0.0
+
+    def __post_init__(self) -> None:
+        hkl = parse_silicon_hkl(self.hkl)
+        object.__setattr__(self, "hkl", "".join(str(v) for v in hkl))
+
+        numeric_fields = (
+            "asymmetry_deg", "roll_deg", "source_to_crystal_mm",
+            "crystal_to_reference_mm", "crystal_length_mm", "crystal_thickness_mm",
+            "crystal_width_mm", "takeoff_angle_deg", "housing_outer_diameter_mm",
+            "housing_height_mm", "housing_cover_width_mm", "collimator_start_x_mm",
+            "collimator_length_mm",
+            "collimator_bore_diameter_mm", "collimator_outer_diameter_mm",
+            "slit_position_x_mm", "slit_opening_y_mm", "slit_opening_z_mm",
+            "slit_center_y_mm", "slit_center_z_mm", "crystal_offset_x_mm",
+            "crystal_offset_y_mm", "crystal_offset_z_mm",
+        )
+        for name in numeric_fields:
+            value = getattr(self, name)
+            if isinstance(value, bool):
+                raise ValueError(f"{name} не может быть логическим значением")
+            try:
+                converted = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} должен быть числом") from exc
+            if not math.isfinite(converted):
+                raise ValueError(f"{name} должен быть конечным числом")
+            object.__setattr__(self, name, converted)
+
+        positive = {
+            "source_to_crystal_mm": self.source_to_crystal_mm,
+            "crystal_to_reference_mm": self.crystal_to_reference_mm,
+            "crystal_length_mm": self.crystal_length_mm,
+            "crystal_thickness_mm": self.crystal_thickness_mm,
+            "crystal_width_mm": self.crystal_width_mm,
+            "takeoff_angle_deg": self.takeoff_angle_deg,
+            "housing_outer_diameter_mm": self.housing_outer_diameter_mm,
+            "housing_height_mm": self.housing_height_mm,
+            "housing_cover_width_mm": self.housing_cover_width_mm,
+            "collimator_start_x_mm": self.collimator_start_x_mm,
+            "collimator_length_mm": self.collimator_length_mm,
+            "collimator_bore_diameter_mm": self.collimator_bore_diameter_mm,
+            "collimator_outer_diameter_mm": self.collimator_outer_diameter_mm,
+            "slit_position_x_mm": self.slit_position_x_mm,
+            "slit_opening_y_mm": self.slit_opening_y_mm,
+            "slit_opening_z_mm": self.slit_opening_z_mm,
+        }
+        for name, value in positive.items():
+            v = float(value)
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"{name} должен быть положительным конечным числом")
+        finite = {
+            "asymmetry_deg": self.asymmetry_deg,
+            "roll_deg": self.roll_deg,
+            "slit_center_y_mm": self.slit_center_y_mm,
+            "slit_center_z_mm": self.slit_center_z_mm,
+            "crystal_offset_x_mm": self.crystal_offset_x_mm,
+            "crystal_offset_y_mm": self.crystal_offset_y_mm,
+            "crystal_offset_z_mm": self.crystal_offset_z_mm,
+        }
+        for name, value in finite.items():
+            if not math.isfinite(float(value)):
+                raise ValueError(f"{name} должен быть конечным числом")
+        if self.collimator_outer_diameter_mm <= self.collimator_bore_diameter_mm:
+            raise ValueError("Наружный диаметр коллиматора должен быть больше диаметра отверстия")
+        tube_start = self.collimator_start_x_mm
+        tube_end = tube_start + self.collimator_length_mm
+        if not (0.0 < self.slit_position_x_mm <= tube_end):
+            raise ValueError("Положение щели должно лежать по ходу луча между началом координат и выходом")
+        if not 0.0 < self.takeoff_angle_deg < 90.0:
+            raise ValueError("Угол выхода трубки должен лежать между 0° и 90°")
+        if self.wavelength_source not in {"oxford_xcalibur", "xraylib"}:
+            raise ValueError("Источник длин волн должен быть oxford_xcalibur или xraylib")
+        if self.cell_source not in {"nist_codata_2018", "xraylib_database"}:
+            raise ValueError("Источник параметра решётки должен быть nist_codata_2018 или xraylib_database")
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, Any]) -> "MonochromatorOpticsConfig":
+        if not isinstance(values, Mapping):
+            raise TypeError("Конфигурация должна быть отображением ключ → значение")
+        allowed = set(cls.__dataclass_fields__)
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError("Неизвестные параметры конфигурации: " + ", ".join(sorted(map(str, unknown))))
+        selected = {key: values[key] for key in allowed if key in values}
+        return cls(**selected)
+
+
+@dataclass(frozen=True)
+class OpticalRay:
+    """A characteristic-line central ray and its stop/acceptance diagnostics."""
+
+    name: str
+    wavelength_angstrom: float
+    energy_kev: float
+    source_point: np.ndarray
+    crystal_point: np.ndarray
+    direction: np.ndarray
+    slit_point: np.ndarray
+    reference_point: np.ndarray
+    slit_y_offset_mm: float
+    slit_z_offset_mm: float
+    tube_clearance_mm: float
+    passes_slit: bool
+    passes_collimator: bool
+
+    @property
+    def passes_system(self) -> bool:
+        return self.passes_slit and self.passes_collimator
+
+
+@dataclass(frozen=True)
+class MonochromatorOpticsResult:
+    """Complete immutable output of one central-ray calculation."""
+
+    config: MonochromatorOpticsConfig
+    bragg_trace: Any
+    rays: tuple[OpticalRay, ...]
+    focal_spot_short_mm: float
+    focal_spot_long_mm: float
+    source_description: str
+    slit_is_drawing_defined: bool = False
+    crystal_datum_is_drawing_defined: bool = False
+    collimator_start_is_drawing_defined: bool = False
+    collimator_length_is_drawing_defined: bool = False
+    collimator_diameters_are_drawing_defined: bool = True
+
+    @property
+    def angular_separation_arcsec(self) -> float:
+        return float(self.bragg_trace.exit_separation_arcsec)
+
+    @property
+    def sample_plane_separation_mm(self) -> tuple[float, float, float]:
+        value = np.asarray(self.bragg_trace.sample_plane_separation_mm, dtype=float)
+        return tuple(float(x) for x in value)
+
+
+def _intersect_x_plane(origin: np.ndarray, direction: np.ndarray, x_mm: float) -> np.ndarray:
+    dx = float(direction[0])
+    if abs(dx) <= _EPS:
+        raise ValueError("Выходящий луч параллелен плоскости щели X=const")
+    t = (float(x_mm) - float(origin[0])) / dx
+    if t < -_EPS:
+        raise ValueError("Плоскость щели расположена позади точки отражения")
+    return np.asarray(origin, dtype=float) + max(0.0, t) * np.asarray(direction, dtype=float)
+
+
+def _tube_clearance(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    config: MonochromatorOpticsConfig,
+) -> float:
+    """Minimum radial clearance at both ends of a straight cylindrical bore.
+
+    For a straight ray and a circular cross-section centred on the X axis,
+    radial distance is a convex function of X, so its maximum on a finite
+    segment occurs at an endpoint. Checking both ends is therefore sufficient.
+    """
+    radius = config.collimator_bore_diameter_mm / 2.0
+    tube_start_x = config.collimator_start_x_mm
+    tube_end_x = tube_start_x + config.collimator_length_mm
+    origin_x = float(origin[0])
+    if float(direction[0]) <= _EPS:
+        raise ValueError("Выходящий луч должен иметь положительную компоненту X")
+    if origin_x >= tube_end_x - _EPS:
+        raise ValueError(
+            "Точка отражения находится за выходным торцом коллиматора; "
+            "проверьте смещение кристалла относительно корпуса"
+        )
+    # If the reflection point is already inside the cylindrical envelope, the
+    # physically relevant segment begins there rather than behind the ray.
+    segment_start_x = max(tube_start_x, origin_x)
+    p_start = _intersect_x_plane(origin, direction, segment_start_x)
+    p_end = _intersect_x_plane(origin, direction, tube_end_x)
+    r_start = math.hypot(float(p_start[1]), float(p_start[2]))
+    r_end = math.hypot(float(p_end[1]), float(p_end[2]))
+    return radius - max(r_start, r_end)
+
+
+def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsResult:
+    """Calculate Mo Kα₁/Kα₂ central rays and their transmission through the slit.
+
+    The outgoing Kα₁ line is defined as +X. ``crystal_to_reference_mm`` sets
+    the downstream reference plane used by the existing ray tracer; by choosing
+    the reference point at (L,0,0), the first reflection point is the optical
+    origin (0,0,0). The drawing housing and collimator are then placed around
+    this optical origin. Their alignment is an explicit first-stage datum,
+    not a verified crystal-to-housing location.
+    """
+    if not isinstance(config, MonochromatorOpticsConfig):
+        raise TypeError("calculate_optics ожидает MonochromatorOpticsConfig")
+
+    reference = np.array((config.crystal_to_reference_mm, 0.0, 0.0), dtype=float)
+    trace = trace_silicon_bragg_monochromator(
+        beam_point=reference,
+        hkl=config.hkl,
+        asymmetry_deg=config.asymmetry_deg,
+        roll_deg=config.roll_deg,
+        source_to_crystal_mm=config.source_to_crystal_mm,
+        crystal_to_sample_mm=config.crystal_to_reference_mm,
+        crystal_length_mm=config.crystal_length_mm,
+        crystal_thickness_mm=config.crystal_thickness_mm,
+        crystal_width_mm=config.crystal_width_mm,
+        wavelength_source=config.wavelength_source,
+        cell_source=config.cell_source,
+    )
+
+    source_shift = np.array((
+        config.crystal_offset_x_mm,
+        config.crystal_offset_y_mm,
+        config.crystal_offset_z_mm,
+    ), dtype=float)
+    # The optical subsystem is offset relative to the housing. The aperture and
+    # collimator stay fixed in the mechanical housing frame and are tested against
+    # the translated optical rays.
+    slit_x = config.slit_position_x_mm
+    slit_centre_y = config.slit_center_y_mm
+    slit_centre_z = config.slit_center_z_mm
+
+    spot_short, spot_long = effective_focal_spot_dimensions_mm(config.takeoff_angle_deg)
+    rays: list[OpticalRay] = []
+    definitions = (
+        ("Kα₁", trace.wavelength_kalpha1_angstrom, trace.energy_kalpha1_kev,
+         trace.source_point, trace.reflection_point_kalpha1, trace.exit_direction_kalpha1,
+         trace.exit_endpoint_kalpha1),
+        ("Kα₂", trace.wavelength_kalpha2_angstrom, trace.energy_kalpha2_kev,
+         trace.source_point, trace.reflection_point_kalpha2, trace.exit_direction_kalpha2,
+         trace.exit_endpoint_kalpha2),
+    )
+    for name, wavelength, energy, source, crystal_point, direction, reference_point in definitions:
+        p_source = np.asarray(source, dtype=float) + source_shift
+        p_crystal = np.asarray(crystal_point, dtype=float) + source_shift
+        d = np.asarray(direction, dtype=float)
+        p_slit = _intersect_x_plane(p_crystal, d, slit_x)
+        y_offset = float(p_slit[1] - slit_centre_y)
+        z_offset = float(p_slit[2] - slit_centre_z)
+        passes_slit = (
+            abs(y_offset) <= config.slit_opening_y_mm / 2.0 + _EPS
+            and abs(z_offset) <= config.slit_opening_z_mm / 2.0 + _EPS
+        )
+        clearance = _tube_clearance(p_crystal, d, config)
+        p_ref = np.asarray(reference_point, dtype=float) + source_shift
+        rays.append(OpticalRay(
+            name=name,
+            wavelength_angstrom=float(wavelength),
+            energy_kev=float(energy),
+            source_point=p_source,
+            crystal_point=p_crystal,
+            direction=d.copy(),
+            slit_point=p_slit,
+            reference_point=p_ref,
+            slit_y_offset_mm=y_offset,
+            slit_z_offset_mm=z_offset,
+            tube_clearance_mm=float(clearance),
+            passes_slit=bool(passes_slit),
+            passes_collimator=bool(clearance >= -_EPS),
+        ))
+
+    return MonochromatorOpticsResult(
+        config=config,
+        bragg_trace=trace,
+        rays=tuple(rays),
+        focal_spot_short_mm=float(spot_short),
+        focal_spot_long_mm=float(spot_long),
+        source_description=tube_profile_summary(),
+        slit_is_drawing_defined=False,
+        crystal_datum_is_drawing_defined=False,
+        collimator_start_is_drawing_defined=False,
+        collimator_length_is_drawing_defined=False,
+        collimator_diameters_are_drawing_defined=True,
+    )
+
+
+def config_from_mapping(values: Mapping[str, Any]) -> MonochromatorOpticsConfig:
+    return MonochromatorOpticsConfig.from_mapping(values)
+
+
+def config_to_mapping(config: MonochromatorOpticsConfig) -> dict[str, Any]:
+    if not isinstance(config, MonochromatorOpticsConfig):
+        raise TypeError("config_to_mapping ожидает MonochromatorOpticsConfig")
+    return asdict(config)
