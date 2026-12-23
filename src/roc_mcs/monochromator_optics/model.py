@@ -36,9 +36,12 @@ _EPS = 1.0e-12
 class MonochromatorOpticsConfig:
     """Editable optical and drawing-envelope parameters, all lengths in mm."""
 
-    # Optical parameters inherited from config/instrument_kinematics_nominal.json.
+    # HKL and |α| are inherited from the project nominal setup.  The signed
+    # alpha branch is selected against the supplied direct-beam frame for the
+    # current 80 mm source-to-crystal datum; the legacy project config is not
+    # edited by this standalone model.
     hkl: str = "440"
-    asymmetry_deg: float = 20.713270835304993
+    asymmetry_deg: float = -20.713270835304993
     roll_deg: float = 90.0
     source_to_crystal_mm: float = 80.0
     crystal_to_reference_mm: float = 250.0
@@ -96,6 +99,17 @@ class MonochromatorOpticsConfig:
     crystal_offset_y_mm: float = 0.0
     crystal_offset_z_mm: float = 0.0
 
+    # Detector-plane model. The 450 mm starting value is inferred from the
+    # existing 250 mm mono-to-sample + 200 mm sample-to-detector geometry;
+    # detector roll is calibrated from the supplied direct-beam Event frame.
+    detector_distance_mm: float = 450.0
+    detector_pixel_pitch_mm: float = 0.055
+    detector_pixels_x: int = 256
+    detector_pixels_y: int = 256
+    detector_roll_deg: float = 2.897327318354585
+    detector_column_sign: int = 1
+    detector_apply_collimator: bool = True
+
     def __post_init__(self) -> None:
         hkl = parse_silicon_hkl(self.hkl)
         object.__setattr__(self, "hkl", "".join(str(v) for v in hkl))
@@ -110,7 +124,8 @@ class MonochromatorOpticsConfig:
             "slit_position_x_mm", "slit_opening_y_mm", "slit_opening_z_mm",
             "slit_center_y_mm", "slit_center_z_mm", "crystal_offset_x_mm",
             "crystal_offset_y_mm", "crystal_offset_z_mm",
-            "source_focus_azimuth_deg", "darwin_span",
+            "source_focus_azimuth_deg", "darwin_span", "detector_distance_mm",
+            "detector_pixel_pitch_mm", "detector_roll_deg",
         )
         for name in numeric_fields:
             value = getattr(self, name)
@@ -141,6 +156,8 @@ class MonochromatorOpticsConfig:
             "slit_position_x_mm": self.slit_position_x_mm,
             "slit_opening_y_mm": self.slit_opening_y_mm,
             "slit_opening_z_mm": self.slit_opening_z_mm,
+            "detector_distance_mm": self.detector_distance_mm,
+            "detector_pixel_pitch_mm": self.detector_pixel_pitch_mm,
         }
         for name, value in positive.items():
             v = float(value)
@@ -155,6 +172,7 @@ class MonochromatorOpticsConfig:
             "crystal_offset_y_mm": self.crystal_offset_y_mm,
             "crystal_offset_z_mm": self.crystal_offset_z_mm,
             "source_focus_azimuth_deg": self.source_focus_azimuth_deg,
+            "detector_roll_deg": self.detector_roll_deg,
         }
         for name, value in finite.items():
             if not math.isfinite(float(value)):
@@ -183,6 +201,22 @@ class MonochromatorOpticsConfig:
             object.__setattr__(self, name, int(getattr(self, name)))
         if not isinstance(self.finite_beam_enabled, bool):
             raise ValueError("finite_beam_enabled должен быть логическим значением")
+        for name in ("detector_pixels_x", "detector_pixels_y"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or int(value) != value or not 1 <= int(value) <= 8192:
+                raise ValueError(f"{name} должен быть целым числом 1…8192")
+            object.__setattr__(self, name, int(value))
+        try:
+            detector_sign = int(self.detector_column_sign)
+            detector_sign_is_integral = float(self.detector_column_sign) == float(detector_sign)
+        except (TypeError, ValueError, OverflowError):
+            detector_sign, detector_sign_is_integral = 0, False
+        if (isinstance(self.detector_column_sign, bool) or not detector_sign_is_integral
+                or detector_sign not in (-1, 1)):
+            raise ValueError("detector_column_sign должен быть целым значением -1 или +1")
+        object.__setattr__(self, "detector_column_sign", detector_sign)
+        if not isinstance(self.detector_apply_collimator, bool):
+            raise ValueError("detector_apply_collimator должен быть bool")
         if self.source_spot_profile not in {"uniform", "gaussian"}:
             raise ValueError("source_spot_profile должен быть uniform или gaussian")
         if self.polarization not in {"unpolarized", "sigma", "pi"}:

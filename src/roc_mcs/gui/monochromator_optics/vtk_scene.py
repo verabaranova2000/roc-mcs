@@ -3,6 +3,7 @@ from __future__ import annotations
 """VTK scene for the standalone monochromator assembly and central rays."""
 
 from typing import Any
+import math
 
 import numpy as np
 
@@ -194,6 +195,49 @@ class MonochromatorVTKScene:
                 s += period
         self._sphere(ray.crystal_point, 1.5, color, 1.0)
 
+    def _bundle_ray(self, bundle, index: int, result: MonochromatorOpticsResult):
+        """Draw one representative weighted finite-source ray without actor explosion."""
+        is_kalpha1 = bundle.name == "Kα₁"
+        prefix = "kalpha1" if is_kalpha1 else "kalpha2"
+        style = self._beam_appearance
+        if not style[f"{prefix}_visible"] or not bool(bundle.hit_crystal[index]):
+            return
+        source = bundle.source_points[index]
+        crystal = bundle.crystal_points[index]
+        direction = bundle.exit_directions[index]
+        if not (np.isfinite(source).all() and np.isfinite(crystal).all() and np.isfinite(direction).all()):
+            return
+        dx = float(direction[0])
+        if dx <= 1.0e-12:
+            return
+        cfg = result.config
+        x_end = max(cfg.collimator_start_x_mm + cfg.collimator_length_mm + 80.0,
+                    cfg.crystal_to_reference_mm, float(crystal[0]) + 80.0)
+        end = crystal + (x_end - float(crystal[0])) / dx * direction
+        raw_color = style[f"{prefix}_color"].lstrip("#")
+        color = tuple(int(raw_color[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        reflectivity = float(bundle.reflectivity[index])
+        opacity = float(style[f"{prefix}_opacity"]) * (0.18 + 0.82 * math.sqrt(max(0.0, reflectivity)))
+        if not bool(bundle.passes_system[index]):
+            opacity *= 0.40
+        self._line(source, crystal, color, 0.75, opacity * 0.45)
+        self._line(crystal, end, color, 1.1, opacity)
+
+    def _draw_finite_bundle(self, bundle, result: MonochromatorOpticsResult, maximum: int = 28):
+        """Select a deterministic spread of weighted rays across the slit footprint."""
+        candidates = np.flatnonzero(
+            bundle.hit_crystal & np.isfinite(bundle.slit_points).all(axis=1)
+            & (bundle.reflectivity > 1.0e-8)
+        )
+        if candidates.size == 0:
+            return
+        candidates = candidates[np.argsort(bundle.slit_points[candidates, 1])]
+        if candidates.size > maximum:
+            selected_positions = np.linspace(0, candidates.size - 1, maximum).round().astype(int)
+            candidates = candidates[selected_positions]
+        for index in candidates:
+            self._bundle_ray(bundle, int(index), result)
+
     def set_result(self, result: MonochromatorOpticsResult, *, reset_camera: bool = True):
         if self._closed:
             return
@@ -250,6 +294,9 @@ class MonochromatorVTKScene:
         self._sphere(result.bragg_trace.source_point + optical_shift, 2.0, (0.22, 0.28, 0.34), 1.0)
         for ray in result.rays:
             self._ray(ray, result)
+        if result.finite_beam is not None:
+            for bundle in result.finite_beam.bundles:
+                self._draw_finite_bundle(bundle, result)
 
         # Datums and annotation remain distinct from measured drawing dimensions.
         self._line((0, -housing_r-12, 0), (0, housing_r+12, 0), (0.38, 0.38, 0.38), 0.7, 0.35)
@@ -268,6 +315,9 @@ class MonochromatorVTKScene:
                    "Контур крышки 62 мм", (0.18, 0.24, 0.30))
         self._text((tube_end + 6.0, -tube_r - 5.0, 0.0), "Выход +X ←", (0.05, 0.20, 0.30))
         self._text((x_slit, cy + 2.0, cz + 5.0), "Условная щель", (0.35, 0.25, 0.05))
+        if result.finite_beam is not None:
+            self._text((tube_start + 6.0, tube_r + 7.0, 0.0),
+                       "Darwin-weighted finite-focus bundle", (0.18, 0.24, 0.30))
         self._text((crystal_center[0] - 18.0,
                     crystal_center[1] - 14.0,
                     crystal_center[2] + 10.0), "Si crystal", (0.25, 0.16, 0.07))

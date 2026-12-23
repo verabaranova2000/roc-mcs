@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PNG создан: {args.export_png.expanduser()}")
             return 0
 
-        from roc_mcs.monochromator_optics.gui.window import run_window
+        from roc_mcs.gui.monochromator_optics.window import run_window
         return int(run_window(config))
     except Exception as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)

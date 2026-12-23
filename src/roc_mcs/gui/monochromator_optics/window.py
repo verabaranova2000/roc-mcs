@@ -3,15 +3,16 @@ from __future__ import annotations
 """Standalone PyQt6/VTK workbench for the monochromator head and exit rays."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.monochromator_optics.model import (
@@ -22,6 +23,11 @@ from roc_mcs.monochromator_optics.model import (
     config_to_mapping,
 )
 from roc_mcs.monochromator_optics.plotting import make_panel_figure
+from roc_mcs.monochromator_optics.detector import (
+    DetectorGeometry, decompose_direct_beam, load_pixet_ascii,
+    project_finite_beam_to_detector,
+)
+from roc_mcs.monochromator_optics.detector_plotting import make_detector_figure
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -66,6 +72,179 @@ class _PlotPanel(QWidget):
             ax.relim()
             ax.autoscale_view()
         self.canvas.draw_idle()
+
+
+class _DetectorPanel(QWidget):
+    """Measured detector image, constrained two-line reconstruction and ideal ray map."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        from roc_mcs.gui.instrument_kinematics.tools_widget import InstrumentPlotToolsWidget
+
+        self.setObjectName("monochromatorOpticsDetectorPanel")
+        self._result: MonochromatorOpticsResult | None = None
+        self._measurement = None
+        self._decomposition = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(2)
+        controls = QHBoxLayout()
+        self.load_button = QPushButton("Открыть кадр Event/iToT…", self)
+        self.load_button.clicked.connect(self._load_measurement_dialog)
+        controls.addWidget(self.load_button)
+        self.measurement_label = QLabel("Измерение не загружено", self)
+        self.measurement_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        controls.addWidget(self.measurement_label, 1)
+        layout.addLayout(controls)
+        self.tools_widget = InstrumentPlotToolsWidget(
+            include_orientation=False, capture_enabled=False, parent=self,
+        )
+        layout.addWidget(self.tools_widget, 0)
+        self.figure = Figure(figsize=(12, 8), dpi=100, constrained_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout.addWidget(self.canvas, 1)
+        self.info_label = QLabel("F: измерение и модель детекторной плоскости", self)
+        self.info_label.setWordWrap(True)
+        self.info_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.info_label, 0)
+        self.tools_widget.reset_view_requested.connect(self.reset_view)
+        default_measurement = (
+            ROOT / "data" / "monochromator_optics" / "direct_beam_440" / "пучок1_Event.txt"
+        )
+        if default_measurement.is_file():
+            try:
+                self._measurement = load_pixet_ascii(default_measurement)
+                self.measurement_label.setText(
+                    f"{self._measurement.path.name} · {self._measurement.frame_name} · "
+                    f"{self._measurement.counts.shape[1]}×{self._measurement.counts.shape[0]}"
+                )
+            except Exception as exc:
+                self.measurement_label.setText(f"Не удалось загрузить исходный кадр: {exc}")
+
+    def _load_measurement_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть кадр детектора Pixet", str(ROOT / "data" / "monochromator_optics"),
+            "Pixet ASCII (*.txt);;Все файлы (*.*)",
+        )
+        if not path:
+            return
+        try:
+            self._measurement = load_pixet_ascii(path)
+            self.measurement_label.setText(
+                f"{self._measurement.path.name} · {self._measurement.frame_name} · "
+                f"{self._measurement.counts.shape[1]}×{self._measurement.counts.shape[0]}"
+            )
+            if self._result is not None:
+                self.set_result(self._result)
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка чтения кадра детектора", f"{type(exc).__name__}: {exc}")
+
+    def set_result(self, result: MonochromatorOpticsResult):
+        self._result = result
+        if self._measurement is None:
+            self.info_label.setText("F: загрузите Pixet Event/iToT кадр для построения карты на детекторе.")
+            return
+        cfg = result.config
+        geometry = DetectorGeometry(
+            distance_from_crystal_mm=cfg.detector_distance_mm,
+            pixel_pitch_mm=cfg.detector_pixel_pitch_mm,
+            pixels_x=cfg.detector_pixels_x,
+            pixels_y=cfg.detector_pixels_y,
+            detector_roll_deg=cfg.detector_roll_deg,
+            apply_collimator=cfg.detector_apply_collimator,
+            apply_slit=False,
+            column_sign=cfg.detector_column_sign,
+        )
+        try:
+            decomposition = decompose_direct_beam(
+                self._measurement, trace=result.bragg_trace, geometry=geometry,
+            )
+            geometric_maps = None
+            geometric_status = "конечный пучок отключён"
+            if result.finite_beam is not None:
+                geometric_maps = project_finite_beam_to_detector(
+                    result.finite_beam,
+                    geometry=geometry,
+                    center_column_px=decomposition.fit.center_column_px,
+                    center_row_px=decomposition.fit.center_row_px,
+                    kalpha2_to_kalpha1_ratio=decomposition.fit.kalpha2_to_kalpha1_area_ratio,
+                )[:2]
+                geometric_status = "геометрический лучевой расчёт; без эмпирического detector PSF"
+            decomposition = replace(
+                decomposition,
+                geometric_ray_maps=geometric_maps,
+                geometric_ray_map_status=geometric_status,
+            )
+            figure = make_detector_figure(decomposition, geometric_maps=geometric_maps)
+            old = self.figure
+            self.canvas.figure = figure
+            figure.set_canvas(self.canvas)
+            self.figure = figure
+            self._decomposition = decomposition
+            self.canvas.draw_idle()
+            old.clear()
+            fit = decomposition.fit
+            analysis = decomposition.analysis
+            delta = fit.line_separation_column_px
+            self.info_label.setText(
+                f"Измерение: {analysis.total_counts:,.0f} событий; центр "
+                f"({analysis.centroid_column_px:.2f}; {analysis.centroid_row_px:.2f}) px; "
+                f"наклон {analysis.detector_roll_deg:.3f}°. Поперечная FWHM суммарной "
+                f"полосы {analysis.horizontal_fwhm_px:.2f} px ({analysis.horizontal_fwhm_mm:.3f} мм). "
+                f"Геометрический разнос Kα₂−Kα₁: {delta:.2f} px / "
+                f"{delta * geometry.pixel_pitch_mm:.3f} мм при L={geometry.distance_from_crystal_mm:.1f} мм. "
+                f"Подогнанная FWHM каждой компоненты {fit.kalpha1_fwhm_px:.2f} px; "
+                f"отношение площадей Kα₂/Kα₁={fit.kalpha2_to_kalpha1_area_ratio:.3f}; "
+                f"перекрытие слабейшей компоненты={fit.overlap_fraction_of_weaker_line:.1%}; "
+                f"R²={fit.profile_r2:.4f}, RMSE/peak={fit.profile_rmse_relative_to_peak:.2%}. "
+                f"Вертикальный 5–95%-интервал {analysis.vertical_90_width_px:.1f} px "
+                f"({analysis.vertical_90_width_mm:.2f} мм); доля сигнала в верхней/нижней "
+                f"краевой полосе 8% матрицы={analysis.vertical_edge_fraction:.1%}. "
+                f"Fit — эмпирическая декомпозиция: разнос зафиксирован геометрией с учётом "
+                f"разных точек отражения, а не независимо измерен из интегрального Event."
+            )
+        except Exception as exc:
+            self.info_label.setText(f"Ошибка детекторного расчёта: {type(exc).__name__}: {exc}")
+            self.canvas.draw_idle()
+
+    def reset_view(self):
+        for ax in self.figure.axes:
+            ax.relim()
+            ax.autoscale_view()
+        self.canvas.draw_idle()
+
+    def shutdown(self):
+        self.tools_widget.prepare_for_shutdown()
+
+
+class _TabbedProjectionPanel(QWidget):
+    """C, E and detector-plane F views inside the established MDI C window."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget(self)
+        self.projection = _PlotPanel("c", self.tabs)
+        self.diagnostics = _PlotPanel("e", self.tabs)
+        self.detector = _DetectorPanel(self.tabs)
+        self.tabs.addTab(self.projection, "C · Вид сверху")
+        self.tabs.addTab(self.diagnostics, "E · Фокус и Darwin")
+        self.tabs.addTab(self.detector, "F · Детектор")
+        layout.addWidget(self.tabs, 1)
+
+    def set_result(self, result):
+        self.projection.set_result(result)
+        self.diagnostics.set_result(result)
+        self.detector.set_result(result)
+
+    def shutdown(self):
+        for panel in (self.projection, self.diagnostics):
+            panel.tools_widget.prepare_for_shutdown()
+        self.detector.shutdown()
 
 
 class _TrackedVTKWidget:
@@ -262,7 +441,7 @@ class MonochromatorOpticsWindow(QMainWindow):
         row = QHBoxLayout(bar)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(5)
-        for key, title in (("a", "A"), ("b", "B"), ("c", "C"), ("d", "3D")):
+        for key, title in (("a", "A"), ("b", "B"), ("c", "C/E/F"), ("d", "3D")):
             button = QToolButton(bar)
             button.setText(title)
             button.setCheckable(True)
@@ -291,7 +470,7 @@ class MonochromatorOpticsWindow(QMainWindow):
         restore.clicked.connect(self._mdi.restore_active)
         row.addWidget(restore)
         row.addStretch(1)
-        self.status_label = QLabel("Геометрическая модель · центральные лучи", bar)
+        self.status_label = QLabel("Конечный фокус · Darwin · апертуры", bar)
         row.addWidget(self.status_label)
         return bar
 
@@ -312,7 +491,7 @@ class MonochromatorOpticsWindow(QMainWindow):
 
         self._add_group(layout, "Кристалл и геометрия Брэгга", (
             ("hkl", "Рефлекс Si (hkl)", "text", "440", None),
-            ("asymmetry_deg", "Асимметрия α", "float", 20.713270835304993, "°"),
+            ("asymmetry_deg", "Асимметрия α · знаковая", "float", -20.713270835304993, "°"),
             ("roll_deg", "Roll ρ", "float", 90.0, "°"),
             ("source_to_crystal_mm", "Источник → кристалл", "float", 80.0, "мм"),
             ("crystal_to_reference_mm", "Кристалл → опорная плоскость", "float", 250.0, "мм"),
@@ -327,12 +506,34 @@ class MonochromatorOpticsWindow(QMainWindow):
         self._add_group(layout, "Источник рентгеновского излучения", (
             ("takeoff_angle_deg", "Угол выхода φ", "float", 3.0, "°"),
         ))
+        self._add_group(layout, "Конечный фокус и Darwin-приближение", (
+            ("finite_beam_enabled", "Рассчитывать конечный фокус", "bool", True, None),
+            ("source_spot_profile", "Профиль пятна (гипотеза)", "choice", "uniform",
+             (("Равномерный", "uniform"), ("Гауссовский · FWHM", "gaussian"))),
+            ("source_focus_azimuth_deg", "Азимут пятна", "float", 0.0, "°"),
+            ("phase_space_power", "Sobol: степень 2^m", "int", 14, None),
+            ("phase_space_replicates", "Независимые повторы", "int", 16, None),
+            ("phase_space_seed", "Seed (воспроизводимость)", "int", 20261223, None),
+            ("darwin_span", "Масштаб локального углового окна N", "float", 12.0, "N"),
+            ("polarization", "Поляризация", "choice", "unpolarized",
+             (("Неполяризованный пучок", "unpolarized"), ("σ", "sigma"), ("π", "pi"))),
+        ))
+        self._add_group(layout, "Детекторная плоскость · параметры калибровки", (
+            ("detector_distance_mm", "Кристалл → детектор · оценка", "float", 450.0, "мм"),
+            ("detector_pixel_pitch_mm", "Шаг пикселя Timepix3", "float", 0.055, "мм"),
+            ("detector_roll_deg", "Поворот осей детектора · по Event", "float", 2.897327, "°"),
+            ("detector_pixels_x", "Число колонок", "int", 256, None),
+            ("detector_pixels_y", "Число строк", "int", 256, None),
+            ("detector_column_sign", "Знак LAB +Y на колонках", "choice", 1,
+             (("+1 · вправо", 1), ("−1 · влево", -1))),
+            ("detector_apply_collimator", "Учитывать выходной канал Ø18", "bool", True, None),
+        ))
         self._add_group(layout, "Корпус и выходной коллиматор · чертёж", (
             ("housing_outer_diameter_mm", "Наружный Ø корпуса*", "float", 103.0, "мм"),
             ("housing_height_mm", "Габарит по высоте*", "float", 71.5, "мм"),
             ("housing_cover_width_mm", "Ширина крышки*", "float", 62.0, "мм"),
             ("collimator_start_x_mm", "Начало трубки X · допущение", "float", 51.5, "мм"),
-            ("collimator_length_mm", "Длина трубки · допущение", "float", 180.0, "мм"),
+            ("collimator_length_mm", "Эффективная длина канала · допущение", "float", 180.0, "мм"),
             ("collimator_bore_diameter_mm", "Проходное отверстие Ø", "float", 18.0, "мм"),
             ("collimator_outer_diameter_mm", "Наружный Ø трубки", "float", 24.0, "мм"),
         ))
@@ -348,13 +549,36 @@ class MonochromatorOpticsWindow(QMainWindow):
             ("crystal_offset_y_mm", "Смещение оптики Y относительно корпуса", "float", 0.0, "мм"),
             ("crystal_offset_z_mm", "Смещение оптики Z относительно корпуса", "float", 0.0, "мм"),
         ))
+        detector_note = QLabel(
+            "Детектор: матрица Timepix3 256×256, шаг 55 мкм из паспорта семейства. "
+            "450 мм — начальная оценка из существующей геометрии 250+200 мм, не размер, "
+            "снятый с чертежа; угол 2,897° получен регрессией оси полосы кадра Event. "
+            "Щель в детекторной проекции отключена, поскольку её проём не подтверждён. "
+            "F показывает измерение и эмпирическую двухкомпонентную реконструкцию с разносом, "
+            "заданным расчётом Брэгга; отдельная карта Sobol/Darwin остаётся идеальной и не "
+            "содержит эмпирического уширения/PSF детектора.", body,
+        )
+        detector_note.setWordWrap(True)
+        detector_note.setStyleSheet("color:#254d69; background:#e9f4fb; padding:7px; border-radius:4px;")
+        layout.addWidget(detector_note)
+
         note = QLabel(
-            "* Размеры со звёздочкой — справочные на сборочном чертеже.\n"
-            "Положение кристалла и геометрия отверстия экрана в этом чертеже не заданы. "
-            "Начало трубки X=51,5 мм и её длина 180 мм — временные параметры, не снятые с чертежа; "
-            "на сборочном чертеже указаны Ø24* и Ø18*, но не полная продольная размерная цепь. "
-            "Эти поля нужно заменить "
-            "по чертежам деталей АБШВ.301524.001, АБШВ.305126.006 и ТРС03.04.000.", body,
+            "Знаковая асимметрия α в отдельной конфигурации установлена −20,713° как "
+            "рабочая ветвь, согласующаяся с кадром прямого пучка при текущих 80 мм "
+            "источник→кристалл и 450 мм кристалл→детектор: она даёт около 19,8 px. "
+            "Положительный знак при тех же базовых расстояниях даёт около 142 px. "
+            "Это сильный эмпирический аргумент в пользу отрицательной ветви, но не "
+            "замена чертежу ориентации среза или проверке фактического расстояния. "
+            "Существующая конфигурация основного приложения не изменяется.\n"
+            "Деталировка подтверждает узел ТРСI.03.04.000 и диаметры коллиматора Ø24/Ø18. "
+            "Размерные линии 146 и 180 мм имеют разные базы и не задают автоматически "
+            "полную длину открытого канала. X начала и эффективная длина цилиндра — "
+            "независимые временные параметры модели. Положение щели, её световой проём "
+            "и координата кристалла относительно корпуса пока не подтверждены.\n"
+            "Фокус 0,4×12 мм и проекция по take-off 3° взяты из существующего профиля "
+            "трубки OD 2275/20. Тип распределения (равномерный/гауссовский) не задан паспортом "
+            "и выбирается как модельное допущение. Darwin-расчёт — идеальный толстый "
+            "совершенный кристалл без поглощения/рефракционного сдвига.", body,
         )
         note.setWordWrap(True)
         note.setStyleSheet("color:#73551a; background:#fff6dd; padding:7px; border-radius:4px;")
@@ -397,6 +621,22 @@ class MonochromatorOpticsWindow(QMainWindow):
         for name, label, kind, default, unit in rows:
             if kind == "text":
                 widget = QLineEdit(str(default), group)
+            elif kind == "bool":
+                widget = QCheckBox(group)
+                widget.setChecked(bool(default))
+            elif kind == "int":
+                widget = QSpinBox(group)
+                if name == "phase_space_power":
+                    widget.setRange(8, 15)
+                elif name == "phase_space_replicates":
+                    widget.setRange(2, 16)
+                elif name == "phase_space_seed":
+                    widget.setRange(0, 2**31 - 1)
+                elif name in {"detector_pixels_x", "detector_pixels_y"}:
+                    widget.setRange(1, 8192)
+                else:
+                    widget.setRange(1, 31)
+                widget.setValue(int(default))
             elif kind == "choice":
                 widget = QComboBox(group)
                 for display, value in unit:
@@ -413,15 +653,18 @@ class MonochromatorOpticsWindow(QMainWindow):
                     widget.setSuffix(f" {unit}")
             widget.setObjectName(f"monoOptics_{name}")
             self._fields[name] = widget
-            form.addRow(label, widget)
+            if kind == "bool":
+                form.addRow(widget)
+            else:
+                form.addRow(label, widget)
         parent_layout.addWidget(group)
 
     def _build_mdi_panels(self):
         specs = (
             ("a", "A · ВИД СБОКУ · X–Z", _PlotPanel("a", self._mdi)),
             ("b", "B · СЕЧЕНИЕ ЩЕЛИ · Y–Z", _PlotPanel("b", self._mdi)),
-            ("c", "C · ВИД СВЕРХУ · X–Y", _PlotPanel("c", self._mdi)),
-            ("d", "D · 3D · МОДЕЛЬ УЗЛА И ЛУЧЕЙ", _VTKPanel(self._mdi)),
+            ("c", "C/E/F · ВИД СВЕРХУ, ФОКУС И ДЕТЕКТОР", _TabbedProjectionPanel(self._mdi)),
+            ("d", "D · 3D · МОДЕЛЬ УЗЛА И КОНЕЧНЫХ ЛУЧЕЙ", _VTKPanel(self._mdi)),
         )
         for key, title, panel in specs:
             self._panels[key] = panel
@@ -433,6 +676,7 @@ class MonochromatorOpticsWindow(QMainWindow):
             ("Открыть конфигурацию…", self._load_config_dialog),
             ("Сохранить конфигурацию…", self._save_config_dialog),
             ("Пересчитать", self._recalculate),
+            ("Открыть кадр детектора…", self._panels["c"].detector._load_measurement_dialog),
         ):
             action = QAction(title, self)
             action.triggered.connect(lambda _checked=False, cb=callback: cb())
@@ -455,6 +699,10 @@ class MonochromatorOpticsWindow(QMainWindow):
                 values[name] = widget.text().strip()
             elif isinstance(widget, QComboBox):
                 values[name] = widget.currentData()
+            elif isinstance(widget, QCheckBox):
+                values[name] = bool(widget.isChecked())
+            elif isinstance(widget, QSpinBox):
+                values[name] = int(widget.value())
             else:
                 values[name] = float(widget.value())
         return config_from_mapping(values)
@@ -470,6 +718,10 @@ class MonochromatorOpticsWindow(QMainWindow):
                 if index < 0:
                     raise ValueError(f"Неизвестный вариант для {name}: {value!r}")
                 widget.setCurrentIndex(index)
+            elif isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QSpinBox):
+                widget.setValue(int(value))
             else:
                 widget.setValue(float(value))
         self._config = config
@@ -498,7 +750,7 @@ class MonochromatorOpticsWindow(QMainWindow):
             self._panels[key].set_result(result)
         self._panels["d"].set_result(result)
         self._update_summary(result)
-        self.status_label.setText("Расчёт выполнен · центральные лучи Mo Kα₁/Kα₂")
+        self.status_label.setText("Расчёт выполнен · конечный фокус · Darwin · апертуры")
         return True
 
     def _update_summary(self, result: MonochromatorOpticsResult):
@@ -507,7 +759,9 @@ class MonochromatorOpticsWindow(QMainWindow):
             result.source_description,
             f"Si({t.hkl[0]} {t.hkl[1]} {t.hkl[2]}) · d = {t.d_spacing_angstrom:.9f} Å",
             f"θБ(Kα₁) = {t.theta_kalpha1_deg:.8f}°; θБ(Kα₂) = {t.theta_kalpha2_deg:.8f}°",
-            f"b(Kα₁) = {t.asymmetry_factor_magnitude:.7f}; roll = {t.roll_deg:.4f}°",
+            f"α (знаковая) = {t.asymmetry_deg:+.6f}°; b(Kα₁) = {t.asymmetry_factor_magnitude:.7f}; "
+            f"roll = {t.roll_deg:.4f}°",
+            f"Сдвиг точки отражения Kα₂ вдоль поверхности = {t.surface_offset_kalpha2_mm:.5f} мм",
             f"Δугла Kα₂−Kα₁ = {result.angular_separation_arcsec:.3f}″",
             f"ΔY, ΔZ на опорной плоскости = {result.sample_plane_separation_mm[1]:.5f}; "
             f"{result.sample_plane_separation_mm[2]:.5f} мм",
@@ -521,8 +775,31 @@ class MonochromatorOpticsWindow(QMainWindow):
                 f"щель={'да' if ray.passes_slit else 'НЕТ'}, "
                 f"трубка={'да' if ray.passes_collimator else 'НЕТ'}"
             )
-        lines.extend(("", "Модель: центральные геометрические лучи. Не рассчитаны Darwin/rocking curve, "
-                      "отражательная способность, спектральная интенсивность и аберрации конечного фокуса."))
+        if result.finite_beam is not None:
+            fb = result.finite_beam
+            lines.extend((
+                "",
+                f"Конечный фокус: {fb.source_profile}; азимут={fb.source_focus_azimuth_deg:.3f}°; "
+                f"Sobol: 2^{fb.phase_space_power} × {fb.phase_space_replicates} повт. "
+                f"({fb.phase_space_sample_count_per_replicate * fb.phase_space_replicates:,} точек/линию).",
+                f"Поляризация: {fb.polarization}; угловое окно: мерид. ±{fb.meridional_window_halfwidth_arcsec:.2f}″, "
+                f"сагитт. ±{fb.sagittal_window_halfwidth_arcsec:.1f}″.",
+            ))
+            for bundle in fb.bundles:
+                lines.append(
+                    f"{bundle.name}: Darwin σ/π = {bundle.darwin_sigma_halfwidth_arcsec:.3f}/"
+                    f"{bundle.darwin_pi_halfwidth_arcsec:.3f}″; попадание на кристалл="
+                    f"{bundle.crystal_interception_fraction:.2%}; среднее R на пластине="
+                    f"{bundle.mean_reflectivity_on_finite_crystal:.2%}; "
+                    f"после щели={bundle.fraction_of_reflected_after_slit:.2%} "
+                    f"±{bundle.fraction_of_reflected_after_slit_standard_error:.2%}; "
+                    f"после системы={bundle.fraction_of_reflected_after_system:.2%} "
+                    f"±{bundle.fraction_of_reflected_after_system_standard_error:.2%}."
+                )
+            lines.append("Потоки нормированы к заданному локальному угловому окну; это не абсолютные фотоны/с и не полный спектр трубки.")
+        else:
+            lines.append("Конечный фокус отключён; показаны только центральные геометрические лучи.")
+        lines.append("Darwin: идеальная двухволновая модель толстого совершенного кристалла; поглощение, рефракционный сдвиг, strain/mosaic и Takagi–Taupin-поле не включены.")
         self.summary_label.setText("\n".join(lines))
 
     def _save_config_dialog(self):
@@ -565,6 +842,8 @@ class MonochromatorOpticsWindow(QMainWindow):
             self._shutdown_done = True
             for panel in self._panels.values():
                 if isinstance(panel, _VTKPanel):
+                    panel.shutdown()
+                elif hasattr(panel, "shutdown"):
                     panel.shutdown()
                 elif hasattr(panel, "tools_widget"):
                     panel.tools_widget.prepare_for_shutdown()

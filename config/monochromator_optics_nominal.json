@@ -1,6 +1,6 @@
 {
   "hkl": "440",
-  "asymmetry_deg": 20.713270835304993,
+  "asymmetry_deg": -20.713270835304993,
   "roll_deg": 90.0,
   "source_to_crystal_mm": 80.0,
   "crystal_to_reference_mm": 250.0,
@@ -35,5 +35,12 @@
   "crystal_offset_z_mm": 0.0,
   "phase_space_power": 14,
   "phase_space_replicates": 16,
-  "phase_space_seed": 20261223
+  "phase_space_seed": 20261223,
+  "detector_distance_mm": 450.0,
+  "detector_pixel_pitch_mm": 0.055,
+  "detector_pixels_x": 256,
+  "detector_pixels_y": 256,
+  "detector_roll_deg": 2.897327318354585,
+  "detector_column_sign": 1,
+  "detector_apply_collimator": true
 }

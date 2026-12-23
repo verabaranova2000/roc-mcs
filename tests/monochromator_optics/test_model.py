@@ -43,6 +43,7 @@ def test_nominal_config_is_valid_and_round_trips():
     assert restored.hkl == "440"
     assert restored.collimator_start_x_mm == pytest.approx(51.5)
     assert restored.collimator_length_mm == pytest.approx(180.0)
+    assert restored.asymmetry_deg == pytest.approx(-20.713270835304993)
 
 
 def test_config_rejects_invalid_silicon_reflection():
@@ -72,7 +73,10 @@ def test_default_central_rays_preserve_reference_direction_and_dispersion_plane(
 
 
 def test_aperture_filters_central_line_but_wide_aperture_transmits_both():
-    narrow = calculate_optics(MonochromatorOpticsConfig())
+    narrow = calculate_optics(MonochromatorOpticsConfig(
+        slit_opening_y_mm=0.1,
+        slit_opening_z_mm=0.1,
+    ))
     k1_narrow, k2_narrow = narrow.rays
     assert k1_narrow.passes_slit
     assert not k2_narrow.passes_slit
@@ -142,3 +146,9 @@ def test_optical_x_offset_cannot_move_reflection_past_slit_or_tube_outlet():
             np.array((240.0, 0.0, 0.0)), np.array((1.0, 0.0, 0.0)),
             MonochromatorOpticsConfig(),
         )
+
+
+def test_detector_column_sign_must_be_integral():
+    import pytest
+    with pytest.raises(ValueError, match="целым значением"):
+        MonochromatorOpticsConfig(detector_column_sign=1.5)

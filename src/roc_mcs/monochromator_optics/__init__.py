@@ -10,6 +10,18 @@ from .finite_beam import (
     darwin_halfwidth_rad,
     darwin_reflectivity,
 )
+from .detector import (
+    DetectorGeometry,
+    DetectorMeasurement,
+    DetectorImageAnalysis,
+    DetectorDecomposition,
+    TwoLineFit,
+    analyze_detector_image,
+    decompose_direct_beam,
+    line_separation_on_detector,
+    load_pixet_ascii,
+    project_finite_beam_to_detector,
+)
 from .model import (
     MonochromatorOpticsConfig,
     MonochromatorOpticsResult,
@@ -30,4 +42,14 @@ __all__ = [
     "calculate_optics",
     "config_from_mapping",
     "config_to_mapping",
+    "DetectorGeometry",
+    "DetectorMeasurement",
+    "DetectorImageAnalysis",
+    "DetectorDecomposition",
+    "TwoLineFit",
+    "analyze_detector_image",
+    "decompose_direct_beam",
+    "line_separation_on_detector",
+    "load_pixet_ascii",
+    "project_finite_beam_to_detector",
 ]
