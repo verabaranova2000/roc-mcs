@@ -1,0 +1,599 @@
+from __future__ import annotations
+
+"""Finite-source, finite-crystal and ideal dynamical-Darwin ray bundle.
+
+This module deliberately keeps the phase-space model separate from the
+central-ray geometry. It samples source position and local angular radiance
+with independently scrambled Sobol sequences, intersects rays with the finite
+crystal surface, applies a lossless thick-perfect-crystal two-beam Darwin
+reflectivity approximation, then propagates reflected rays through the
+configured slit and cylindrical exit bore.
+
+It is not a Takagi-Taupin wave-field solver and does not predict absolute tube
+photon flux.  The returned throughputs are conditional fractions within the
+explicit local angular integration window.
+"""
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from roc_mcs.diffraction_geometry.beam_profiles import profile_quantile
+from roc_mcs.theory.crystals import get_crystal_model
+
+_EPS = 1.0e-12
+_CLASSICAL_ELECTRON_RADIUS_ANGSTROM = 2.8179403262e-5
+_RAD_TO_ARCSEC = 180.0 / math.pi * 3600.0
+
+
+def _unit(vector: np.ndarray, *, name: str) -> np.ndarray:
+    value = np.asarray(vector, dtype=float)
+    norm = float(np.linalg.norm(value))
+    if value.shape != (3,) or not math.isfinite(norm) or norm <= _EPS:
+        raise ValueError(f"Не удалось построить единичный вектор {name}")
+    return value / norm
+
+
+def darwin_halfwidth_rad(
+    wavelength_angstrom: float,
+    theta_bragg_rad: float,
+    asymmetry_factor_magnitude: float,
+    structure_factor_h: complex,
+    structure_factor_minus_h: complex,
+    *,
+    polarization: str = "sigma",
+    unit_cell_volume_angstrom3: float,
+) -> float:
+    r"""Ideal thick-crystal Darwin half-width from two-beam dynamical theory.
+
+    .. math::
+       \delta_{o,s} = \frac{|P| r_e \lambda^2}{\pi V_c
+       \sqrt{|b|}\,|\sin 2\theta_B|}
+       \sqrt{|F_H F_{-H}|}.
+
+    ``F_H`` are XrayLib structure factors in electron units.  ``b`` is the
+    magnitude of the asymmetric Bragg geometry factor.  The result is a
+    *half-width* in radians (the full width is twice this value).
+    """
+    wavelength = float(wavelength_angstrom)
+    theta = float(theta_bragg_rad)
+    b = float(asymmetry_factor_magnitude)
+    volume = float(unit_cell_volume_angstrom3)
+    if not all(math.isfinite(v) for v in (wavelength, theta, b, volume)):
+        raise ValueError("Параметры Darwin half-width должны быть конечными")
+    if wavelength <= 0.0 or not 0.0 < theta < math.pi / 2.0 or b <= 0.0 or volume <= 0.0:
+        raise ValueError("Недопустимые параметры Darwin half-width")
+    key = str(polarization).strip().lower()
+    if key == "sigma":
+        factor = 1.0
+    elif key == "pi":
+        factor = abs(math.cos(2.0 * theta))
+    else:
+        raise ValueError("polarization должен быть 'sigma' или 'pi'")
+    if factor <= 1.0e-14:
+        return 0.0
+    product = abs(complex(structure_factor_h) * complex(structure_factor_minus_h))
+    if not math.isfinite(product) or product <= 0.0:
+        raise ValueError("Структурные факторы выбранного рефлекса должны быть ненулевыми")
+    gamma = (
+        _CLASSICAL_ELECTRON_RADIUS_ANGSTROM * wavelength * wavelength
+        / (math.pi * volume)
+    )
+    width = (
+        factor * gamma * math.sqrt(product)
+        / (math.sqrt(b) * abs(math.sin(2.0 * theta)))
+    )
+    if not math.isfinite(width) or width <= 0.0:
+        raise ValueError("Расчётная Darwin half-width не является положительной конечной величиной")
+    return float(width)
+
+
+def darwin_reflectivity(deviation_over_halfwidth: np.ndarray | float) -> np.ndarray:
+    r"""Lossless thick-crystal Darwin reflectivity for the Bragg case.
+
+    .. math:: R(\eta)=1, |\eta|\leq1;\quad
+       R(\eta)=(|\eta|+\sqrt{\eta^2-1})^{-2}, |\eta|>1.
+
+    The reciprocal form is algebraically identical to
+    ``(|eta|-sqrt(eta**2-1))**2`` and avoids catastrophic cancellation.
+    """
+    eta = np.asarray(deviation_over_halfwidth, dtype=float)
+    if not np.isfinite(eta).all():
+        raise ValueError("Нормированное отклонение от Брэгга должно быть конечным")
+    magnitude = np.abs(eta)
+    result = np.ones_like(magnitude)
+    outside = magnitude > 1.0
+    root = np.sqrt(np.maximum(magnitude[outside] ** 2 - 1.0, 0.0))
+    result[outside] = 1.0 / np.square(magnitude[outside] + root)
+    return result
+
+
+def _structure_factor_pair(hkl: tuple[int, int, int], energy_kev: float,
+                           lattice_parameter_angstrom: float) -> tuple[complex, complex, float]:
+    """Use the project's XrayLib crystal adapter with the selected Si metric."""
+    model = get_crystal_model("xraylib:Si")
+    a = float(lattice_parameter_angstrom)
+    model = model.with_unit_cell(
+        {"a": a, "b": a, "c": a},
+        {"alpha": 90.0, "beta": 90.0, "gamma": 90.0},
+    )
+    h, k, l = hkl
+    fh = model.structure_factor((h, k, l), float(energy_kev))
+    fminus = model.structure_factor((-h, -k, -l), float(energy_kev))
+    volume = float(model.crystal_data["volume"])
+    return complex(fh), complex(fminus), volume
+
+
+def _sobol_points(power: int, replicates: int, seed: int) -> tuple[np.ndarray, ...]:
+    """Independent, reproducible scrambled Sobol points in four dimensions.
+
+    Coordinates map to source-short, source-long, meridional angle and
+    sagittal angle. Each scramble is an independent randomized-QMC replicate;
+    their spread provides an empirical integration-error estimate.
+    """
+    try:
+        from scipy.stats import qmc
+    except ImportError as exc:  # pragma: no cover - SciPy is a project dependency
+        raise RuntimeError("Для фазово-пространственной интеграции необходим scipy.stats.qmc") from exc
+    if isinstance(power, bool) or int(power) != power or not 8 <= int(power) <= 15:
+        raise ValueError("phase_space_power должен быть целым числом 8…15")
+    if isinstance(replicates, bool) or int(replicates) != replicates or not 2 <= int(replicates) <= 16:
+        raise ValueError("phase_space_replicates должен быть целым числом 2…16")
+    if isinstance(seed, bool) or int(seed) != seed or not 0 <= int(seed) <= 2**31 - 1:
+        raise ValueError("phase_space_seed должен быть целым числом 0…2³¹−1")
+    return tuple(
+        qmc.Sobol(d=4, scramble=True, seed=(int(seed) + replicate) % 2**32).random_base2(int(power))
+        for replicate in range(int(replicates))
+    )
+
+
+def _solid_angle_jacobian(tan_meridional: np.ndarray, tan_sagittal: np.ndarray) -> np.ndarray:
+    """dΩ/d(tan_m d tan_s) for the normalized tangent-plane chart.
+
+    Directions are parameterized by k = (k0 + u*e_m + v*e_s)/sqrt(1+u²+v²),
+    with k0, e_m and e_s orthonormal. The exact spherical area element is
+    (1+u²+v²)^(-3/2) du dv.
+    """
+    u = np.asarray(tan_meridional, dtype=float)
+    v = np.asarray(tan_sagittal, dtype=float)
+    if u.shape != v.shape or not np.isfinite(u).all() or not np.isfinite(v).all():
+        raise ValueError("Тангенциальные угловые координаты должны быть конечными массивами одинаковой формы")
+    return np.power(1.0 + u * u + v * v, -1.5)
+
+
+def _replicate_standard_error(values: np.ndarray) -> float:
+    values = np.asarray(values, dtype=float)
+    if values.size < 2:
+        return 0.0
+    return float(np.std(values, ddof=1) / math.sqrt(values.size))
+
+
+def _intersect_finite_crystal(
+    source_points: np.ndarray,
+    directions: np.ndarray,
+    surface_center: np.ndarray,
+    surface_normal: np.ndarray,
+    surface_tangent: np.ndarray,
+    width_axis: np.ndarray,
+    crystal_length_mm: float,
+    crystal_width_mm: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    numerator = float(np.dot(surface_center, surface_normal)) - source_points @ surface_normal
+    denominator = directions @ surface_normal
+    valid = np.abs(denominator) > _EPS
+    distance = np.full(len(directions), np.nan, dtype=float)
+    distance[valid] = numerator[valid] / denominator[valid]
+    valid &= np.isfinite(distance) & (distance > _EPS)
+    points = np.full_like(directions, np.nan, dtype=float)
+    points[valid] = source_points[valid] + distance[valid, None] * directions[valid]
+    local = points - surface_center[None, :]
+    along_length = local @ surface_tangent
+    along_width = local @ width_axis
+    valid &= (
+        (np.abs(along_length) <= 0.5 * float(crystal_length_mm) + 1.0e-9)
+        & (np.abs(along_width) <= 0.5 * float(crystal_width_mm) + 1.0e-9)
+    )
+    return points, valid
+
+
+def _slit_and_bore(
+    crystal_points: np.ndarray,
+    exit_directions: np.ndarray,
+    valid_crystal: np.ndarray,
+    config,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    dx = exit_directions[:, 0]
+    forward = valid_crystal & (dx > _EPS) & (config.slit_position_x_mm >= crystal_points[:, 0] - _EPS)
+    slit_points = np.full_like(crystal_points, np.nan, dtype=float)
+    scale = np.full(len(dx), np.nan, dtype=float)
+    scale[forward] = (config.slit_position_x_mm - crystal_points[forward, 0]) / dx[forward]
+    slit_points[forward] = crystal_points[forward] + scale[forward, None] * exit_directions[forward]
+    yoff = slit_points[:, 1] - config.slit_center_y_mm
+    zoff = slit_points[:, 2] - config.slit_center_z_mm
+    passes_slit = forward & (
+        np.abs(yoff) <= config.slit_opening_y_mm / 2.0 + _EPS
+    ) & (
+        np.abs(zoff) <= config.slit_opening_z_mm / 2.0 + _EPS
+    )
+
+    tube_start = float(config.collimator_start_x_mm)
+    tube_end = tube_start + float(config.collimator_length_mm)
+    valid_bore = valid_crystal & (dx > _EPS) & (crystal_points[:, 0] < tube_end - _EPS)
+    x0 = np.maximum(tube_start, crystal_points[:, 0])
+    x1 = np.full(len(dx), tube_end, dtype=float)
+    y0 = np.full(len(dx), np.nan, dtype=float)
+    z0 = np.full(len(dx), np.nan, dtype=float)
+    y1 = np.full(len(dx), np.nan, dtype=float)
+    z1 = np.full(len(dx), np.nan, dtype=float)
+    t0 = np.zeros(len(dx), dtype=float)
+    t1 = np.zeros(len(dx), dtype=float)
+    t0[valid_bore] = (x0[valid_bore] - crystal_points[valid_bore, 0]) / dx[valid_bore]
+    t1[valid_bore] = (x1[valid_bore] - crystal_points[valid_bore, 0]) / dx[valid_bore]
+    y0[valid_bore] = crystal_points[valid_bore, 1] + t0[valid_bore] * exit_directions[valid_bore, 1]
+    z0[valid_bore] = crystal_points[valid_bore, 2] + t0[valid_bore] * exit_directions[valid_bore, 2]
+    y1[valid_bore] = crystal_points[valid_bore, 1] + t1[valid_bore] * exit_directions[valid_bore, 1]
+    z1[valid_bore] = crystal_points[valid_bore, 2] + t1[valid_bore] * exit_directions[valid_bore, 2]
+    r0 = np.hypot(y0, z0)
+    r1 = np.hypot(y1, z1)
+    clearance = float(config.collimator_bore_diameter_mm) / 2.0 - np.maximum(r0, r1)
+    passes_bore = valid_bore & (clearance >= -_EPS)
+    return slit_points, passes_slit, passes_bore, clearance
+
+
+@dataclass(frozen=True)
+class WavelengthRayBundle:
+    name: str
+    wavelength_angstrom: float
+    energy_kev: float
+    darwin_sigma_halfwidth_arcsec: float
+    darwin_pi_halfwidth_arcsec: float
+    structure_factor_h: complex
+    structure_factor_minus_h: complex
+    source_points: np.ndarray
+    incident_directions: np.ndarray
+    crystal_points: np.ndarray
+    exit_directions: np.ndarray
+    slit_points: np.ndarray
+    weights: np.ndarray
+    replicate_ids: np.ndarray
+    replicate_count: int
+    bragg_deviation_arcsec: np.ndarray
+    reflectivity_sigma: np.ndarray
+    reflectivity_pi: np.ndarray
+    reflectivity: np.ndarray
+    hit_crystal: np.ndarray
+    passes_slit: np.ndarray
+    passes_collimator: np.ndarray
+    passes_system: np.ndarray
+    tube_clearance_mm: np.ndarray
+
+    @property
+    def ray_count(self) -> int:
+        return int(self.weights.size)
+
+    def _replicate_means(self, values: np.ndarray) -> np.ndarray:
+        result = np.zeros(self.replicate_count, dtype=float)
+        for index in range(self.replicate_count):
+            mask = self.replicate_ids == index
+            local_weights = self.weights[mask]
+            total = float(np.sum(local_weights))
+            if total > 0.0:
+                result[index] = float(np.sum(local_weights * np.asarray(values, dtype=float)[mask]) / total)
+        return result
+
+    def _weighted_mean(self, values: np.ndarray) -> float:
+        return float(np.sum(self.weights * np.asarray(values, dtype=float)))
+
+    @property
+    def crystal_interception_fraction(self) -> float:
+        return self._weighted_mean(self.hit_crystal.astype(float))
+
+    @property
+    def reflected_fraction_of_local_window(self) -> float:
+        return self._weighted_mean(self.reflectivity * self.hit_crystal)
+
+    @property
+    def reflected_fraction_standard_error(self) -> float:
+        values = self._replicate_means(self.reflectivity * self.hit_crystal)
+        return _replicate_standard_error(values)
+
+    @property
+    def mean_reflectivity_on_finite_crystal(self) -> float:
+        denominator = self.crystal_interception_fraction
+        return self.reflected_fraction_of_local_window / denominator if denominator > 0 else 0.0
+
+    def _conditional_fraction(self, mask: np.ndarray) -> float:
+        reflected = self.weights * self.reflectivity * self.hit_crystal
+        denominator = float(np.sum(reflected))
+        numerator = float(np.sum(reflected * np.asarray(mask, dtype=float)))
+        return numerator / denominator if denominator > 0.0 else 0.0
+
+    def _replicate_conditional_fractions(self, mask: np.ndarray) -> np.ndarray:
+        values = np.zeros(self.replicate_count, dtype=float)
+        for index in range(self.replicate_count):
+            selected = self.replicate_ids == index
+            reflected = self.weights[selected] * self.reflectivity[selected] * self.hit_crystal[selected]
+            denominator = float(np.sum(reflected))
+            if denominator > 0.0:
+                values[index] = float(np.sum(reflected * np.asarray(mask, dtype=float)[selected]) / denominator)
+        return values
+
+    @property
+    def fraction_of_reflected_after_slit(self) -> float:
+        return self._conditional_fraction(self.passes_slit)
+
+    @property
+    def fraction_of_reflected_after_slit_standard_error(self) -> float:
+        return _replicate_standard_error(self._replicate_conditional_fractions(self.passes_slit))
+
+    @property
+    def fraction_of_reflected_after_collimator(self) -> float:
+        return self._conditional_fraction(self.passes_collimator)
+
+    @property
+    def fraction_of_reflected_after_system(self) -> float:
+        return self._conditional_fraction(self.passes_system)
+
+    @property
+    def fraction_of_reflected_after_system_standard_error(self) -> float:
+        return _replicate_standard_error(self._replicate_conditional_fractions(self.passes_system))
+
+    @property
+    def output_fraction_of_local_window(self) -> float:
+        return self._weighted_mean(self.reflectivity * self.hit_crystal * self.passes_system)
+
+    @property
+    def output_fraction_standard_error(self) -> float:
+        values = self._replicate_means(self.reflectivity * self.hit_crystal * self.passes_system)
+        return _replicate_standard_error(values)
+
+
+@dataclass(frozen=True)
+class FiniteBeamResult:
+    source_short_axis: np.ndarray
+    source_long_axis: np.ndarray
+    source_short_samples_mm: np.ndarray
+    source_long_samples_mm: np.ndarray
+    source_profile: str
+    source_focus_azimuth_deg: float
+    phase_space_power: int
+    phase_space_replicates: int
+    phase_space_seed: int
+    phase_space_sample_count_per_replicate: int
+    darwin_span: float
+    meridional_window_halfwidth_arcsec: float
+    sagittal_window_halfwidth_arcsec: float
+    polarization: str
+    bundles: tuple[WavelengthRayBundle, ...]
+
+
+def calculate_finite_beam(
+    *,
+    trace,
+    config,
+    focal_spot_short_mm: float,
+    focal_spot_long_mm: float,
+) -> FiniteBeamResult | None:
+    """Integrate finite focal spot, finite crystal and Darwin acceptance.
+
+    A four-dimensional randomized Sobol sequence samples two source coordinates
+    from the selected normalized intensity profile and two angular coordinates
+    from a finite local angular-radiance window. The angular density is uniform
+    in the tangent-slope coordinates; its exact solid-angle Jacobian is used as
+    an importance weight. Independent scrambles estimate numerical uncertainty.
+
+    The angular interval is deliberately local (``darwin_span`` times the
+    computed Darwin half-width), not the full tube emission solid angle. All
+    throughput values are conditional on this stated angular window.
+    """
+    if not config.finite_beam_enabled:
+        return None
+
+    profile = str(config.source_spot_profile).lower()
+    power = int(config.phase_space_power)
+    replicates = int(config.phase_space_replicates)
+    seed = int(config.phase_space_seed)
+    span = float(config.darwin_span)
+    polarization = str(config.polarization).lower()
+    samples_by_replicate = _sobol_points(power, replicates, seed)
+    samples_per_replicate = 2 ** power
+
+    hkl = tuple(int(v) for v in trace.hkl)
+    branch_data = (
+        ("Kα₁", trace.wavelength_kalpha1_angstrom, trace.energy_kalpha1_kev,
+         math.radians(trace.theta_kalpha1_deg), trace.asymmetry_factor_magnitude,
+         trace.incident_direction_kalpha1, trace.reflection_point_kalpha1),
+        ("Kα₂", trace.wavelength_kalpha2_angstrom, trace.energy_kalpha2_kev,
+         math.radians(trace.theta_kalpha2_deg), trace.asymmetry_factor_kalpha2_magnitude,
+         trace.incident_direction_kalpha2, trace.reflection_point_kalpha2),
+    )
+    factors = [
+        _structure_factor_pair(hkl, energy, trace.lattice_parameter_angstrom)
+        for _, _, energy, _, _, _, _ in branch_data
+    ]
+    widths: list[tuple[float, float]] = []
+    for (_, wavelength, _energy, theta, b, _incident, _reflection), (fh, fminus, volume) in zip(branch_data, factors):
+        sigma = darwin_halfwidth_rad(
+            wavelength, theta, b, fh, fminus,
+            polarization="sigma", unit_cell_volume_angstrom3=volume,
+        )
+        pi = darwin_halfwidth_rad(
+            wavelength, theta, b, fh, fminus,
+            polarization="pi", unit_cell_volume_angstrom3=volume,
+        )
+        widths.append((sigma, pi))
+    reference_width = max(max(pair) for pair in widths)
+    if not math.isfinite(reference_width) or reference_width <= 0.0:
+        raise RuntimeError("Невозможно построить угловую область по Darwin width")
+
+    incident_k1 = _unit(np.asarray(trace.incident_direction_kalpha1), name="Kα₁")
+    lattice_normal = _unit(
+        np.asarray(trace.incident_direction_kalpha1) - np.asarray(trace.exit_direction_kalpha1),
+        name="нормали дифрагирующих кристаллографических плоскостей",
+    )
+    meridional_source = _unit(
+        lattice_normal - float(np.dot(lattice_normal, incident_k1)) * incident_k1,
+        name="меридиональной оси источника",
+    )
+    sagittal_source = _unit(np.cross(incident_k1, meridional_source), name="сагиттальной оси источника")
+    azimuth = math.radians(float(config.source_focus_azimuth_deg))
+    short_axis = math.cos(azimuth) * meridional_source + math.sin(azimuth) * sagittal_source
+    long_axis = -math.sin(azimuth) * meridional_source + math.cos(azimuth) * sagittal_source
+    short_axis = _unit(short_axis, name="короткой оси фокального пятна")
+    long_axis = _unit(long_axis, name="длинной оси фокального пятна")
+
+    source_center = np.asarray(trace.source_point, dtype=float) + np.array((
+        config.crystal_offset_x_mm, config.crystal_offset_y_mm, config.crystal_offset_z_mm,
+    ), dtype=float)
+    surface_center = np.asarray(trace.surface_center, dtype=float) + np.array((
+        config.crystal_offset_x_mm, config.crystal_offset_y_mm, config.crystal_offset_z_mm,
+    ), dtype=float)
+    surface_normal = _unit(np.asarray(trace.surface_normal), name="нормали поверхности кристалла")
+    surface_tangent = _unit(np.asarray(trace.surface_tangent), name="касательной поверхности кристалла")
+    width_axis = _unit(np.cross(surface_normal, surface_tangent), name="оси ширины кристалла")
+    lattice_normal = _unit(lattice_normal, name="нормали дифрагирующей плоскости")
+
+    minimum_bragg_angle = min(item[3] for item in branch_data)
+    sagittal_half = math.sqrt(
+        2.0 * span * reference_width / max(math.tan(minimum_bragg_angle), 1.0e-10)
+    )
+    meridional_half = 2.0 * span * reference_width
+    sagittal_half_arcsec = sagittal_half * _RAD_TO_ARCSEC
+
+    source_short_by_rep: list[np.ndarray] = []
+    source_long_by_rep: list[np.ndarray] = []
+    for points in samples_by_replicate:
+        source_short_by_rep.append(profile_quantile(
+            points[:, 0], float(focal_spot_short_mm), profile,
+        ))
+        source_long_by_rep.append(profile_quantile(
+            points[:, 1], float(focal_spot_long_mm), profile,
+        ))
+    slit_x = float(config.slit_position_x_mm)
+    output: list[WavelengthRayBundle] = []
+
+    for index, (branch, factor, (sigma_width, pi_width)) in enumerate(zip(branch_data, factors, widths)):
+        name, wavelength, energy, theta, _b, incident0, _reflection = branch
+        central_incident = _unit(np.asarray(incident0), name=f"падающего луча {name}")
+        meridional = _unit(
+            lattice_normal - float(np.dot(lattice_normal, central_incident)) * central_incident,
+            name=f"меридиональной оси для {name}",
+        )
+        sagittal = _unit(np.cross(central_incident, meridional), name=f"сагиттальной оси для {name}")
+        rays_data: dict[str, list[np.ndarray]] = {
+            key: [] for key in (
+                "sources", "incidents", "crystal", "exits", "slits", "weights", "replicate_ids",
+                "deviations", "rs", "rp", "r", "hit", "slit", "bore", "clearance",
+            )
+        }
+
+        for replicate, samples in enumerate(samples_by_replicate):
+            source_short = source_short_by_rep[replicate]
+            source_long = source_long_by_rep[replicate]
+            sources = (
+                source_center[None, :]
+                + source_short[:, None] * short_axis[None, :]
+                + source_long[:, None] * long_axis[None, :]
+            )
+            delta_m = (2.0 * samples[:, 2] - 1.0) * meridional_half
+            delta_s = (2.0 * samples[:, 3] - 1.0) * sagittal_half
+            tan_m, tan_s = np.tan(delta_m), np.tan(delta_s)
+            raw_dirs = (
+                central_incident[None, :]
+                + tan_m[:, None] * meridional[None, :]
+                + tan_s[:, None] * sagittal[None, :]
+            )
+            angular_dirs = raw_dirs / np.linalg.norm(raw_dirs, axis=1, keepdims=True)
+            jacobian = _solid_angle_jacobian(tan_m, tan_s)
+            local_weights = jacobian / float(np.sum(jacobian)) / replicates
+
+            crystal_points, hit = _intersect_finite_crystal(
+                sources, angular_dirs, surface_center, surface_normal,
+                surface_tangent, width_axis,
+                config.crystal_length_mm, config.crystal_width_mm,
+            )
+            deviation = np.arcsin(np.clip(np.abs(angular_dirs @ lattice_normal), 0.0, 1.0)) - theta
+            rs = darwin_reflectivity(deviation / sigma_width) if sigma_width > 0 else np.zeros_like(deviation)
+            rp = darwin_reflectivity(deviation / pi_width) if pi_width > 0 else np.zeros_like(deviation)
+            if polarization == "sigma":
+                reflectivity = rs
+            elif polarization == "pi":
+                reflectivity = rp
+            else:
+                reflectivity = 0.5 * (rs + rp)
+            exits = angular_dirs - 2.0 * (angular_dirs @ lattice_normal)[:, None] * lattice_normal[None, :]
+            exits /= np.linalg.norm(exits, axis=1, keepdims=True)
+            slit_points, passes_slit, passes_bore, clearance = _slit_and_bore(
+                crystal_points, exits, hit, config,
+            )
+
+            rows = {
+                "sources": sources,
+                "incidents": angular_dirs,
+                "crystal": crystal_points,
+                "exits": exits,
+                "slits": slit_points,
+                "weights": local_weights,
+                "replicate_ids": np.full(samples_per_replicate, replicate, dtype=np.int16),
+                "deviations": deviation * _RAD_TO_ARCSEC,
+                "rs": rs,
+                "rp": rp,
+                "r": reflectivity,
+                "hit": hit.astype(bool),
+                "slit": passes_slit.astype(bool),
+                "bore": passes_bore.astype(bool),
+                "clearance": clearance,
+            }
+            for key, value in rows.items():
+                rays_data[key].append(np.asarray(value))
+
+        concatenate = lambda key: np.concatenate(rays_data[key], axis=0)
+        hit_array = concatenate("hit").astype(bool)
+        slit_array = concatenate("slit").astype(bool)
+        bore_array = concatenate("bore").astype(bool)
+        system_array = slit_array & bore_array & hit_array
+        output.append(WavelengthRayBundle(
+            name=name,
+            wavelength_angstrom=float(wavelength),
+            energy_kev=float(energy),
+            darwin_sigma_halfwidth_arcsec=float(sigma_width * _RAD_TO_ARCSEC),
+            darwin_pi_halfwidth_arcsec=float(pi_width * _RAD_TO_ARCSEC),
+            structure_factor_h=factor[0],
+            structure_factor_minus_h=factor[1],
+            source_points=concatenate("sources"),
+            incident_directions=concatenate("incidents"),
+            crystal_points=concatenate("crystal"),
+            exit_directions=concatenate("exits"),
+            slit_points=concatenate("slits"),
+            weights=concatenate("weights"),
+            replicate_ids=concatenate("replicate_ids").astype(np.int16),
+            replicate_count=replicates,
+            bragg_deviation_arcsec=concatenate("deviations"),
+            reflectivity_sigma=concatenate("rs"),
+            reflectivity_pi=concatenate("rp"),
+            reflectivity=concatenate("r"),
+            hit_crystal=hit_array,
+            passes_slit=slit_array,
+            passes_collimator=bore_array,
+            passes_system=system_array,
+            tube_clearance_mm=concatenate("clearance"),
+        ))
+
+    return FiniteBeamResult(
+        source_short_axis=short_axis,
+        source_long_axis=long_axis,
+        source_short_samples_mm=source_short_by_rep[0],
+        source_long_samples_mm=source_long_by_rep[0],
+        source_profile=profile,
+        source_focus_azimuth_deg=float(config.source_focus_azimuth_deg),
+        phase_space_power=power,
+        phase_space_replicates=replicates,
+        phase_space_seed=seed,
+        phase_space_sample_count_per_replicate=samples_per_replicate,
+        darwin_span=span,
+        meridional_window_halfwidth_arcsec=meridional_half * _RAD_TO_ARCSEC,
+        sagittal_window_halfwidth_arcsec=sagittal_half_arcsec,
+        polarization=polarization,
+        bundles=tuple(output),
+    )

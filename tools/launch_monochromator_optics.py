@@ -58,7 +58,7 @@ def self_test(config: MonochromatorOpticsConfig) -> None:
         separation = np.asarray(result.sample_plane_separation_mm)
         if abs(float(separation[2])) > 1e-7:
             raise RuntimeError("При roll=+90° дисперсия должна находиться в плоскости X–Y")
-    print("OK: конфигурация валидна; расчёт Si Bragg завершён.")
+    print("OK: конфигурация валидна; центральная геометрия Si Bragg завершена.")
     print(f"OK: Si{trace.hkl} · θB(Kα₁)={trace.theta_kalpha1_deg:.8f}° · "
           f"θB(Kα₂)={trace.theta_kalpha2_deg:.8f}°.")
     print(f"OK: Δθ(Kα₂−Kα₁)={result.angular_separation_arcsec:.4f} arcsec; "
@@ -66,7 +66,24 @@ def self_test(config: MonochromatorOpticsConfig) -> None:
     for ray in result.rays:
         print(f"OK: {ray.name}: щель={ray.passes_slit}, коллиматор={ray.passes_collimator}, "
               f"зазор={ray.tube_clearance_mm:.4f} мм.")
-    print("NOTE: это тест центральных геометрических лучей; он не проверяет Darwin/rocking curves.")
+    if result.finite_beam is not None:
+        print("OK: конечный фокус и Darwin-модель рассчитаны для обеих линий.")
+        for bundle in result.finite_beam.bundles:
+            if not np.isfinite(bundle.weights).all() or np.any(bundle.weights < 0.0):
+                raise RuntimeError(f"{bundle.name}: некорректные веса Sobol-выборки")
+            if not np.isclose(float(np.sum(bundle.weights)), 1.0, atol=1e-10):
+                raise RuntimeError(f"{bundle.name}: веса локального углового окна не нормированы")
+            if not np.isfinite(bundle.exit_directions).all():
+                raise RuntimeError(f"{bundle.name}: конечная трассировка содержит NaN/Inf")
+            print(f"OK: {bundle.name}: Darwin σ/π = "
+                  f"{bundle.darwin_sigma_halfwidth_arcsec:.4f}/"
+                  f"{bundle.darwin_pi_halfwidth_arcsec:.4f} arcsec; "
+                  f"после щели = {bundle.fraction_of_reflected_after_slit:.4%} "
+                  f"± {bundle.fraction_of_reflected_after_slit_standard_error:.3%}; "
+                  f"после системы = {bundle.fraction_of_reflected_after_system:.4%} "
+                  f"± {bundle.fraction_of_reflected_after_system_standard_error:.3%}.")
+    print("NOTE: throughput is relative to the configured local angular window, not absolute tube flux.")
+    print("NOTE: ± values are replicate-based randomized-QMC standard errors, not total physical uncertainty.")
 
 
 def math_is_positive(*values: float) -> bool:
@@ -75,7 +92,7 @@ def math_is_positive(*values: float) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Отдельная модель монохроматора ROC-MCS: корпус, экран/щель, коллиматор и лучи Mo Kα"
+        description="Отдельная модель монохроматора ROC-MCS: конечный фокус, Darwin-отражение, щель и выходной коллиматор Mo Kα"
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
                         help="JSON-конфигурация оптической и механической модели")
@@ -102,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PNG создан: {args.export_png.expanduser()}")
             return 0
 
-        from roc_mcs.gui.monochromator_optics.window import run_window
+        from roc_mcs.monochromator_optics.gui.window import run_window
         return int(run_window(config))
     except Exception as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)

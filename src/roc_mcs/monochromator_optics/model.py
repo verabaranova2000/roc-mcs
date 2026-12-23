@@ -27,6 +27,7 @@ from roc_mcs.diffraction_geometry.xray_tube_source import (
     effective_focal_spot_dimensions_mm,
     tube_profile_summary,
 )
+from .finite_beam import FiniteBeamResult, calculate_finite_beam
 
 _EPS = 1.0e-12
 
@@ -50,7 +51,25 @@ class MonochromatorOpticsConfig:
     # Source preset from the existing ROC-MCS xray_tube_source module.
     takeoff_angle_deg: float = 3.0
 
-    # Drawing 2_1_33: starred values are reference dimensions ("для справок").
+    # Finite-focus and ideal dynamical Darwin model. The source dimensions are
+    # inherited from the project tube preset; the transverse intensity shape
+    # remains a declared model choice rather than a measured tube map.
+    finite_beam_enabled: bool = True
+    source_spot_profile: str = "uniform"
+    source_focus_azimuth_deg: float = 0.0
+    # Deprecated tensor-grid settings retained only to load earlier JSON files.
+    # The finite-source engine now uses randomized Sobol phase-space integration.
+    source_quadrature_order: int = 5
+    angular_quadrature_order: int = 9
+    sagittal_quadrature_order: int = 9
+    phase_space_power: int = 14
+    phase_space_replicates: int = 16
+    phase_space_seed: int = 20261223
+    darwin_span: float = 12.0
+    polarization: str = "unpolarized"
+
+    # Simplified assembly envelope from the supplied assembly sheets. Some
+    # source dimensions are reference dimensions; this is not a full CAD solid.
     housing_outer_diameter_mm: float = 103.0
     housing_height_mm: float = 71.5
     housing_cover_width_mm: float = 62.0
@@ -59,8 +78,9 @@ class MonochromatorOpticsConfig:
     collimator_bore_diameter_mm: float = 18.0
     collimator_outer_diameter_mm: float = 24.0
 
-    # Collimator diameters are on the assembly drawing; its axial length is not.
-    # The editable length is a visual placeholder until ТРС03.04.000 detail arrives.
+    # Collimator identity and Ø24/Ø18 are confirmed on the finish drawing.
+    # The effective ray-tracing cylinder's start and length are independent
+    # model datums; 146 and 180 mm on the drawing are not a full clear-bore chain.
 
     # Assembly drawing identifies an "Экран", but does not dimension a slit.
     # The opening and its location are therefore explicit editable assumptions.
@@ -90,6 +110,7 @@ class MonochromatorOpticsConfig:
             "slit_position_x_mm", "slit_opening_y_mm", "slit_opening_z_mm",
             "slit_center_y_mm", "slit_center_z_mm", "crystal_offset_x_mm",
             "crystal_offset_y_mm", "crystal_offset_z_mm",
+            "source_focus_azimuth_deg", "darwin_span",
         )
         for name in numeric_fields:
             value = getattr(self, name)
@@ -133,10 +154,41 @@ class MonochromatorOpticsConfig:
             "crystal_offset_x_mm": self.crystal_offset_x_mm,
             "crystal_offset_y_mm": self.crystal_offset_y_mm,
             "crystal_offset_z_mm": self.crystal_offset_z_mm,
+            "source_focus_azimuth_deg": self.source_focus_azimuth_deg,
         }
         for name, value in finite.items():
             if not math.isfinite(float(value)):
                 raise ValueError(f"{name} должен быть конечным числом")
+        # Legacy values are validated for backward-compatible config loading,
+        # but are not used by the Sobol phase-space engine.
+        for name in ("source_quadrature_order", "angular_quadrature_order", "sagittal_quadrature_order",
+                     "phase_space_power", "phase_space_replicates", "phase_space_seed"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or int(value) != value:
+                raise ValueError(f"{name} должен быть целым числом")
+        if not 1 <= int(self.source_quadrature_order) <= 21:
+            raise ValueError("source_quadrature_order должен быть в диапазоне 1…21")
+        if not 4 <= int(self.angular_quadrature_order) <= 31:
+            raise ValueError("angular_quadrature_order должен быть в диапазоне 4…31")
+        if not 4 <= int(self.sagittal_quadrature_order) <= 31:
+            raise ValueError("sagittal_quadrature_order должен быть в диапазоне 4…31")
+        if not 8 <= int(self.phase_space_power) <= 15:
+            raise ValueError("phase_space_power должен быть в диапазоне 8…15")
+        if not 2 <= int(self.phase_space_replicates) <= 16:
+            raise ValueError("phase_space_replicates должен быть в диапазоне 2…16")
+        if not 0 <= int(self.phase_space_seed) <= 2**31 - 1:
+            raise ValueError("phase_space_seed должен быть в диапазоне 0…2³¹−1")
+        for name in ("source_quadrature_order", "angular_quadrature_order", "sagittal_quadrature_order",
+                     "phase_space_power", "phase_space_replicates", "phase_space_seed"):
+            object.__setattr__(self, name, int(getattr(self, name)))
+        if not isinstance(self.finite_beam_enabled, bool):
+            raise ValueError("finite_beam_enabled должен быть логическим значением")
+        if self.source_spot_profile not in {"uniform", "gaussian"}:
+            raise ValueError("source_spot_profile должен быть uniform или gaussian")
+        if self.polarization not in {"unpolarized", "sigma", "pi"}:
+            raise ValueError("polarization должен быть unpolarized, sigma или pi")
+        if not 2.0 < self.darwin_span <= 100.0:
+            raise ValueError("darwin_span должен быть в диапазоне (2, 100]")
         if self.collimator_outer_diameter_mm <= self.collimator_bore_diameter_mm:
             raise ValueError("Наружный диаметр коллиматора должен быть больше диаметра отверстия")
         tube_start = self.collimator_start_x_mm
@@ -195,6 +247,7 @@ class MonochromatorOpticsResult:
     focal_spot_short_mm: float
     focal_spot_long_mm: float
     source_description: str
+    finite_beam: FiniteBeamResult | None = None
     slit_is_drawing_defined: bool = False
     crystal_datum_is_drawing_defined: bool = False
     collimator_start_is_drawing_defined: bool = False
@@ -332,6 +385,13 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
             passes_collimator=bool(clearance >= -_EPS),
         ))
 
+    finite_beam = calculate_finite_beam(
+        trace=trace,
+        config=config,
+        focal_spot_short_mm=float(spot_short),
+        focal_spot_long_mm=float(spot_long),
+    )
+
     return MonochromatorOpticsResult(
         config=config,
         bragg_trace=trace,
@@ -339,6 +399,7 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         focal_spot_short_mm=float(spot_short),
         focal_spot_long_mm=float(spot_long),
         source_description=tube_profile_summary(),
+        finite_beam=finite_beam,
         slit_is_drawing_defined=False,
         crystal_datum_is_drawing_defined=False,
         collimator_start_is_drawing_defined=False,

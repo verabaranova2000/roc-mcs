@@ -27,7 +27,7 @@ def test_vtk_scene_builds_assembly_and_ray_actors():
     vtk_core = pytest.importorskip("vtkmodules.vtkRenderingCore")
     vtk_window = vtk_core.vtkRenderWindow()
     vtk_window.SetOffScreenRendering(1)
-    from roc_mcs.gui.monochromator_optics.vtk_scene import MonochromatorVTKScene
+    from roc_mcs.monochromator_optics.gui.vtk_scene import MonochromatorVTKScene
 
     scene = MonochromatorVTKScene(vtk_window)
     # The sandbox has no display server; suppress the final Render() call while

@@ -7,6 +7,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Rectangle
 
 from .model import MonochromatorOpticsResult, OpticalRay
+from .finite_beam import darwin_reflectivity
 
 RAY_STYLES = {
     "Kα₁": {"color": "#d1495b", "label": "Mo Kα₁"},
@@ -32,9 +33,11 @@ def _configure_axes(ax, *, title: str, xlabel: str, ylabel: str) -> None:
 
 
 def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figure:
-    """Build A/B/C drawings from the same immutable ray result used by VTK."""
-    if panel_key not in {"a", "b", "c"}:
+    """Build orthographic projections or finite-focus/Darwin diagnostics."""
+    if panel_key not in {"a", "b", "c", "e"}:
         raise ValueError(f"Неизвестная проекция монохроматора: {panel_key!r}")
+    if panel_key == "e":
+        return _make_finite_diagnostics_figure(result)
 
     cfg = result.config
     fig = Figure(figsize=(7.4, 5.2), dpi=100, constrained_layout=True)
@@ -88,6 +91,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                     color=style["color"], linewidth=1.8, linestyle=status_ls,
                     label=f"{style['label']} · {'проходит' if ray.passes_system else 'отсечён'}")
             ax.scatter((crystal_point[0],), (crystal_point[2],), color=style["color"], s=18, zorder=5)
+        _draw_bundle_projection(result, "a", ax, x_right)
         ax.set_xlim(x_right, -housing_r - 12.0)
         ax.set_ylim(-z_half, z_half)
         ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
@@ -102,7 +106,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         # assembly drawing provides no such section.
         if slit_x >= tube_start:
             ax.add_patch(Circle((0.0, 0.0), bore_r, facecolor="#dbe7ee", edgecolor="#455a64",
-                                alpha=0.38, linewidth=1.4, label="Отверстие коллиматора Ø18*"))
+                                alpha=0.38, linewidth=1.4, label="Проход коллиматора Ø18"))
         slit_cy = cfg.slit_center_y_mm
         slit_cz = cfg.slit_center_z_mm
         ax.add_patch(Rectangle((slit_cy - cfg.slit_opening_y_mm / 2.0,
@@ -110,6 +114,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                                cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
                                facecolor="#f9c74f", edgecolor="#b7791f", alpha=0.8,
                                linewidth=1.2, label="Условная щель (допущение)"))
+        _draw_bundle_slit_footprint(result, ax, maximum=650)
         for ray in result.rays:
             style = RAY_STYLES[ray.name]
             marker = "o" if ray.passes_system else "X"
@@ -128,6 +133,14 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         for ray in result.rays:
             reach = max(reach, abs(float(ray.slit_point[1])) * 1.15,
                         abs(float(ray.slit_point[2])) * 1.15)
+        if result.finite_beam is not None:
+            for bundle in result.finite_beam.bundles:
+                visible = bundle.hit_crystal & np.isfinite(bundle.slit_points).all(axis=1)
+                visible &= bundle.reflectivity > 1.0e-8
+                if np.any(visible):
+                    finite_points = bundle.slit_points[visible]
+                    reach = max(reach, float(np.max(np.abs(finite_points[:, 1]))) * 1.15,
+                                float(np.max(np.abs(finite_points[:, 2]))) * 1.15)
         ax.set_xlim(-reach, reach)
         ax.set_ylim(-reach, reach)
         ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
@@ -159,6 +172,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                     label=f"{style['label']} · {'проходит' if ray.passes_system else 'отсечён'}")
             ax.scatter((ray.crystal_point[0],), (ray.crystal_point[1],),
                        color=style["color"], s=18, zorder=5)
+        _draw_bundle_projection(result, "c", ax, x_right)
         ax.set_xlim(x_right, -housing_r - 12.0)
         ax.set_ylim(-y_span, y_span)
         ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
@@ -170,6 +184,172 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
             bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.8, "edgecolor": "#999999"})
     return fig
 
+
+
+def _representative_bundle_indices(bundle, maximum: int = 48) -> np.ndarray:
+    candidates = np.flatnonzero(
+        bundle.hit_crystal & np.isfinite(bundle.crystal_points).all(axis=1)
+        & (bundle.reflectivity > 1.0e-8)
+    )
+    if candidates.size == 0:
+        return candidates
+    # Select a deterministic spatially distributed sample, not only the most
+    # reflective central rays; this preserves the finite-footprint envelope.
+    coordinate = bundle.slit_points[candidates, 1]
+    finite = np.isfinite(coordinate)
+    candidates = candidates[finite]
+    if candidates.size == 0:
+        return candidates
+    candidates = candidates[np.argsort(bundle.slit_points[candidates, 1])]
+    if candidates.size > maximum:
+        positions = np.linspace(0, candidates.size - 1, maximum).round().astype(int)
+        candidates = candidates[positions]
+    return candidates
+
+
+def _draw_bundle_projection(result: MonochromatorOpticsResult, plane: str, ax, x_right: float) -> None:
+    if result.finite_beam is None:
+        return
+    for bundle in result.finite_beam.bundles:
+        style = RAY_STYLES[bundle.name]
+        for index in _representative_bundle_indices(bundle, maximum=48):
+            point = bundle.crystal_points[index]
+            direction = bundle.exit_directions[index]
+            dx = float(direction[0])
+            if dx <= 1.0e-12:
+                continue
+            end = point + (x_right - float(point[0])) / dx * direction
+            alpha = 0.18 + 0.52 * math_sqrt_safe(float(bundle.reflectivity[index]))
+            if not bool(bundle.passes_system[index]):
+                alpha *= 0.5
+            if plane == "a":
+                ax.plot((point[0], end[0]), (point[2], end[2]), color=style["color"],
+                        linewidth=0.65, alpha=alpha)
+            else:
+                ax.plot((point[0], end[0]), (point[1], end[1]), color=style["color"],
+                        linewidth=0.65, alpha=alpha)
+
+
+def math_sqrt_safe(value: float) -> float:
+    return float(np.sqrt(max(0.0, value)))
+
+
+def _draw_bundle_slit_footprint(result: MonochromatorOpticsResult, ax, maximum: int = 650) -> None:
+    if result.finite_beam is None:
+        return
+    for bundle in result.finite_beam.bundles:
+        style = RAY_STYLES[bundle.name]
+        candidates = np.flatnonzero(
+            bundle.hit_crystal & np.isfinite(bundle.slit_points).all(axis=1)
+            & (bundle.reflectivity > 1.0e-6)
+        )
+        if candidates.size == 0:
+            continue
+        if candidates.size > maximum:
+            candidates = candidates[np.linspace(0, candidates.size - 1, maximum).round().astype(int)]
+        weights = bundle.weights[candidates] * bundle.reflectivity[candidates]
+        scale = weights / max(float(np.max(weights)), 1.0e-30)
+        ax.scatter(bundle.slit_points[candidates, 1], bundle.slit_points[candidates, 2],
+                   s=3.0 + 10.0 * scale, color=style["color"], alpha=0.22,
+                   edgecolors="none", label=f"{style['label']} · finite focus")
+
+
+def _make_finite_diagnostics_figure(result: MonochromatorOpticsResult) -> Figure:
+    fig = Figure(figsize=(13.2, 4.8), dpi=100, constrained_layout=True)
+    if result.finite_beam is None:
+        ax = fig.add_subplot(111)
+        ax.text(0.5, 0.5, "Конечный фокус отключён", ha="center", va="center")
+        ax.set_axis_off()
+        return fig
+
+    finite = result.finite_beam
+    axes = fig.subplots(1, 3)
+    source_ax, rocking_ax, slit_ax = axes
+    # Plot one independent Sobol scramble; source points are direct samples
+    # from the configured spatial intensity profile.
+    source_ax.scatter(
+        finite.source_long_samples_mm, finite.source_short_samples_mm,
+        s=5, alpha=0.45, color="#264653",
+    )
+    source_ax.add_patch(Rectangle(
+        (-result.focal_spot_long_mm / 2.0, -result.focal_spot_short_mm / 2.0),
+        result.focal_spot_long_mm, result.focal_spot_short_mm,
+        fill=False, edgecolor="#264653", linewidth=1.0,
+    ))
+    source_ax.set_title("Источник · проекция фокального пятна")
+    source_ax.set_xlabel("Длинная ось, мм")
+    source_ax.set_ylabel("Короткая ось, мм")
+    source_ax.grid(True, alpha=0.25)
+    source_ax.set_aspect("equal", adjustable="datalim")
+    source_ax.text(
+        0.02, 0.02,
+        f"{result.focal_spot_short_mm:.5f} × {result.focal_spot_long_mm:.3f} мм\n"
+        f"профиль: {finite.source_profile}; азимут: {finite.source_focus_azimuth_deg:.2f}°",
+        transform=source_ax.transAxes, fontsize=8, va="bottom",
+    )
+
+    for bundle in finite.bundles:
+        style = RAY_STYLES[bundle.name]
+        halfwidth = max(bundle.darwin_sigma_halfwidth_arcsec, bundle.darwin_pi_halfwidth_arcsec)
+        deviations = np.linspace(-8.0 * halfwidth, 8.0 * halfwidth, 1001)
+        sigma = darwin_reflectivity(deviations / max(bundle.darwin_sigma_halfwidth_arcsec, 1e-30))
+        pi = darwin_reflectivity(deviations / max(bundle.darwin_pi_halfwidth_arcsec, 1e-30))
+        if finite.polarization == "sigma":
+            total = sigma
+        elif finite.polarization == "pi":
+            total = pi
+        else:
+            total = 0.5 * (sigma + pi)
+        rocking_ax.plot(deviations, total, color=style["color"], linewidth=1.7,
+                        label=f"{style['label']} · R({finite.polarization})")
+        rocking_ax.axvline(bundle.darwin_sigma_halfwidth_arcsec, color=style["color"],
+                           linestyle=":", linewidth=0.7, alpha=0.7)
+        rocking_ax.axvline(-bundle.darwin_sigma_halfwidth_arcsec, color=style["color"],
+                           linestyle=":", linewidth=0.7, alpha=0.7)
+        rocking_ax.axvline(bundle.darwin_pi_halfwidth_arcsec, color=style["color"],
+                           linestyle="--", linewidth=0.6, alpha=0.35)
+        rocking_ax.axvline(-bundle.darwin_pi_halfwidth_arcsec, color=style["color"],
+                           linestyle="--", linewidth=0.6, alpha=0.35)
+    rocking_ax.set_title("Идеальная Darwin / rocking curve")
+    rocking_ax.set_xlabel("Отклонение от Брэгга, arcsec")
+    rocking_ax.set_ylabel("Относительная отражательная способность R")
+    rocking_ax.set_ylim(-0.02, 1.04)
+    rocking_ax.grid(True, alpha=0.25)
+    rocking_ax.legend(fontsize=7)
+
+    cfg = result.config
+    slit_ax.add_patch(Rectangle(
+        (cfg.slit_center_y_mm - cfg.slit_opening_y_mm / 2.0,
+         cfg.slit_center_z_mm - cfg.slit_opening_z_mm / 2.0),
+        cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
+        facecolor="#f9c74f", edgecolor="#b7791f", alpha=0.45,
+        label="условная щель",
+    ))
+    for bundle in finite.bundles:
+        style = RAY_STYLES[bundle.name]
+        candidates = np.flatnonzero(
+            bundle.hit_crystal & np.isfinite(bundle.slit_points).all(axis=1)
+            & (bundle.reflectivity > 1.0e-6)
+        )
+        if candidates.size > 700:
+            candidates = candidates[np.linspace(0, candidates.size - 1, 700).round().astype(int)]
+        if candidates.size:
+            ax_weight = bundle.weights[candidates] * bundle.reflectivity[candidates]
+            size = 4.0 + 22.0 * ax_weight / max(float(ax_weight.max()), 1e-30)
+            slit_ax.scatter(bundle.slit_points[candidates, 1], bundle.slit_points[candidates, 2],
+                            s=size, color=style["color"], alpha=0.3,
+                            edgecolors="none", label=f"{style['label']} · bundle")
+    for ray in result.rays:
+        style = RAY_STYLES[ray.name]
+        slit_ax.scatter(ray.slit_point[1], ray.slit_point[2], color=style["color"],
+                        marker="x", s=48, linewidths=1.4, label=f"{style['label']} · центральный")
+    slit_ax.set_title("Фокальное распределение в плоскости щели")
+    slit_ax.set_xlabel("Y, мм")
+    slit_ax.set_ylabel("Z, мм")
+    slit_ax.grid(True, alpha=0.25)
+    slit_ax.set_aspect("equal", adjustable="datalim")
+    slit_ax.legend(fontsize=6, loc="best")
+    return fig
 
 def export_optics_png(result: MonochromatorOpticsResult, path: str) -> None:
     """Export the three 2D views to one high-resolution PNG for reports."""
@@ -208,6 +388,7 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
             ax.plot((ray.crystal_point[0], end[0]), (ray.crystal_point[2], end[2]),
                     color=st["color"], linestyle="-" if ray.passes_system else "--",
                     label=f"{st['label']} ({'да' if ray.passes_system else 'нет'})")
+        _draw_bundle_projection(result, "a", ax, x_right)
         ax.set_xlim(x_right, -housing_r-12)
     elif panel_key == "b":
         _configure_axes(ax, title=f"B · СЕЧЕНИЕ · X={slit_x:.2f} мм", xlabel="Y, мм", ylabel="Z, мм")
@@ -217,6 +398,7 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
                                 cfg.slit_center_z_mm-cfg.slit_opening_z_mm/2),
                                cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
                                alpha=0.65, color="#f9c74f"))
+        _draw_bundle_slit_footprint(result, ax, maximum=800)
         for ray in result.rays:
             st = RAY_STYLES[ray.name]
             ax.scatter(ray.slit_point[1], ray.slit_point[2], color=st["color"], s=35,
@@ -229,6 +411,14 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
             *(abs(float(r.slit_point[1])) * 1.15 for r in result.rays),
             *(abs(float(r.slit_point[2])) * 1.15 for r in result.rays),
         )
+        if result.finite_beam is not None:
+            for bundle in result.finite_beam.bundles:
+                visible = bundle.hit_crystal & np.isfinite(bundle.slit_points).all(axis=1)
+                visible &= bundle.reflectivity > 1.0e-8
+                if np.any(visible):
+                    finite_points = bundle.slit_points[visible]
+                    lim = max(lim, float(np.max(np.abs(finite_points[:, 1]))) * 1.15,
+                              float(np.max(np.abs(finite_points[:, 2]))) * 1.15)
         ax.set_xlim(-lim,lim); ax.set_ylim(-lim,lim)
     else:
         _configure_axes(ax, title="C · СВЕРХУ · X–Y", xlabel="X, мм", ylabel="Y, мм")
@@ -239,5 +429,6 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
             end = _plane_point(ray, x_right)
             ax.plot((ray.crystal_point[0],end[0]),(ray.crystal_point[1],end[1]),
                     color=st["color"],linestyle="-" if ray.passes_system else "--",label=st["label"])
+        _draw_bundle_projection(result, "c", ax, x_right)
         ax.set_xlim(x_right,-housing_r-12)
     ax.legend(fontsize=7, loc="best")

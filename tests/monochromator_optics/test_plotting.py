@@ -50,7 +50,7 @@ def test_b_view_does_not_draw_tube_bore_before_tube_starts():
     result = calculate_optics(MonochromatorOpticsConfig(slit_position_x_mm=30.0))
     figure = make_panel_figure(result, "b")
     labels = [patch.get_label() for patch in figure.axes[0].patches]
-    assert "Отверстие коллиматора Ø18*" not in labels
+    assert "Проход коллиматора Ø18" not in labels
     figure.clear()
 
 
@@ -58,7 +58,7 @@ def test_b_view_draws_tube_bore_when_slit_plane_is_inside_tube():
     result = calculate_optics(MonochromatorOpticsConfig(slit_position_x_mm=60.0))
     figure = make_panel_figure(result, "b")
     labels = [patch.get_label() for patch in figure.axes[0].patches]
-    assert "Отверстие коллиматора Ø18*" in labels
+    assert "Проход коллиматора Ø18" in labels
     figure.clear()
 
 
@@ -79,5 +79,17 @@ def test_b_view_uses_independent_tube_start_datum():
     ))
     figure = make_panel_figure(result, "b")
     labels = [patch.get_label() for patch in figure.axes[0].patches]
-    assert "Отверстие коллиматора Ø18*" not in labels
+    assert "Проход коллиматора Ø18" not in labels
+    figure.clear()
+
+
+def test_finite_focus_diagnostics_panel_has_source_darwin_and_slit_axes():
+    result = calculate_optics(MonochromatorOpticsConfig(
+        phase_space_power=9, phase_space_replicates=4,
+    ))
+    figure = make_panel_figure(result, "e")
+    assert len(figure.axes) == 3
+    assert "фокального" in figure.axes[0].get_title().lower()
+    assert "darwin" in figure.axes[1].get_title().lower()
+    assert "щели" in figure.axes[2].get_title().lower()
     figure.clear()

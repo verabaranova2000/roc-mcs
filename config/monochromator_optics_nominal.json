@@ -10,6 +10,14 @@
   "wavelength_source": "oxford_xcalibur",
   "cell_source": "nist_codata_2018",
   "takeoff_angle_deg": 3.0,
+  "finite_beam_enabled": true,
+  "source_spot_profile": "uniform",
+  "source_focus_azimuth_deg": 0.0,
+  "source_quadrature_order": 5,
+  "angular_quadrature_order": 9,
+  "sagittal_quadrature_order": 9,
+  "darwin_span": 12.0,
+  "polarization": "unpolarized",
   "housing_outer_diameter_mm": 103.0,
   "housing_height_mm": 71.5,
   "housing_cover_width_mm": 62.0,
@@ -24,5 +32,8 @@
   "slit_center_z_mm": 0.0,
   "crystal_offset_x_mm": 0.0,
   "crystal_offset_y_mm": 0.0,
-  "crystal_offset_z_mm": 0.0
+  "crystal_offset_z_mm": 0.0,
+  "phase_space_power": 14,
+  "phase_space_replicates": 16,
+  "phase_space_seed": 20261223
 }
