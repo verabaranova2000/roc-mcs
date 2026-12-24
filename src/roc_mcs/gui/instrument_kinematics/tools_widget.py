@@ -18,6 +18,12 @@ from roc_mcs.gui.instrument_kinematics.beam_appearance import BeamAppearanceDial
 from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
     DEFAULT_BEAM_APPEARANCE, normalize_beam_appearance,
 )
+from roc_mcs.gui.instrument_kinematics.reciprocal_space_options import (
+    DEFAULT_RECIPROCAL_SPACE_OPTIONS, normalize_reciprocal_space_options,
+)
+from roc_mcs.gui.instrument_kinematics.reciprocal_space_dialog import (
+    ReciprocalSpaceSettingsDialog,
+)
 
 
 class _DirectionalAxisButton(QToolButton):
@@ -70,6 +76,9 @@ class InstrumentPlotToolsWidget(QWidget):
     projection_requested = pyqtSignal(bool)
     scan_capture_requested = pyqtSignal()
     beam_appearance_changed = pyqtSignal(dict)
+    reciprocal_space_changed = pyqtSignal(dict)
+    reciprocal_pose_apply_requested = pyqtSignal(dict)
+    reciprocal_pose_restore_requested = pyqtSignal()
 
     _PLOT_BUTTON_SIZE = 32
     _VTK_BUTTON_SIZE = 27
@@ -87,6 +96,12 @@ class InstrumentPlotToolsWidget(QWidget):
         self._scene_available = True
         self._beam_appearance = normalize_beam_appearance(DEFAULT_BEAM_APPEARANCE)
         self._beam_appearance_dialog: BeamAppearanceDialog | None = None
+        self._reciprocal_space_options = normalize_reciprocal_space_options(
+            DEFAULT_RECIPROCAL_SPACE_OPTIONS
+        )
+        self._reciprocal_space_dialog: ReciprocalSpaceSettingsDialog | None = None
+        self._selected_reciprocal_node: dict | None = None
+        self._reciprocal_pose_preview_active = False
         self._button_size = self._VTK_BUTTON_SIZE if self._include_orientation else self._PLOT_BUTTON_SIZE
         self._icon_px = self._icon_size()
         self._pending_camera_preset = None
@@ -138,6 +153,10 @@ class InstrumentPlotToolsWidget(QWidget):
         self.scene_objects_button = None
         self.scene_objects_menu = None
         self.beam_appearance_action = None
+        self.reciprocal_space_action = None
+        self.reciprocal_space_settings_action = None
+        self.reciprocal_pose_apply_action = None
+        self.reciprocal_pose_restore_action = None
         self.orientation_button = None
         self.orientation_btn = None  # Name-compatible with ROI Explorer's VTK toolbar.
         self.orientation_menu = None
@@ -225,12 +244,145 @@ class InstrumentPlotToolsWidget(QWidget):
         )
         action.triggered.connect(self.open_beam_appearance_dialog)
         menu.addAction(action)
+        menu.addSeparator()
+        reciprocal_action = QAction("Сфера Эвальда и обратная решётка", menu)
+        reciprocal_action.setObjectName("instrumentReciprocalSpaceToggle")
+        reciprocal_action.setCheckable(True)
+        reciprocal_action.setChecked(self._reciprocal_space_options["visible"])
+        reciprocal_action.setToolTip(
+            "Показать вокруг образца в основной 3D-сцене сферу Эвальда и узлы "
+            "обратной решётки, поворачивающиеся вместе с кристаллом"
+        )
+        reciprocal_action.toggled.connect(self._on_reciprocal_space_toggled)
+        menu.addAction(reciprocal_action)
+        reciprocal_settings_action = QAction("Параметры обратного пространства…", menu)
+        reciprocal_settings_action.setObjectName("instrumentReciprocalSpaceSettings")
+        reciprocal_settings_action.setToolTip(
+            "Настроить диапазон hkl, сферу Эвальда и подписи узлов"
+        )
+        reciprocal_settings_action.triggered.connect(self.open_reciprocal_space_dialog)
+        menu.addAction(reciprocal_settings_action)
+        menu.addSeparator()
+        apply_pose_action = QAction("Применить моторную позу выбранной звезды", menu)
+        apply_pose_action.setObjectName("instrumentReciprocalApplyMotorPose")
+        apply_pose_action.setEnabled(False)
+        apply_pose_action.setToolTip(
+            "Сначала щёлкните по звезде в основной 3D-сцене. Затем примените "
+            "рассчитанные ψ/ω только к виртуальной геометрии; моторы не управляются."
+        )
+        apply_pose_action.triggered.connect(self._apply_selected_reciprocal_pose)
+        menu.addAction(apply_pose_action)
+        restore_pose_action = QAction("Вернуть позу до применения", menu)
+        restore_pose_action.setObjectName("instrumentReciprocalRestoreMotorPose")
+        restore_pose_action.setEnabled(False)
+        restore_pose_action.setToolTip(
+            "Вернуть предыдущие значения ψ/ω в виртуальной модели установки."
+        )
+        restore_pose_action.triggered.connect(self.reciprocal_pose_restore_requested.emit)
+        menu.addAction(restore_pose_action)
         button.setMenu(menu)
         row.addWidget(button)
 
         self.scene_objects_button = button
         self.scene_objects_menu = menu
         self.beam_appearance_action = action
+        self.reciprocal_space_action = reciprocal_action
+        self.reciprocal_space_settings_action = reciprocal_settings_action
+        self.reciprocal_pose_apply_action = apply_pose_action
+        self.reciprocal_pose_restore_action = restore_pose_action
+
+    def set_reciprocal_node_selection(self, info: dict | None) -> None:
+        """Update the selected HKL and whether a safe virtual pose can be applied."""
+        self._selected_reciprocal_node = dict(info) if info is not None else None
+        guidance = self._selected_reciprocal_node.get("motor_guidance") if self._selected_reciprocal_node else None
+        can_apply = bool(
+            guidance is not None
+            and getattr(guidance, "orientation_reachable", False)
+            and getattr(guidance, "surface_path_compatible", False)
+        )
+        if self.reciprocal_pose_apply_action is not None:
+            self.reciprocal_pose_apply_action.setEnabled(can_apply)
+            if self._selected_reciprocal_node is None:
+                self.reciprocal_pose_apply_action.setToolTip(
+                    "Щёлкните по звезде в основной 3D-сцене, чтобы выбрать рефлекс."
+                )
+            elif not can_apply:
+                self.reciprocal_pose_apply_action.setToolTip(
+                    "Для выбранного узла нет точного достижимого решения ψ/ω "
+                    "с совместимым путём через срез."
+                )
+            else:
+                h, k, l = self._selected_reciprocal_node.get("hkl", (0, 0, 0))
+                self.reciprocal_pose_apply_action.setToolTip(
+                    f"Применить рассчитанные ψ/ω для рефлекса ({h} {k} {l}) "
+                    "к виртуальной модели установки. Моторы не управляются."
+                )
+
+    def set_reciprocal_pose_preview_active(self, active: bool) -> None:
+        self._reciprocal_pose_preview_active = bool(active)
+        if self.reciprocal_pose_restore_action is not None:
+            self.reciprocal_pose_restore_action.setEnabled(self._reciprocal_pose_preview_active)
+
+    def _apply_selected_reciprocal_pose(self) -> None:
+        info = self._selected_reciprocal_node
+        if not info or info.get("motor_guidance") is None:
+            return
+        self.reciprocal_pose_apply_requested.emit({"hkl": tuple(info.get("hkl", ()))})
+
+    @property
+    def reciprocal_space_options(self) -> dict:
+        from copy import deepcopy
+        return deepcopy(self._reciprocal_space_options)
+
+    def set_reciprocal_space_options(self, values: dict | None, *, emit: bool = False) -> None:
+        normalized = normalize_reciprocal_space_options(values)
+        changed = normalized != self._reciprocal_space_options
+        self._reciprocal_space_options = normalized
+        action = self.reciprocal_space_action
+        if action is not None:
+            action.blockSignals(True)
+            action.setChecked(normalized["visible"])
+            action.blockSignals(False)
+        dialog = self._reciprocal_space_dialog
+        if dialog is not None:
+            try:
+                dialog.set_options(normalized)
+            except RuntimeError:
+                self._reciprocal_space_dialog = None
+        if changed and emit:
+            self.reciprocal_space_changed.emit(self.reciprocal_space_options)
+
+    def _on_reciprocal_space_toggled(self, checked: bool) -> None:
+        candidate = self.reciprocal_space_options
+        candidate["visible"] = bool(checked)
+        self.set_reciprocal_space_options(candidate, emit=True)
+
+    def open_reciprocal_space_dialog(self) -> None:
+        dialog = self._reciprocal_space_dialog
+        if dialog is not None:
+            try:
+                dialog.set_options(self._reciprocal_space_options)
+                if dialog.isVisible():
+                    dialog.raise_()
+                    dialog.activateWindow()
+                    return
+            except RuntimeError:
+                self._reciprocal_space_dialog = None
+                dialog = None
+        dialog = ReciprocalSpaceSettingsDialog(self._reciprocal_space_options, self.window())
+        dialog.settings_changed.connect(
+            lambda values: self.set_reciprocal_space_options(values, emit=True)
+        )
+        dialog.destroyed.connect(
+            lambda _obj=None, current=dialog:
+            setattr(self, "_reciprocal_space_dialog", None)
+            if self._reciprocal_space_dialog is current else None
+        )
+        self._reciprocal_space_dialog = dialog
+        dialog.apply_theme(self._theme)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def open_beam_appearance_dialog(self) -> None:
         """Show or raise one persistent non-modal editor; never recreate it per click."""
@@ -373,12 +525,19 @@ class InstrumentPlotToolsWidget(QWidget):
                 self._beam_appearance_dialog.close()
             except RuntimeError:
                 self._beam_appearance_dialog = None
+        if self._reciprocal_space_dialog is not None:
+            try:
+                self._reciprocal_space_dialog.close()
+            except RuntimeError:
+                self._reciprocal_space_dialog = None
 
     def set_scene_available(self, available: bool) -> None:
         self._scene_available = bool(available)
         self.reset_view_button.setEnabled(self._scene_available)
         if self.orientation_button is not None:
             self.orientation_button.setEnabled(self._scene_available)
+        if self.scene_objects_button is not None:
+            self.scene_objects_button.setEnabled(self._scene_available)
         if not self._scene_available:
             self.setToolTip("VTK недоступен: установите vtk в используемое Python-окружение.")
         else:
@@ -410,6 +569,11 @@ class InstrumentPlotToolsWidget(QWidget):
                 self._beam_appearance_dialog.apply_theme(self._theme)
             except RuntimeError:
                 self._beam_appearance_dialog = None
+        if self._reciprocal_space_dialog is not None:
+            try:
+                self._reciprocal_space_dialog.apply_theme(self._theme)
+            except RuntimeError:
+                self._reciprocal_space_dialog = None
         if self.orientation_button is not None:
             self.orientation_button.setIcon(svg_icon(
                 ICON_DIR / "vtk_camera_perspective.svg", color=foreground,

@@ -9,6 +9,7 @@ second kinematic model.
 """
 
 from dataclasses import dataclass
+from collections import OrderedDict
 import math
 from typing import Any
 
@@ -18,6 +19,16 @@ from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
     normalize_beam_appearance,
 )
 from roc_mcs.diffraction_geometry.beam_envelope import beam_envelope_side_facets
+from roc_mcs.diffraction_geometry.instrument_kinematics import state as instrument_state
+from roc_mcs.diffraction_geometry.reciprocal_space import (
+    ReciprocalLatticeNode, ReciprocalSpaceSnapshot, build_reciprocal_space_snapshot,
+)
+from roc_mcs.diffraction_geometry.instrument_diffraction import (
+    calculate_reflection_motor_guidance,
+)
+from roc_mcs.gui.instrument_kinematics.reciprocal_space_options import (
+    DEFAULT_RECIPROCAL_SPACE_OPTIONS, normalize_reciprocal_space_options,
+)
 
 
 # Solid groups participating in outgoing-beam occlusion.  Kept as a shared
@@ -1251,15 +1262,15 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
 def _vtk_modules():
     """Import the minimal VTK rendering surface lazily."""
     try:
-        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonCore import vtkPoints, vtkUnsignedCharArray
         from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
         from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
         from vtkmodules.vtkRenderingCore import (
-            vtkActor, vtkBillboardTextActor3D, vtkPolyDataMapper,
-            vtkRenderer, vtkTextActor,
+            vtkActor, vtkBillboardTextActor3D, vtkGlyph3DMapper, vtkPointPicker,
+            vtkPolyDataMapper, vtkRenderer, vtkTextActor,
         )
         from vtkmodules.vtkRenderingAnnotation import vtkCubeAxesActor
-        from vtkmodules.vtkFiltersSources import vtkSphereSource
+        from vtkmodules.vtkFiltersSources import vtkSphereSource, vtkLineSource
         from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
         from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
         return locals()
@@ -1352,8 +1363,32 @@ class InstrumentKinematicsVTKScene:
         self._detail_renderer.SetDraw(0)
         self._render_window.AddRenderer(self._detail_renderer)
 
+        # Reciprocal-space actors are committed directly into the primary
+        # installation renderer. This is intentionally NOT a second viewport
+        # or a screen-space overlay: the stars and Ewald sphere share the exact
+        # mechanical camera, world coordinates, depth buffer and occlusion.
+        # Reciprocal lengths are converted to display millimetres by an
+        # explicit visualization scale around the actual specimen centre.
+
         self._actors: list[Any] = []
         self._detail_actors: list[Any] = []
+        self._reciprocal_actors: list[Any] = []
+        self._reciprocal_caption_actor = None
+        self._reciprocal_node_actor = None
+        self._reciprocal_polydata = None
+        self._reciprocal_snapshot: ReciprocalSpaceSnapshot | None = None
+        self._reciprocal_nodes: tuple[ReciprocalLatticeNode, ...] = ()
+        self._selected_reciprocal_hkl: tuple[int, int, int] | None = None
+        self._reciprocal_display_scale_mm_per_Ainv = 0.0
+        self._reciprocal_display_origin_lab_mm = (0.0, 0.0, 0.0)
+        self._reciprocal_node_positions_lab_mm: tuple[tuple[float, float, float], ...] = ()
+        self._reciprocal_space_options = normalize_reciprocal_space_options(
+            DEFAULT_RECIPROCAL_SPACE_OPTIONS
+        )
+        self._reciprocal_picker = self._vtk["vtkPointPicker"]()
+        self._reciprocal_picker.SetTolerance(0.012)
+        self._guidance_cache = OrderedDict()
+        self._scene_revision = 0
         self._scene_data: InstrumentSceneData | None = None
         self._geometry = None
         self._theme = "light"
@@ -1389,6 +1424,32 @@ class InstrumentKinematicsVTKScene:
     @property
     def renderer(self):
         return self._renderer
+
+    @property
+    def interactor(self):
+        """The owned interactor, exposed read-only for lightweight hover observers."""
+        return self._interactor
+
+    @property
+    def reciprocal_space_options(self) -> dict:
+        from copy import deepcopy
+        return deepcopy(self._reciprocal_space_options)
+
+    def set_reciprocal_space_options(self, values: dict | None) -> None:
+        """Rebuild only through the existing atomic scene transaction."""
+        if getattr(self, "_finalized", False):
+            return
+        normalized = normalize_reciprocal_space_options(values)
+        if normalized == self._reciprocal_space_options:
+            return
+        previous = self._reciprocal_space_options
+        self._reciprocal_space_options = normalized
+        try:
+            prepared = self.prepare(self._geometry, self._theme)
+            self.commit(prepared, preserve_camera=True)
+        except Exception:
+            self._reciprocal_space_options = previous
+            raise
 
     @property
     def beam_appearance(self) -> dict:
@@ -1647,21 +1708,357 @@ class InstrumentKinematicsVTKScene:
         cube_axes.SetGridLineLocation(cube_axes.VTK_GRID_LINES_FURTHEST)
         cube_axes.SetInertia(0)
         actors.append(cube_axes)
+        reciprocal = self._prepare_reciprocal_scene(geometry, theme_key)
         return {
             "geometry": geometry, "theme": theme_key, "data": data,
             "actors": actors, "cube_axes": cube_axes,
+            "reciprocal": reciprocal,
             "caption": caption,
             "detail_actors": detail_actors,
             "detail_caption": detail_caption,
             "detail_active": bool(data.diffraction_enabled and data.detail_bounds is not None),
         }
 
-    def commit(self, prepared, *, preserve_camera: bool = True) -> None:
-        """Atomically replace main and specimen-detail actors.
+    def _prepare_reciprocal_scene(self, geometry, theme_key: str) -> dict:
+        """Prepare reciprocal-lattice stars around the real specimen in the 3D scene.
 
-        Both renderers are committed as one transaction. If rendering either
-        layer fails, the previous complete scene (including the inset) is
-        restored; no half-updated diffraction overlay can remain on screen.
+        The sample centre comes from the authoritative installation state.
+        Reciprocal coordinates are converted to display millimetres using one
+        explicit scale; this hybrid overlay is a visualization convention, not
+        a claim that reciprocal-space distances are mechanical dimensions.
+        The Ewald sphere keeps its LAB orientation because the incident beam is
+        fixed along LAB +X. Crystal nodes rotate through crystal→LAB.
+        """
+        options = normalize_reciprocal_space_options(getattr(
+            self, "_reciprocal_space_options", DEFAULT_RECIPROCAL_SPACE_OPTIONS,
+        ))
+        result = {
+            "actors": [], "caption": None, "snapshot": None,
+            "polydata": None, "node_actor": None, "draw": False,
+            "display_scale_mm_per_Ainv": 0.0,
+            "display_origin_lab_mm": None,
+            "node_positions_lab_mm": (),
+        }
+        if not options["visible"]:
+            return result
+
+        from roc_mcs.gui.instrument_kinematics.plotting import _plot_theme
+        colors = _plot_theme(theme_key)
+        result["draw"] = True
+        if not bool(getattr(geometry, "diffraction_enabled", False)):
+            result["error"] = "Кристаллографическая модель дифракции отключена"
+            return result
+
+        try:
+            snapshot = build_reciprocal_space_snapshot(
+                geometry, index_limit=options["index_limit"],
+            )
+            sample_center = np.asarray(instrument_state(geometry).sample_center, dtype=np.float64)
+        except (TypeError, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            return result
+
+        result["snapshot"] = snapshot
+        actors = result["actors"]
+        k = float(snapshot.wave_number_Ainv)
+        selected = snapshot.selected_node
+        specimen_extent = max(
+            float(geometry.specimen_x_mm), float(geometry.specimen_y_mm),
+            float(geometry.specimen_z_mm), 1.0,
+        )
+        # For display_scale=1 the Ewald radius is 1.7 times the largest
+        # specimen dimension. This keeps the configured reflection star outside
+        # the specimen envelope in the nominal setup while retaining one linear
+        # mapping for every G vector. The multiplier remains purely visual.
+        display_scale = float(options["display_scale"]) * 1.7 * specimen_extent / k
+        radius_mm = display_scale * k
+        if not math.isfinite(display_scale) or display_scale <= 0.0:
+            raise ValueError("Некорректный масштаб reciprocal-space overlay")
+
+        origin = sample_center
+        ewald_center = origin + display_scale * np.asarray(
+            snapshot.ewald_center_Ainv, dtype=np.float64,
+        )
+        node_positions = tuple(
+            tuple(float(v) for v in (origin + display_scale * np.asarray(node.g_lab_Ainv)))
+            for node in snapshot.nodes
+        )
+        result["display_scale_mm_per_Ainv"] = display_scale
+        result["display_origin_lab_mm"] = tuple(float(v) for v in origin)
+        result["node_positions_lab_mm"] = node_positions
+
+        # Wireframe Ewald sphere and principal great circles. They share the
+        # main scene camera and have no independent viewport or auto-fit.
+        if options["show_ewald_sphere"]:
+            sphere = self._vtk["vtkSphereSource"]()
+            sphere.SetCenter(*map(float, ewald_center))
+            sphere.SetRadius(radius_mm)
+            sphere.SetThetaResolution(24)
+            sphere.SetPhiResolution(16)
+            mapper = self._vtk["vtkPolyDataMapper"]()
+            mapper.SetInputConnection(sphere.GetOutputPort())
+            actor = self._vtk["vtkActor"]()
+            actor.SetMapper(mapper)
+            actor.SetPickable(0)
+            prop = actor.GetProperty()
+            prop.SetRepresentationToWireframe()
+            prop.SetColor(*_rgb("#64AFA8" if theme_key == "dark" else "#327E79"))
+            prop.SetLineWidth(1.0)
+            prop.SetOpacity(0.66)
+            prop.SetAmbient(1.0)
+            prop.SetDiffuse(0.0)
+            actors.append(actor)
+
+            theta = np.linspace(0.0, 2.0 * math.pi, 97)
+            circle_specs = (
+                (np.array((1.0, 0.0, 0.0)), np.array((0.0, 1.0, 0.0))),
+                (np.array((1.0, 0.0, 0.0)), np.array((0.0, 0.0, 1.0))),
+                (np.array((0.0, 1.0, 0.0)), np.array((0.0, 0.0, 1.0))),
+            )
+            for axis_a, axis_b in circle_specs:
+                points = ewald_center[None, :] + radius_mm * (
+                    np.cos(theta)[:, None] * axis_a[None, :]
+                    + np.sin(theta)[:, None] * axis_b[None, :]
+                )
+                path = np.vstack((points, points[0]))
+                circle = self._line_actor(
+                    (path,), "#8CCAC2" if theme_key == "dark" else "#4E938D",
+                    width=1.0, opacity=0.48,
+                )
+                circle.SetPickable(0)
+                actors.append(circle)
+
+            ki_end = origin + display_scale * np.asarray(
+                snapshot.incident_wavevector_lab_Ainv, dtype=np.float64,
+            )
+            ki_line = self._line_actor(
+                ((origin, ki_end),), colors["beam"], width=1.35, opacity=0.9,
+            )
+            ki_line.SetPickable(0)
+            actors.append(ki_line)
+
+        if options["show_nodes"] and snapshot.nodes:
+            points = self._vtk["vtkPoints"]()
+            vertices = self._vtk["vtkCellArray"]()
+            color_array = self._vtk["vtkUnsignedCharArray"]()
+            color_array.SetNumberOfComponents(3)
+            color_array.SetName("reciprocal_node_rgb")
+            node_colors: list[tuple[int, int, int]] = []
+            selected_hkl = getattr(self, "_selected_reciprocal_hkl", None)
+            for index, (node, position) in enumerate(zip(snapshot.nodes, node_positions)):
+                points.InsertNextPoint(*position)
+                vertices.InsertNextCell(1)
+                vertices.InsertCellPoint(index)
+                if node.hkl == selected_hkl:
+                    color = "#FFF0A6"
+                elif node.is_configured_reflection:
+                    color = "#E7A447"
+                elif node.is_on_ewald_with_scene_tolerance:
+                    color = "#36A69A"
+                else:
+                    color = "#A5B0B5" if theme_key == "dark" else "#67757D"
+                rgb = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+                color_array.InsertNextTuple3(*rgb)
+                node_colors.append(rgb)
+
+            polydata = self._vtk["vtkPolyData"]()
+            polydata.SetPoints(points)
+            polydata.SetVerts(vertices)
+            polydata.GetPointData().SetScalars(color_array)
+            source = self._vtk["vtkSphereSource"]()
+            source.SetRadius(1.0)
+            source.SetThetaResolution(10)
+            source.SetPhiResolution(8)
+            glyph_mapper = self._vtk["vtkGlyph3DMapper"]()
+            glyph_mapper.SetInputData(polydata)
+            glyph_mapper.SetSourceConnection(source.GetOutputPort())
+            glyph_mapper.SetScaleModeToNoDataScaling()
+            glyph_mapper.SetScaleFactor(max(0.22, radius_mm * 0.030))
+            glyph_mapper.SetColorModeToDirectScalars()
+            glyph_mapper.SetScalarModeToUsePointData()
+            node_actor = self._vtk["vtkActor"]()
+            node_actor.SetMapper(glyph_mapper)
+            node_actor.SetPickable(1)
+            node_actor.GetProperty().SetAmbient(0.94)
+            node_actor.GetProperty().SetDiffuse(0.06)
+            node_actor.GetProperty().SetSpecular(0.18)
+            node_actor.GetProperty().SetSpecularPower(24.0)
+            actors.append(node_actor)
+            result["polydata"] = polydata
+            result["node_actor"] = node_actor
+            result["node_colors"] = tuple(node_colors)
+
+            if selected is not None:
+                selected_pos = origin + display_scale * np.asarray(selected.g_lab_Ainv)
+                selected_line = self._line_actor(
+                    ((origin, selected_pos),), "#E7A447", width=1.8, opacity=0.98,
+                )
+                selected_line.SetPickable(0)
+                actors.append(selected_line)
+
+            if options["show_hkl_labels"]:
+                labelled = [
+                    node for node in snapshot.nodes
+                    if node.is_configured_reflection or node.is_on_ewald_with_scene_tolerance
+                ][:64]
+                for node in labelled:
+                    label = self._vtk["vtkBillboardTextActor3D"]()
+                    h, kk, l = node.hkl
+                    label.SetInput(f"({h} {kk} {l})")
+                    label.SetPickable(0)
+                    label_position = origin + display_scale * np.asarray(node.g_lab_Ainv)
+                    radial = label_position - origin
+                    norm = float(np.linalg.norm(radial))
+                    if norm > 1.0e-12:
+                        label_position = label_position + radial / norm * max(0.24, radius_mm * 0.035)
+                    label.SetPosition(*map(float, label_position))
+                    label.GetTextProperty().SetFontFamilyToArial()
+                    label.GetTextProperty().SetFontSize(10)
+                    label.GetTextProperty().SetBold(bool(node.is_configured_reflection))
+                    label.GetTextProperty().SetColor(*_rgb(
+                        "#E7A447" if node.is_configured_reflection else colors["text"]
+                    ))
+                    actors.append(label)
+
+        # (000) is an origin marker, not a diffraction reflection.
+        origin_source = self._vtk["vtkSphereSource"]()
+        origin_source.SetCenter(*map(float, origin))
+        origin_source.SetRadius(max(0.16, radius_mm * 0.018))
+        origin_source.SetThetaResolution(12)
+        origin_source.SetPhiResolution(8)
+        origin_mapper = self._vtk["vtkPolyDataMapper"]()
+        origin_mapper.SetInputConnection(origin_source.GetOutputPort())
+        origin_actor = self._vtk["vtkActor"]()
+        origin_actor.SetMapper(origin_mapper)
+        origin_actor.SetPickable(0)
+        origin_actor.GetProperty().SetColor(*_rgb(colors["text"]))
+        origin_actor.GetProperty().SetAmbient(1.0)
+        origin_actor.GetProperty().SetDiffuse(0.0)
+        actors.append(origin_actor)
+        return result
+
+    def pick_reciprocal_node_at_display(self, x: float, y: float) -> int | None:
+        """Pick an HKL glyph in the full-scene reciprocal overlay."""
+        if (self._finalized or not self._reciprocal_actors
+                or self._reciprocal_node_actor is None
+                or not self._reciprocal_node_actor.GetVisibility()):
+            return None
+        try:
+            width, height = self._render_window.GetSize()
+            if not (0.0 <= x < width and 0.0 <= y < height):
+                return None
+            # Pick against the complete primary scene, not only the node cloud.
+            # Thus an opaque instrument part in front of a star wins the pick;
+            # physically occluded nodes cannot be selected through the housing.
+            self._reciprocal_picker.InitializePickList()
+            self._reciprocal_picker.PickFromListOff()
+            self._reciprocal_picker.Pick(float(x), float(y), 0.0, self._renderer)
+            actor = self._reciprocal_picker.GetActor()
+            point_id = int(self._reciprocal_picker.GetPointId())
+            if actor is not self._reciprocal_node_actor or not 0 <= point_id < len(self._reciprocal_nodes):
+                return None
+            return point_id
+        except Exception:
+            return None
+
+    def set_selected_reciprocal_node(self, node_index: int | None) -> dict | None:
+        """Highlight one HKL glyph and return its current motor guidance."""
+        if node_index is None:
+            self._selected_reciprocal_hkl = None
+        else:
+            index = int(node_index)
+            self._selected_reciprocal_hkl = (
+                self._reciprocal_nodes[index].hkl
+                if 0 <= index < len(self._reciprocal_nodes) else None
+            )
+        scalars = (
+            self._reciprocal_polydata.GetPointData().GetScalars()
+            if self._reciprocal_polydata is not None else None
+        )
+        if scalars is not None:
+            for index, node in enumerate(self._reciprocal_nodes):
+                if node.hkl == self._selected_reciprocal_hkl:
+                    color = (255, 240, 166)
+                elif node.is_configured_reflection:
+                    color = (231, 164, 71)
+                elif node.is_on_ewald_with_scene_tolerance:
+                    color = (54, 166, 154)
+                else:
+                    color = (165, 176, 181) if self._theme == "dark" else (103, 117, 125)
+                scalars.SetTuple3(index, *color)
+            scalars.Modified()
+            self._reciprocal_polydata.Modified()
+        if self._selected_reciprocal_hkl is None:
+            return None
+        try:
+            selected_index = next(
+                i for i, node in enumerate(self._reciprocal_nodes)
+                if node.hkl == self._selected_reciprocal_hkl
+            )
+        except StopIteration:
+            return None
+        return self.reciprocal_node_hover_info(selected_index)
+
+    def reciprocal_node_hover_info(self, node_index: int) -> dict | None:
+        """Return node metadata plus a cached, on-demand ψ/ω recommendation."""
+        if not 0 <= int(node_index) < len(self._reciprocal_nodes) or self._geometry is None:
+            return None
+        node = self._reciprocal_nodes[int(node_index)]
+        info = {
+            "hkl": node.hkl,
+            "g_magnitude_Ainv": node.g_magnitude_Ainv,
+            "d_spacing_A": node.d_spacing_A,
+            "ewald_signed_distance_Ainv": node.ewald_signed_distance_Ainv,
+            "ewald_relative_residual": node.ewald_relative_residual,
+            "is_on_ewald": node.is_on_ewald_with_scene_tolerance,
+            "is_configured_reflection": node.is_configured_reflection,
+            "display_position_lab_mm": (
+                self._reciprocal_node_positions_lab_mm[int(node_index)]
+                if int(node_index) < len(self._reciprocal_node_positions_lab_mm) else None
+            ),
+            "display_scale_mm_per_Ainv": self._reciprocal_display_scale_mm_per_Ainv,
+            "scene_revision": int(getattr(self, "_scene_revision", 0)),
+            "motor_guidance": None,
+            "guidance_error": None,
+        }
+        if not self._geometry.diffraction_enabled:
+            return info
+        key = (node.hkl, float(self._geometry.psi_deg), float(self._geometry.omega_deg),
+               float(self._geometry.diffraction_wavelength_A),
+               float(self._geometry.diffraction_azimuth_deg))
+        guidance = self._guidance_cache.get(key)
+        if guidance is None:
+            try:
+                guidance = calculate_reflection_motor_guidance(self._geometry, node.hkl)
+            except (TypeError, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                info["guidance_error"] = str(exc)
+            else:
+                self._guidance_cache[key] = guidance
+                self._guidance_cache.move_to_end(key)
+                while len(self._guidance_cache) > 64:
+                    self._guidance_cache.popitem(last=False)
+        if guidance is not None:
+            info["motor_guidance"] = guidance
+        return info
+
+    def selected_reciprocal_node_info(self) -> dict | None:
+        """Refresh selected-node guidance after the installation pose changes."""
+        hkl = self._selected_reciprocal_hkl
+        if hkl is None:
+            return None
+        try:
+            index = next(i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == hkl)
+        except StopIteration:
+            self._selected_reciprocal_hkl = None
+            return None
+        return self.reciprocal_node_hover_info(index)
+
+    def commit(self, prepared, *, preserve_camera: bool = True) -> None:
+        """Atomically replace the mechanical scene and its scientific overlays.
+
+        The mechanical view, specimen detail and reciprocal-space constellation are
+        committed as one transaction. Reciprocal actors share the primary renderer
+        and its depth buffer. If any part fails, the previous full scene is restored.
         """
         if getattr(self, "_finalized", False):
             raise RuntimeError("Нельзя фиксировать изменения в завершённой VTK-сцене.")
@@ -1670,13 +2067,31 @@ class InstrumentKinematicsVTKScene:
 
         old_actors = list(self._actors)
         old_detail_actors = list(self._detail_actors)
+        old_reciprocal_actors = list(self._reciprocal_actors)
         old_visibility = [(actor, int(actor.GetVisibility())) for actor in old_actors]
         old_detail_visibility = [
             (actor, int(actor.GetVisibility())) for actor in old_detail_actors
         ]
+        old_reciprocal_visibility = [
+            (actor, int(actor.GetVisibility())) for actor in old_reciprocal_actors
+        ]
         old_camera = self._capture_camera_state() if self._scene_data is not None else None
+        # Reciprocal actors are part of the mechanical renderer, not a second view.
         old_caption_actor = self._caption_actor
         old_detail_caption_actor = self._detail_caption_actor
+        old_reciprocal_caption = self._reciprocal_caption_actor
+        old_reciprocal_caption_visibility = (
+            int(old_reciprocal_caption.GetVisibility())
+            if old_reciprocal_caption is not None else None
+        )
+        old_reciprocal_state = (
+            self._reciprocal_snapshot, self._reciprocal_nodes,
+            self._reciprocal_polydata, self._reciprocal_node_actor,
+            self._reciprocal_caption_actor,
+            self._reciprocal_display_scale_mm_per_Ainv,
+            self._reciprocal_display_origin_lab_mm,
+            self._reciprocal_node_positions_lab_mm,
+        )
         old_scene = (
             self._scene_data, self._geometry, self._theme, self._cube_axes,
             self._caption_actor, self._detail_caption_actor,
@@ -1688,13 +2103,21 @@ class InstrumentKinematicsVTKScene:
         old_detail_draw = int(self._detail_renderer.GetDraw())
         new_actors = list(prepared["actors"])
         new_detail_actors = list(prepared.get("detail_actors", ()))
+        reciprocal = prepared.get("reciprocal") or {}
+        new_reciprocal_actors = list(reciprocal.get("actors", ()))
+        new_reciprocal_caption = reciprocal.get("caption")
         added_main = []
         added_detail = []
+        added_reciprocal = []
         try:
             for actor in old_actors:
                 actor.SetVisibility(0)
             for actor in old_detail_actors:
                 actor.SetVisibility(0)
+            for actor in old_reciprocal_actors:
+                actor.SetVisibility(0)
+            if old_reciprocal_caption is not None:
+                old_reciprocal_caption.SetVisibility(0)
 
             for actor in new_actors:
                 if actor is prepared["caption"]:
@@ -1711,6 +2134,12 @@ class InstrumentKinematicsVTKScene:
                     self._detail_renderer.AddActor(actor)
                 added_detail.append(actor)
 
+            for actor in new_reciprocal_actors:
+                self._renderer.AddActor(actor)
+                added_reciprocal.append(actor)
+            if new_reciprocal_caption is not None:
+                self._renderer.AddViewProp(new_reciprocal_caption)
+
             self._actors = new_actors
             self._detail_actors = new_detail_actors
             self._scene_data = prepared["data"]
@@ -1719,13 +2148,33 @@ class InstrumentKinematicsVTKScene:
             self._cube_axes = prepared["cube_axes"]
             self._caption_actor = prepared["caption"]
             self._detail_caption_actor = prepared.get("detail_caption")
+            self._reciprocal_actors = new_reciprocal_actors
+            self._reciprocal_caption_actor = new_reciprocal_caption
+            self._reciprocal_snapshot = reciprocal.get("snapshot")
+            self._reciprocal_nodes = (
+                self._reciprocal_snapshot.nodes if self._reciprocal_snapshot is not None else ()
+            )
+            self._reciprocal_polydata = reciprocal.get("polydata")
+            self._reciprocal_node_actor = reciprocal.get("node_actor")
+            self._reciprocal_display_scale_mm_per_Ainv = float(
+                reciprocal.get("display_scale_mm_per_Ainv", 0.0)
+            )
+            display_origin = reciprocal.get("display_origin_lab_mm")
+            self._reciprocal_display_origin_lab_mm = (
+                tuple(float(v) for v in display_origin) if display_origin is not None
+                else (0.0, 0.0, 0.0)
+            )
+            self._reciprocal_node_positions_lab_mm = tuple(
+                tuple(float(v) for v in row)
+                for row in reciprocal.get("node_positions_lab_mm", ())
+            )
+            self._guidance_cache.clear()
             self._initial_camera_direction = self._scene_data.initial_camera_direction
             canvas_color = _rgb(self._get_theme_color("canvas"))
             self._renderer.SetBackground(*canvas_color)
             self._detail_renderer.SetBackground(*canvas_color)
             self._detail_renderer.SetBackgroundAlpha(0.96)
             self._detail_renderer.SetDraw(1 if prepared.get("detail_active", False) else 0)
-
             detail_bounds = self._scene_data.detail_bounds
             if detail_bounds is not None:
                 self._set_detail_camera(detail_bounds)
@@ -1734,6 +2183,7 @@ class InstrumentKinematicsVTKScene:
                 self._restore_camera_state(old_camera, self._scene_data.bounds)
             else:
                 self._set_initial_camera()
+            self._renderer.ResetCameraClippingRange()
             self._render_window.Render()
         except Exception:
             for actor in added_main:
@@ -1752,18 +2202,42 @@ class InstrumentKinematicsVTKScene:
                         self._detail_renderer.RemoveActor(actor)
                 except Exception:
                     pass
+            for actor in added_reciprocal:
+                try:
+                    self._renderer.RemoveActor(actor)
+                except Exception:
+                    pass
+            if new_reciprocal_caption is not None:
+                try:
+                    self._renderer.RemoveViewProp(new_reciprocal_caption)
+                except Exception:
+                    pass
             (
                 self._scene_data, self._geometry, self._theme, self._cube_axes,
                 self._caption_actor, self._detail_caption_actor,
                 self._initial_camera_direction,
             ) = old_scene
+            (
+                self._reciprocal_snapshot, self._reciprocal_nodes,
+                self._reciprocal_polydata, self._reciprocal_node_actor,
+                self._reciprocal_caption_actor,
+                self._reciprocal_display_scale_mm_per_Ainv,
+                self._reciprocal_display_origin_lab_mm,
+                self._reciprocal_node_positions_lab_mm,
+            ) = old_reciprocal_state
             self._actors = old_actors
             self._detail_actors = old_detail_actors
+            self._reciprocal_actors = old_reciprocal_actors
             self._renderer.SetBackground(*old_background)
             self._detail_renderer.SetBackground(*old_detail_background)
             self._detail_renderer.SetBackgroundAlpha(old_detail_background_alpha)
             self._detail_renderer.SetDraw(old_detail_draw)
-            for actor, visibility in (*old_visibility, *old_detail_visibility):
+            if old_reciprocal_caption is not None and old_reciprocal_caption_visibility is not None:
+                try:
+                    old_reciprocal_caption.SetVisibility(old_reciprocal_caption_visibility)
+                except Exception:
+                    pass
+            for actor, visibility in (*old_visibility, *old_detail_visibility, *old_reciprocal_visibility):
                 try:
                     actor.SetVisibility(visibility)
                 except Exception:
@@ -1772,14 +2246,14 @@ class InstrumentKinematicsVTKScene:
                 self._restore_camera_state(old_camera, self._scene_data.bounds)
             if self._scene_data is not None and self._scene_data.detail_bounds is not None:
                 self._set_detail_camera(self._scene_data.detail_bounds)
+            self._renderer.ResetCameraClippingRange()
             try:
                 self._render_window.Render()
             except Exception:
                 pass
             raise
 
-        # The replacement has rendered successfully; release hidden actors only
-        # after the two scene layers are visible together.
+        # The replacement has rendered successfully; now release hidden actors.
         for actor in old_actors:
             if actor is old_caption_actor:
                 self._renderer.RemoveViewProp(actor)
@@ -1790,6 +2264,11 @@ class InstrumentKinematicsVTKScene:
                 self._detail_renderer.RemoveViewProp(actor)
             else:
                 self._detail_renderer.RemoveActor(actor)
+        for actor in old_reciprocal_actors:
+            self._renderer.RemoveActor(actor)
+        if old_reciprocal_caption is not None:
+            self._renderer.RemoveViewProp(old_reciprocal_caption)
+        self._scene_revision = int(getattr(self, "_scene_revision", 0)) + 1
 
     def _set_detail_camera(self, bounds) -> None:
         """Frame the local specimen and its planes in the fixed detail viewport."""
@@ -2049,8 +2528,20 @@ class InstrumentKinematicsVTKScene:
                     detail_renderer.RemoveActor(actor)
             except Exception:
                 pass
+        for actor in tuple(self._reciprocal_actors):
+            try:
+                main_renderer.RemoveActor(actor)
+            except Exception:
+                pass
+        if self._reciprocal_caption_actor is not None:
+            try:
+                main_renderer.RemoveViewProp(self._reciprocal_caption_actor)
+            except Exception:
+                pass
         self._actors.clear()
         self._detail_actors.clear()
+        self._reciprocal_actors.clear()
+        self._guidance_cache.clear()
 
         try:
             if detail_renderer is not None:
@@ -2071,6 +2562,12 @@ class InstrumentKinematicsVTKScene:
         self._geometry = None
         self._caption_actor = None
         self._detail_caption_actor = None
+        self._reciprocal_caption_actor = None
+        self._reciprocal_node_actor = None
+        self._reciprocal_polydata = None
+        self._reciprocal_snapshot = None
+        self._reciprocal_nodes = ()
+        self._reciprocal_node_positions_lab_mm = ()
         self._cube_axes = None
         self._renderer = None
         self._detail_renderer = None

@@ -156,6 +156,119 @@ class InstrumentDiffractionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ReflectionMotorGuidance:
+    """Read-only motor guidance for one reflection and configured scattering azimuth."""
+
+    hkl: tuple[int, int, int]
+    target_psi_deg: float
+    target_omega_deg: float
+    delta_psi_deg: float
+    delta_omega_deg: float
+    orientation_error_deg: float
+    orientation_reachable: bool
+    surface_path_compatible: bool
+    diffraction_azimuth_deg: float
+    two_theta_deg: float
+    note: str
+
+
+def crystal_to_lab_matrix(geometry: InstrumentGeometry) -> np.ndarray:
+    """Return the authoritative crystal-Cartesian → LAB rotation at this pose.
+
+    This is the same composition used by ``calculate_instrument_reflection``
+    and ``current_reflection_exit_direction``. The caller is expected to pass
+    an already validated live geometry snapshot; this function deliberately
+    avoids re-running expensive optional monochromator validation.
+    """
+    orientation = _sample_orientation_from_geometry(geometry)
+    matrix = np.asarray(_crystal_to_lab_at_pose(geometry, orientation), dtype=np.float64)
+    if (matrix.shape != (3, 3) or not np.isfinite(matrix).all()
+            or not np.allclose(matrix.T @ matrix, np.eye(3), atol=1e-8)
+            or np.linalg.det(matrix) < 0.999999):
+        raise ValueError("Преобразование crystal→LAB не является правильным поворотом 3×3")
+    matrix.setflags(write=False)
+    return matrix
+
+
+def calculate_reflection_motor_guidance(
+    geometry: InstrumentGeometry,
+    hkl: Iterable[int],
+    *,
+    angular_tolerance_deg: float = _ANGULAR_TOLERANCE_DEG,
+) -> ReflectionMotorGuidance:
+    """Solve ψ/ω for one HKL at the geometry's configured scattering azimuth.
+
+    Unlike ``calculate_instrument_reflection`` this lightweight path does not
+    calculate sample centring, finite-beam envelopes or detector footprints. It
+    reuses the same cell, mounting, motor-axis order and least-squares solver,
+    and is therefore suitable for on-demand reciprocal-space hover guidance.
+    No geometry field is mutated and no motor command is issued.
+    """
+    if not bool(geometry.diffraction_enabled):
+        raise ValueError("Кристаллографическая модель дифракции отключена")
+    values = tuple(hkl)
+    if (len(values) != 3 or any(isinstance(v, bool) or int(v) != v for v in values)
+            or tuple(int(v) for v in values) == (0, 0, 0)):
+        raise ValueError("HKL должны состоять из трёх целых индексов, не равных (000)")
+    reflection_hkl = tuple(int(v) for v in values)
+    tolerance = float(angular_tolerance_deg)
+    if not math.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError("Угловой допуск должен быть конечным и неотрицательным")
+
+    cell = _cell_from_geometry(geometry)
+    orientation = _sample_orientation_from_geometry(geometry)
+    reflection = calculate_geometry(
+        cell, reflection_hkl, geometry.diffraction_wavelength_A,
+        detector_azimuth_deg=geometry.diffraction_azimuth_deg,
+    )
+    zero_pose = _zero_motor_geometry(geometry)
+    initial_crystal_to_lab = _crystal_to_lab_at_pose(zero_pose, orientation)
+    motors = _motor_axes(geometry)
+    solution = solve_motor_angles(
+        initial_crystal_to_lab, reflection.g_crystal_Ainv,
+        reflection.q_lab_Ainv, motors, angular_tolerance_deg=tolerance,
+    )
+
+    fitted_crystal_to_lab = apply_motor_angles(
+        initial_crystal_to_lab, motors, solution.angles_deg,
+    )
+    surface_normal_lab = _unit(
+        fitted_crystal_to_lab @ orientation.surface_normal_crystal,
+        "нормаль целевого среза в LAB",
+    )
+    if float(np.dot(surface_normal_lab, reflection.incident_lab)) > 0.0:
+        surface_normal_lab = -surface_normal_lab
+    propagation_mode = (
+        "transmission" if geometry.diffraction_geometry_mode == "laue_transmission"
+        else "reflection"
+    )
+    surface_path = assess_surface_path(
+        reflection.incident_lab, reflection.exit_lab, surface_normal_lab,
+        mode=propagation_mode,
+    )
+    target_psi = float(solution.angles_deg[0])
+    target_omega = float(solution.angles_deg[1])
+    note_parts = []
+    if not solution.orientation_reachable:
+        note_parts.append("точное положение недостижимо на осях ψ/ω; показано ближайшее")
+    if not surface_path.compatible:
+        note_parts.append("путь через выбранную физическую поверхность несовместим с режимом эксперимента")
+    return ReflectionMotorGuidance(
+        hkl=reflection_hkl,
+        target_psi_deg=target_psi,
+        target_omega_deg=target_omega,
+        delta_psi_deg=target_psi - float(geometry.psi_deg),
+        delta_omega_deg=target_omega - float(geometry.omega_deg),
+        orientation_error_deg=float(solution.orientation_error_deg),
+        orientation_reachable=bool(solution.orientation_reachable),
+        surface_path_compatible=bool(surface_path.compatible),
+        diffraction_azimuth_deg=float(geometry.diffraction_azimuth_deg),
+        two_theta_deg=float(reflection.two_theta_bragg_deg),
+        note="; ".join(note_parts),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ReflectionPlaneSections:
     """Exact (hkl) plane cuts, decimated only for readable rendering."""
 
@@ -570,6 +683,9 @@ def instrument_sample_frame_from_mapping(data: dict) -> InstrumentSampleFrame:
 
 __all__ = [
     "InstrumentDiffractionResult",
+    "ReflectionMotorGuidance",
+    "crystal_to_lab_matrix",
+    "calculate_reflection_motor_guidance",
     "InstrumentSampleFrame",
     "instrument_sample_frame_from_mapping",
     "ReflectionPlaneSections",

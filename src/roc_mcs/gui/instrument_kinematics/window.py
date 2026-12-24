@@ -38,7 +38,9 @@ from roc_mcs.diffraction_geometry.xray_tube_source import (
     INSTALLED_XRAY_TUBE, effective_focal_spot_dimensions_mm, tube_profile_summary,
 )
 from roc_mcs.diffraction_geometry.sample_alignment import auto_center_transverse_offset
-from roc_mcs.diffraction_geometry.instrument_diffraction import calculate_instrument_reflection
+from roc_mcs.diffraction_geometry.instrument_diffraction import (
+    calculate_instrument_reflection, calculate_reflection_motor_guidance,
+)
 from roc_mcs.theory.crystals import available_crystal_models, get_crystal_model
 from roc_mcs.gui.app_settings import load_settings, save_settings
 from roc_mcs.gui.components.collapsible_section import CollapsibleSection
@@ -391,6 +393,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._sidebar_width = 350
         self._ui_preferences: dict = {}
         self._rendered_model = InstrumentGeometry(**asdict(self.geometry_model))
+        self._reciprocal_pose_restore_angles: tuple[float, float] | None = None
         # Scan images and their exact geometry are transient until an explicit
         # export is requested in the Scans manager.  Never auto-write them.
         self.scan_session = ScanSession()
@@ -501,6 +504,12 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.workspace.set_scan_session(self.scan_session)
         self.workspace.scan_capture_requested.connect(self._capture_detector_scan)
         self.workspace.restore_scan_requested.connect(self._restore_detector_scan)
+        self.workspace.reciprocal_pose_apply_requested.connect(
+            self._apply_reciprocal_motor_pose
+        )
+        self.workspace.reciprocal_pose_restore_requested.connect(
+            self._restore_reciprocal_motor_pose
+        )
         self.workspace.beam_appearance_changed.connect(
             lambda _values: self._schedule_ui_preferences_save()
         )
@@ -2525,6 +2534,92 @@ class InstrumentKinematicsWindow(QMainWindow):
         )
         self.status_label.setToolTip(
             "Это контроль геометрических инвариантов принятой модели, а не измерение реального прибора."
+        )
+
+    def _apply_reciprocal_motor_pose(self, request: dict) -> None:
+        """Apply an HKL motor solution to the virtual geometry only.
+
+        The solver is re-run against the current model at click time, so stale
+        hover data can never be applied after another parameter has changed.
+        No hardware adapter or motor-control API is called from this path.
+        """
+        try:
+            hkl = tuple(int(value) for value in request.get("hkl", ()))
+            if len(hkl) != 3 or hkl == (0, 0, 0):
+                raise ValueError("Не выбран корректный рефлекс hkl")
+            guidance = calculate_reflection_motor_guidance(self.geometry_model, hkl)
+            if not guidance.orientation_reachable:
+                raise ValueError(
+                    "Точная ориентация недостижима на текущих осях ψ/ω; "
+                    "показано только ближайшее решение. Виртуальная поза не изменена."
+                )
+            if not guidance.surface_path_compatible:
+                raise ValueError(
+                    "Рассчитанное направление несовместимо с выбранным режимом "
+                    "прохождения через срез. Виртуальная поза не изменена."
+                )
+            candidate = InstrumentGeometry(**asdict(self.geometry_model))
+            candidate.psi_deg = float(guidance.target_psi_deg)
+            candidate.omega_deg = float(guidance.target_omega_deg)
+            candidate.validate()
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Моторная поза не применена",
+                f"Для выбранного рефлекса {request.get('hkl', '—')} нельзя применить "
+                f"точное решение.\n\n{exc}",
+            )
+            return
+
+        previous_angles = (float(self.geometry_model.psi_deg), float(self.geometry_model.omega_deg))
+        try:
+            self._set_model(candidate)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Не удалось обновить виртуальную позу",
+                "Расчётное решение найдено, но сцена не приняла новую геометрию. "
+                "Предыдущая поза сохранена.\n\n"
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if self._reciprocal_pose_restore_angles is None:
+            self._reciprocal_pose_restore_angles = previous_angles
+        self.workspace.set_reciprocal_pose_preview_active(True)
+        self.status_label.setText(
+            f"Виртуальная поза применена для ({hkl[0]} {hkl[1]} {hkl[2]}): "
+            f"ψ={candidate.psi_deg:+.4f}°, ω={candidate.omega_deg:+.4f}°"
+        )
+        self.status_label.setToolTip(
+            "Изменена только виртуальная InstrumentGeometry. "
+            "Команды реальным моторам не отправлялись. "
+            "Используйте «Вернуть позу до применения», чтобы восстановить прежние ψ/ω."
+        )
+
+    def _restore_reciprocal_motor_pose(self) -> None:
+        """Restore only the ψ/ω values captured before the virtual preview."""
+        if self._reciprocal_pose_restore_angles is None:
+            self.workspace.set_reciprocal_pose_preview_active(False)
+            return
+        psi_before, omega_before = self._reciprocal_pose_restore_angles
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        candidate.psi_deg = float(psi_before)
+        candidate.omega_deg = float(omega_before)
+        try:
+            self._set_model(candidate)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Не удалось вернуть виртуальную позу",
+                "Предыдущие углы не применены; текущая геометрия оставлена без изменений.\n\n"
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        self._reciprocal_pose_restore_angles = None
+        self.workspace.set_reciprocal_pose_preview_active(False)
+        self.status_label.setText(
+            f"Исходная виртуальная поза восстановлена: ψ={psi_before:+.4f}°, "
+            f"ω={omega_before:+.4f}°"
+        )
+        self.status_label.setToolTip(
+            "Восстановлены только моторные углы ψ/ω, сохранённые перед виртуальным preview."
         )
 
     def _set_model(self, geometry: InstrumentGeometry) -> None:

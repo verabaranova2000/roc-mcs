@@ -7,11 +7,13 @@ It follows the proven ROI Explorer/rocking-simulator interaction model without
 changing the existing three-panel PlotMdiArea implementation.
 """
 
+import time
+
 from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QPainter, QPen
+from PyQt6.QtGui import QAction, QColor, QCursor, QPainter, QPen
 from PyQt6.QtWidgets import (
     QHBoxLayout, QMenu, QMdiArea, QMdiSubWindow, QSizePolicy,
-    QLabel, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QLabel, QSplitter, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
@@ -707,6 +709,8 @@ class InstrumentWorkspaceWidget(QWidget):
     scan_capture_requested = pyqtSignal()
     restore_scan_requested = pyqtSignal(str)
     beam_appearance_changed = pyqtSignal(dict)
+    reciprocal_pose_apply_requested = pyqtSignal(dict)
+    reciprocal_pose_restore_requested = pyqtSignal()
 
     def __init__(self, geometry, parent=None):
         super().__init__(parent)
@@ -1083,6 +1087,13 @@ class InstrumentWorkspaceWidget(QWidget):
                         finally:
                             self._roc_drag_previous_vtk_position = None
 
+                    def leaveEvent(self, event):
+                        try:
+                            QToolTip.hideText()
+                        except RuntimeError:
+                            pass
+                        super().leaveEvent(event)
+
                     def prepare_for_shutdown(self):
                         """Stop Qt-driven VTK timer callbacks before scene destruction."""
                         if self._roc_finalized:
@@ -1205,6 +1216,12 @@ class InstrumentWorkspaceWidget(QWidget):
             panel.panel_title = title
             panel.interaction = None
             panel.scene = None
+            panel.reciprocal_hover_observer_id = None
+            panel.reciprocal_hover_last_pick_time = 0.0
+            panel.reciprocal_hover_last_key = None
+            panel.reciprocal_click_press_position = None
+            panel.reciprocal_click_press_observer_id = None
+            panel.reciprocal_click_release_observer_id = None
 
             if key in {"a", "b", "c"}:
                 figure = make_panel_figure(geometry, key, theme=self._theme)
@@ -1232,7 +1249,35 @@ class InstrumentWorkspaceWidget(QWidget):
                         lambda values, vtk_scene=scene, toolbar=tools:
                         self._queue_toolbar_beam_appearance(values, vtk_scene, toolbar)
                     )
+                    tools.reciprocal_space_changed.connect(
+                        lambda values, vtk_scene=scene, toolbar=tools:
+                        self._apply_reciprocal_space_options(values, vtk_scene, toolbar)
+                    )
+                    tools.reciprocal_pose_apply_requested.connect(
+                        self.reciprocal_pose_apply_requested.emit
+                    )
+                    tools.reciprocal_pose_restore_requested.connect(
+                        self.reciprocal_pose_restore_requested.emit
+                    )
                     scene.set_beam_appearance(tools.beam_appearance)
+                    panel.reciprocal_hover_observer_id = scene.interactor.AddObserver(
+                        "MouseMoveEvent",
+                        lambda caller, event, target_panel=panel:
+                        self._on_reciprocal_space_hover(target_panel),
+                        0.08,
+                    )
+                    panel.reciprocal_click_press_observer_id = scene.interactor.AddObserver(
+                        "LeftButtonPressEvent",
+                        lambda caller, event, target_panel=panel:
+                        self._on_reciprocal_node_click_press(target_panel),
+                        0.08,
+                    )
+                    panel.reciprocal_click_release_observer_id = scene.interactor.AddObserver(
+                        "LeftButtonReleaseEvent",
+                        lambda caller, event, target_panel=panel:
+                        self._on_reciprocal_node_click_release(target_panel),
+                        0.08,
+                    )
                     panel.destroyed.connect(
                         lambda _object=None, vtk_scene=scene: vtk_scene.finalize()
                     )
@@ -1322,6 +1367,12 @@ class InstrumentWorkspaceWidget(QWidget):
             vtk_prepared = scene.prepare(geometry, self._theme)
         if scene is not None and vtk_prepared is not None:
             scene.commit(vtk_prepared, preserve_camera=True)
+            # Keep the selected HKL attached to the updated crystal pose and
+            # refresh its ψ/ω guidance rather than leaving stale hover data.
+            panel = self._view_panels.get("d")
+            tools = getattr(panel, "tools_widget", None) if panel is not None else None
+            if tools is not None:
+                tools.set_reciprocal_node_selection(scene.selected_reciprocal_node_info())
         self._install_panel_figures(prepared)
         self._geometry = geometry
 
@@ -1367,6 +1418,198 @@ class InstrumentWorkspaceWidget(QWidget):
             return
         self.beam_appearance_changed.emit(tools.beam_appearance)
 
+    def _apply_reciprocal_space_options(self, values: dict, scene, tools) -> None:
+        """Apply reciprocal-space view options without disturbing the live scene."""
+        previous = scene.reciprocal_space_options
+        try:
+            scene.set_reciprocal_space_options(values)
+        except Exception as exc:
+            tools.set_reciprocal_space_options(previous, emit=False)
+            try:
+                tools.setToolTip(
+                    "Не удалось обновить обратное пространство; сохранены прежние настройки. "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            except RuntimeError:
+                pass
+            return
+        panel = self._view_panels.get("d")
+        if panel is not None:
+            panel.reciprocal_hover_last_key = None
+            options = scene.reciprocal_space_options
+            if not options.get("visible", False) or not options.get("show_nodes", False):
+                try:
+                    scene.set_selected_reciprocal_node(None)
+                except Exception:
+                    pass
+                panel.tools_widget.set_reciprocal_node_selection(None)
+            else:
+                panel.tools_widget.set_reciprocal_node_selection(
+                    scene.selected_reciprocal_node_info()
+                )
+        QToolTip.hideText()
+
+    @staticmethod
+    def _reciprocal_hover_html(info: dict) -> str:
+        """Create a compact, explicitly geometric HKL/motor tooltip."""
+        h, k, l = info["hkl"]
+        hkl = f"({int(h)} {int(k)} {int(l)})"
+        residual = float(info["ewald_signed_distance_Ainv"])
+        relative = float(info["ewald_relative_residual"])
+        if bool(info["is_on_ewald"]):
+            ewald_label = "вблизи сферы · в допуске отображения"
+            ewald_color = "#269C91"
+        else:
+            ewald_label = "вне допуска сферы"
+            ewald_color = "#87939A"
+        selected = bool(info.get("is_configured_reflection"))
+        selected_line = (
+            '<div style="color:#D89A42; font-weight:600;">Выбранный конфигурацией рефлекс</div>'
+            if selected else ""
+        )
+        parts = [
+            '<div style="white-space:nowrap; padding:3px 5px;">',
+            f'<div style="font-size:14px; font-weight:600;">hkl {hkl}</div>',
+            selected_line,
+            f'<div style="color:#888;">d = {float(info["d_spacing_A"]):.6g} Å</div>',
+            f'<div style="color:{ewald_color};">{ewald_label}</div>',
+            f'<div style="color:#888;">Δ<sub>E</sub> = {residual:+.4g} Å⁻¹ '
+            f'Δ<sub>E</sub>/k = {relative:+.3g}</div>',
+        ]
+        guidance = info.get("motor_guidance")
+        if guidance is not None:
+            parts.append('<hr style="border:0; border-top:1px solid #888; margin:4px 0;">')
+            parts.append(
+                '<div style="font-weight:600;">Ориентация для заданного азимута</div>'
+                f'<div>ψ → {guidance.target_psi_deg:+.4f}° '
+                f'({guidance.delta_psi_deg:+.4f}°)</div>'
+                f'<div>ω → {guidance.target_omega_deg:+.4f}° '
+                f'({guidance.delta_omega_deg:+.4f}°)</div>'
+                f'<div style="color:#888;">φ = {guidance.diffraction_azimuth_deg:+.3f}°; '
+                f'2θ = {guidance.two_theta_deg:.4f}°; '
+                f'ошибка ориентации = {guidance.orientation_error_deg:.4g}°</div>'
+            )
+            if not guidance.orientation_reachable:
+                parts.append('<div style="color:#C47A45;">Оси ψ/ω: показано ближайшее положение, точное недостижимо.</div>')
+            if not guidance.surface_path_compatible:
+                parts.append('<div style="color:#C47A45;">Предупреждение: путь через срез несовместим с режимом.</div>')
+        elif info.get("guidance_error"):
+            parts.append(
+                '<div style="color:#C47A45;">Решение моторов недоступно: '
+                f'{str(info["guidance_error"])}</div>'
+            )
+        parts.append(
+            '<div style="color:#888; margin-top:3px;">Подсказка по ψ/ω для заданного φ. '
+            'Не является командой моторам или гарантией попадания в пиксель.</div>'
+        )
+        parts.append('</div>')
+        return ''.join(parts)
+
+    def _on_reciprocal_node_click_press(self, panel) -> None:
+        """Record the press location so camera drags are never treated as star clicks."""
+        scene = getattr(panel, "scene", None)
+        if scene is None:
+            return
+        try:
+            position = scene.interactor.GetEventPosition()
+            panel.reciprocal_click_press_position = (int(position[0]), int(position[1]))
+        except Exception:
+            panel.reciprocal_click_press_position = None
+
+    def _on_reciprocal_node_click_release(self, panel) -> None:
+        """Select an HKL only on a click-like gesture over a reciprocal glyph."""
+        if self._vtk_shutdown:
+            return
+        scene = getattr(panel, "scene", None)
+        tools = getattr(panel, "tools_widget", None)
+        if scene is None or tools is None:
+            return
+        press = getattr(panel, "reciprocal_click_press_position", None)
+        panel.reciprocal_click_press_position = None
+        if press is None:
+            return
+        try:
+            current = scene.interactor.GetEventPosition()
+            dx = int(current[0]) - press[0]
+            dy = int(current[1]) - press[1]
+            if dx * dx + dy * dy > 16:
+                return  # A real camera drag, not a click.
+            node_index = scene.pick_reciprocal_node_at_display(
+                float(current[0]), float(current[1]),
+            )
+            info = scene.set_selected_reciprocal_node(node_index)
+            tools.set_reciprocal_node_selection(info)
+            if scene._render_window is not None:
+                scene._render_window.Render()
+            panel.reciprocal_hover_last_key = None
+            if info is not None:
+                QToolTip.showText(
+                    QCursor.pos(),
+                    self._reciprocal_hover_html(info)
+                    + '<div style="margin-top:4px;color:#D89A42;">'
+                    + 'Звезда выбрана. Откройте «Дополнительные объекты 3D-сцены» → '
+                    + '«Применить моторную позу выбранной звезды».</div>',
+                    panel.canvas,
+                )
+            else:
+                QToolTip.hideText()
+        except Exception:
+            try:
+                tools.set_reciprocal_node_selection(None)
+                scene.set_selected_reciprocal_node(None)
+            except Exception:
+                pass
+            QToolTip.hideText()
+
+    def set_reciprocal_pose_preview_active(self, active: bool) -> None:
+        """Reflect the virtual motor-pose preview state in the 3D toolbar."""
+        panel = self._view_panels.get("d")
+        tools = getattr(panel, "tools_widget", None) if panel is not None else None
+        if tools is not None:
+            tools.set_reciprocal_pose_preview_active(active)
+
+    def _on_reciprocal_space_hover(self, panel) -> None:
+        """Throttled, non-blocking hover over reciprocal-lattice star glyphs."""
+        if self._vtk_shutdown:
+            return
+        scene = getattr(panel, "scene", None)
+        canvas = getattr(panel, "canvas", None)
+        if scene is None or canvas is None:
+            QToolTip.hideText()
+            return
+        now = time.monotonic()
+        if now - float(getattr(panel, "reciprocal_hover_last_pick_time", 0.0)) < (1.0 / 24.0):
+            return
+        panel.reciprocal_hover_last_pick_time = now
+        try:
+            interactor = scene.interactor
+            position = interactor.GetEventPosition()
+            node_index = scene.pick_reciprocal_node_at_display(
+                float(position[0]), float(position[1]),
+            )
+            if node_index is None:
+                if panel.reciprocal_hover_last_key is not None:
+                    QToolTip.hideText()
+                    panel.reciprocal_hover_last_key = None
+                return
+            info = scene.reciprocal_node_hover_info(node_index)
+        except Exception:
+            QToolTip.hideText()
+            panel.reciprocal_hover_last_key = None
+            return
+        if info is None:
+            QToolTip.hideText()
+            panel.reciprocal_hover_last_key = None
+            return
+        # A given HKL can move and receive different ψ/ω guidance after an
+        # instrument-state commit. Include the scene revision so a stationary
+        # cursor never leaves a tooltip from the preceding pose on screen.
+        key = (tuple(info.get("hkl", ())), int(info.get("scene_revision", 0)))
+        if key == panel.reciprocal_hover_last_key:
+            return
+        panel.reciprocal_hover_last_key = key
+        QToolTip.showText(QCursor.pos(), self._reciprocal_hover_html(info), canvas)
+
     def set_beam_appearance(self, values: dict | None) -> None:
         """Apply one validated beam style to toolbar, VTK scene and persistence view."""
         from roc_mcs.gui.instrument_kinematics.beam_appearance_model import (
@@ -1404,7 +1647,27 @@ class InstrumentWorkspaceWidget(QWidget):
             return
         canvas = getattr(panel, "canvas", None)
         scene = getattr(panel, "scene", None)
-        # 0. Stop queued toolbar camera commands before the scene is detached.
+        # 0. Detach the lightweight hover observer while the interactor is alive.
+        observer_id = getattr(panel, "reciprocal_hover_observer_id", None)
+        if observer_id is not None and scene is not None:
+            try:
+                scene.interactor.RemoveObserver(observer_id)
+            except Exception:
+                pass
+            panel.reciprocal_hover_observer_id = None
+        for name in (
+            "reciprocal_click_press_observer_id",
+            "reciprocal_click_release_observer_id",
+        ):
+            click_observer_id = getattr(panel, name, None)
+            if click_observer_id is not None and scene is not None:
+                try:
+                    scene.interactor.RemoveObserver(click_observer_id)
+                except Exception:
+                    pass
+                setattr(panel, name, None)
+        QToolTip.hideText()
+        # 1. Stop queued toolbar camera commands before the scene is detached.
         tools = getattr(panel, "tools_widget", None)
         if tools is not None:
             prepare_tools = getattr(tools, "prepare_for_shutdown", None)
@@ -1413,7 +1676,7 @@ class InstrumentWorkspaceWidget(QWidget):
                     prepare_tools()
                 except Exception:
                     pass
-        # 1. Stop Qt timer callbacks while the interactor and render window live.
+        # 2. Stop Qt timer callbacks while the interactor and render window live.
         if canvas is not None:
             prepare = getattr(canvas, "prepare_for_shutdown", None)
             if callable(prepare):
@@ -1421,7 +1684,7 @@ class InstrumentWorkspaceWidget(QWidget):
                     prepare()
                 except RuntimeError:
                     pass
-        # 2. Detach VTK widgets/actors/renderers from the still-live window.
+        # 3. Detach VTK widgets/actors/renderers from the still-live window.
         if scene is not None:
             try:
                 scene.finalize()
@@ -1429,7 +1692,7 @@ class InstrumentWorkspaceWidget(QWidget):
                 # Teardown must continue even if an individual VTK prop is stale.
                 pass
             panel.scene = None
-        # 3. Disable the interactor and finalize its render window last.
+        # 4. Disable the interactor and finalize its render window last.
         if canvas is not None:
             finalize = getattr(canvas, "finalize_vtk_resources", None)
             if callable(finalize):
