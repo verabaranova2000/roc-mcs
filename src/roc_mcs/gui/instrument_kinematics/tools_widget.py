@@ -291,9 +291,12 @@ class InstrumentPlotToolsWidget(QWidget):
         self.reciprocal_pose_apply_action = apply_pose_action
         self.reciprocal_pose_restore_action = restore_pose_action
 
-    def set_reciprocal_node_selection(self, info: dict | None) -> None:
-        """Update the selected HKL and whether a safe virtual pose can be applied."""
+    def set_reciprocal_node_selection(
+        self, info: dict | None, *, selected_count: int | None = None,
+    ) -> None:
+        """Update active HKL, multi-selection count and virtual-pose availability."""
         self._selected_reciprocal_node = dict(info) if info is not None else None
+        self._selected_reciprocal_count = max(0, int(selected_count or (1 if info else 0)))
         guidance = self._selected_reciprocal_node.get("motor_guidance") if self._selected_reciprocal_node else None
         can_apply = bool(
             guidance is not None
@@ -309,8 +312,12 @@ class InstrumentPlotToolsWidget(QWidget):
                 )
             else:
                 h, k, l = self._selected_reciprocal_node.get("hkl", (0, 0, 0))
+                count_suffix = (
+                    f" · выбрано {self._selected_reciprocal_count}"
+                    if self._selected_reciprocal_count > 1 else ""
+                )
                 self.reciprocal_pose_apply_action.setText(
-                    f"Применить ψ/ω для ({h} {k} {l})"
+                    f"Применить ψ/ω для ({h} {k} {l}){count_suffix}"
                 )
                 if not can_apply:
                     self.reciprocal_pose_apply_action.setToolTip(
@@ -319,8 +326,10 @@ class InstrumentPlotToolsWidget(QWidget):
                     )
                 else:
                     self.reciprocal_pose_apply_action.setToolTip(
-                        f"Применить рассчитанные ψ/ω для рефлекса ({h} {k} {l}) "
-                        "к виртуальной модели установки. Моторы не управляются."
+                        f"Применить рассчитанные ψ/ω для активного рефлекса ({h} {k} {l}). "
+                        "Ctrl+щелчок добавляет/снимает рефлексы в множественном выделении; "
+                        "моторная поза рассчитывается для последнего выбранного рефлекса. "
+                        "Моторы не управляются."
                     )
 
     def set_reciprocal_pose_preview_active(self, active: bool) -> None:

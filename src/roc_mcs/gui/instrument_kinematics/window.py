@@ -2805,19 +2805,25 @@ class InstrumentKinematicsWindow(QMainWindow):
                 )
             except (TypeError, ValueError, OverflowError):
                 reciprocal_options_version = 0
-            if reciprocal_options_version < 3:
-                # Previous reciprocal-space builds persisted an overly dense view
-                # (large hkl range, strong sphere mesh and optional ghost layer).
-                # Migrate once to a restrained profile while preserving the user's
-                # explicit choice to show/hide the reciprocal-space layer.
+            if reciprocal_options_version < 4:
+                # Restore a useful initial reciprocal-lattice coverage after the
+                # temporary sparse v3 default. Preserve all appearance preferences,
+                # the user's visibility choice, and any explicitly wider HKL range.
                 from roc_mcs.gui.instrument_kinematics.reciprocal_space_options import (
-                    DEFAULT_RECIPROCAL_SPACE_OPTIONS,
+                    DEFAULT_INDEX_LIMIT, DEFAULT_RECIPROCAL_SPACE_OPTIONS, MAX_INDEX_LIMIT,
                 )
                 migrated_options = dict(DEFAULT_RECIPROCAL_SPACE_OPTIONS)
                 if isinstance(reciprocal_options, dict):
-                    migrated_options["visible"] = bool(reciprocal_options.get("visible", False))
+                    migrated_options.update(reciprocal_options)
+                try:
+                    previous_limit = int(migrated_options.get("index_limit", DEFAULT_INDEX_LIMIT))
+                except (TypeError, ValueError, OverflowError):
+                    previous_limit = DEFAULT_INDEX_LIMIT
+                migrated_options["index_limit"] = max(
+                    DEFAULT_INDEX_LIMIT, min(MAX_INDEX_LIMIT, previous_limit)
+                )
                 reciprocal_options = migrated_options
-                preferences["reciprocal_space_options_version"] = 3
+                preferences["reciprocal_space_options_version"] = 4
                 preferences["reciprocal_space_options"] = dict(migrated_options)
             if isinstance(reciprocal_options, dict):
                 try:
@@ -2867,7 +2873,7 @@ class InstrumentKinematicsWindow(QMainWindow):
             reciprocal_options = self.workspace.reciprocal_space_options
             if reciprocal_options:
                 preferences["reciprocal_space_options"] = reciprocal_options
-                preferences["reciprocal_space_options_version"] = 3
+                preferences["reciprocal_space_options_version"] = 4
             preferences["parameter_sections_expanded"] = {
                 key: section.isExpanded() for key, section in self._sections.items()
             }

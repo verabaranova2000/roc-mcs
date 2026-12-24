@@ -266,7 +266,7 @@ def test_workspace_has_click_selection_and_explicit_virtual_pose_actions():
     tools_source = (root / "tools_widget.py").read_text(encoding="utf-8")
     window_source = (root / "window.py").read_text(encoding="utf-8")
     assert '"MouseMoveEvent"' in workspace_source
-    assert '"LeftButtonReleaseEvent"' in workspace_source
+    assert "set_reciprocal_click_callback" in workspace_source
     assert "pick_reciprocal_node_at_display" in workspace_source
     assert "set_reciprocal_node_selection" in workspace_source
     assert "reciprocal_pose_apply_requested" in workspace_source
@@ -283,7 +283,12 @@ def test_reciprocal_nodes_are_in_primary_3d_renderer_not_a_mini_viewport():
     )
     assert "self._renderer.AddActor(actor)" in source
     assert "self._renderer.RemoveActor(actor)" in source
-    assert "self._nearest_reciprocal_node_in_display(\n                float(x), float(y), hit_radius_px=hit_radius_px" in source
+    constructor = source[source.index("def __init__(self, render_window"):source.index("# Layer 1 is reserved")]
+    assert 'self._reciprocal_node_point_picker = self._vtk["vtkPointPicker"]()' in constructor
+    assert "self._reciprocal_node_point_picker.PickFromListOn()" in constructor
+    assert "self._reciprocal_node_point_picker = None" not in constructor
+    assert "picker.Pick(float(x), float(y), 0.0, self._renderer)" in source
+    assert "picker.GetPointId()" in source
     assert "vtkStaticCellLocator" in source
     assert "_node_is_occluded_by_hardware" in source
     assert "vtkPropPicker" not in source
@@ -295,7 +300,7 @@ def test_reciprocal_nodes_are_in_primary_3d_renderer_not_a_mini_viewport():
 
 
 
-def test_reciprocal_node_picker_respects_opaque_mechanical_occlusion_without_gpu_selector():
+def test_reciprocal_node_picker_uses_roi_point_picker_and_respects_hardware_occlusion():
     from vtkmodules.vtkRenderingCore import vtkRenderWindow
     vtk = _vtk_modules()
     renderer = vtk["vtkRenderer"]()
@@ -322,6 +327,7 @@ def test_reciprocal_node_picker_respects_opaque_mechanical_occlusion_without_gpu
     glyph_mapper.SetScaleModeToNoDataScaling()
     node_actor = vtk["vtkActor"]()
     node_actor.SetMapper(glyph_mapper)
+    node_actor.PickableOn()
     renderer.AddActor(node_actor)
 
     obstruction = vtk["vtkSphereSource"]()
@@ -351,19 +357,27 @@ def test_reciprocal_node_picker_respects_opaque_mechanical_occlusion_without_gpu
     scene._finalized = False
     scene._render_window = render_window
     scene._renderer = renderer
+    scene._detail_renderer = None
     scene._reciprocal_actors = [node_actor]
     scene._reciprocal_node_actor = node_actor
+    scene._reciprocal_node_point_picker = vtk["vtkPointPicker"]()
+    scene._reciprocal_node_point_picker.SetTolerance(0.03)
+    scene._reciprocal_node_point_picker.PickFromListOn()
+    scene._reciprocal_node_point_picker.InitializePickList()
+    scene._reciprocal_node_point_picker.AddPickList(node_actor)
     scene._reciprocal_nodes = (object(),)
     scene._reciprocal_node_positions_lab_mm = ((0.0, 0.0, 0.0),)
     scene._reciprocal_node_glyph_radius_mm = 0.4
     scene._reciprocal_occlusion_locator = locator
     scene._reciprocal_occlusion_points = vtk["vtkPoints"]()
     scene._reciprocal_occlusion_cell_ids = vtk["vtkIdList"]()
+    scene._reciprocal_space_options = normalize_reciprocal_space_options({
+        "visible": True, "show_nodes": True, "show_occluded_nodes": False,
+    })
 
-    # The mechanical actor is nearer along the camera ray, so the hidden node
-    # must not be selectable through it.
+    # vtkPointPicker hits the glyph source polydata by its original point id,
+    # but the separate opaque-solid locator correctly rejects hidden hardware hits.
     assert scene.pick_reciprocal_node_at_display(250.0, 250.0) is None
-    # A distant valid solid supplies a built locator with no camera-ray hits.
     far_sphere = vtk["vtkSphereSource"]()
     far_sphere.SetCenter(1000.0, 1000.0, 1000.0)
     far_sphere.SetRadius(0.5)
@@ -373,7 +387,55 @@ def test_reciprocal_node_picker_respects_opaque_mechanical_occlusion_without_gpu
     empty_locator.BuildLocator()
     scene._reciprocal_occlusion_locator = empty_locator
     assert scene.pick_reciprocal_node_at_display(250.0, 250.0) == 0
+    assert scene._reciprocal_node_point_picker.GetPickFromList() == 1
     render_window.Finalize()
+
+def test_pick_pipeline_falls_back_to_real_source_node_when_glyph_picker_has_no_hit():
+    vtk = _vtk_modules()
+    from vtkmodules.vtkRenderingCore import vtkRenderWindow
+    renderer = vtk["vtkRenderer"]()
+    camera = renderer.GetActiveCamera()
+    camera.SetPosition(0.0, 0.0, 10.0)
+    camera.SetFocalPoint(0.0, 0.0, 0.0)
+    camera.SetViewUp(0.0, 1.0, 0.0)
+    camera.ParallelProjectionOn()
+    camera.SetParallelScale(2.0)
+    actor = vtk["vtkActor"]()
+    actor.SetVisibility(1)
+    renderer.AddActor(actor)
+    render_window = vtkRenderWindow()
+    render_window.SetSize(500, 500)
+    render_window.SetOffScreenRendering(1)
+    render_window.AddRenderer(renderer)
+    render_window.Render()
+
+    class _MissPicker:
+        def SetTolerance(self, _value):
+            pass
+
+        def Pick(self, *_args):
+            return 0
+
+    scene = object.__new__(InstrumentKinematicsVTKScene)
+    scene._finalized = False
+    scene._render_window = render_window
+    scene._renderer = renderer
+    scene._detail_renderer = None
+    scene._reciprocal_actors = [actor]
+    scene._reciprocal_node_actor = actor
+    scene._reciprocal_node_point_picker = _MissPicker()
+    scene._reciprocal_nodes = (object(),)
+    scene._reciprocal_node_positions_lab_mm = ((0.0, 0.0, 0.0),)
+    scene._reciprocal_space_options = normalize_reciprocal_space_options({
+        "visible": True, "show_nodes": True, "show_occluded_nodes": False,
+    })
+    scene._node_is_occluded_by_hardware = lambda _position: False
+    renderer.SetWorldPoint(0.0, 0.0, 0.0, 1.0)
+    renderer.WorldToDisplay()
+    x, y, _z = renderer.GetDisplayPoint()
+    assert scene.pick_reciprocal_node_at_display(x + 15.0, y, hit_radius_px=20.0) == 0
+    render_window.Finalize()
+
 
 def test_hover_tooltip_cache_key_invalidates_after_scene_commit():
     root = PROJECT_ROOT / "src" / "roc_mcs" / "gui" / "instrument_kinematics"
@@ -555,7 +617,10 @@ def test_reciprocal_selection_halo_is_visible_and_uses_configurable_selected_col
     info = scene.set_selected_reciprocal_node(selected)
     assert info["hkl"] == (0, 0, -3)
     assert payload["selection_actor"].GetVisibility() == 1
-    assert payload["selection_source"].GetCenter() == pytest.approx(payload["node_positions_lab_mm"][selected])
+    assert payload["selection_source"].GetPoints().GetNumberOfPoints() == 1
+    assert payload["selection_source"].GetPoints().GetPoint(0) == pytest.approx(
+        payload["node_positions_lab_mm"][selected]
+    )
     assert payload["selection_label_actor"].GetVisibility() == 1
     assert "(0 0 -3)" in payload["selection_label_actor"].GetInput()
     rgba = payload["polydata"].GetPointData().GetScalars().GetTuple4(selected)
@@ -565,13 +630,55 @@ def test_reciprocal_selection_halo_is_visible_and_uses_configurable_selected_col
     assert payload["selection_label_actor"].GetVisibility() == 0
 
 
-def test_reciprocal_default_view_is_sparse_and_sphere_mesh_is_restrained():
+def test_reciprocal_ctrl_selection_toggles_multiple_hkls_and_keeps_last_as_active():
+    scene, payload = _prepared_scene()
+    scene._reciprocal_nodes = payload["snapshot"].nodes
+    scene._reciprocal_polydata = payload["polydata"]
+    scene._reciprocal_selection_source = payload["selection_source"]
+    scene._reciprocal_selection_actor = payload["selection_actor"]
+    scene._reciprocal_selection_label_actor = payload["selection_label_actor"]
+    scene._reciprocal_node_positions_lab_mm = payload["node_positions_lab_mm"]
+    scene._reciprocal_node_base_rgb = payload["node_base_rgb"]
+    scene._reciprocal_depth_last_update = 0.0
+    scene._reciprocal_space_options = normalize_reciprocal_space_options({
+        "visible": True, "show_nodes": True, "depth_cue_enabled": False,
+    })
+    scene._geometry = _nominal_geometry()
+    from collections import OrderedDict
+    scene._guidance_cache = OrderedDict()
+    scene._reciprocal_display_scale_mm_per_Ainv = payload["display_scale_mm_per_Ainv"]
+    scene._reciprocal_display_origin_lab_mm = payload["display_origin_lab_mm"]
+    scene._reciprocal_node_glyph_radius_mm = payload["node_glyph_radius_mm"]
+    scene._selected_reciprocal_hkl = None
+    scene._selected_reciprocal_hkls = ()
+    scene._update_reciprocal_node_depth_cue = lambda **_kwargs: None
+    scene._update_reciprocal_occlusion = lambda **_kwargs: None
+    first = next(i for i, node in enumerate(payload["snapshot"].nodes) if node.hkl == (0, 0, -3))
+    second = next(i for i, node in enumerate(payload["snapshot"].nodes) if node.hkl == (1, 0, 0))
+    scene.set_selected_reciprocal_node(first)
+    info = scene.set_selected_reciprocal_node(second, additive=True)
+    assert info["hkl"] == payload["snapshot"].nodes[second].hkl
+    assert scene.selected_reciprocal_node_count == 2
+    assert payload["selection_source"].GetPoints().GetNumberOfPoints() == 2
+    active_text = payload["selection_label_actor"].GetInput()
+    assert "+1" in active_text
+    # Ctrl+clicking the active node a second time removes only that node.
+    info = scene.set_selected_reciprocal_node(second, additive=True)
+    assert info["hkl"] == payload["snapshot"].nodes[first].hkl
+    assert scene.selected_reciprocal_node_count == 1
+    assert payload["selection_source"].GetPoints().GetNumberOfPoints() == 1
+    scene.set_selected_reciprocal_node(None)
+    assert scene.selected_reciprocal_node_count == 0
+    assert payload["selection_actor"].GetVisibility() == 0
+
+
+def test_reciprocal_default_view_has_useful_initial_coverage_and_restrained_sphere_mesh():
     options = normalize_reciprocal_space_options(None)
-    assert options["index_limit"] == 2
+    assert options["index_limit"] == 5
     assert options["display_scale"] == pytest.approx(2.0)
     assert options["node_size_factor"] == pytest.approx(0.90)
     assert options["ewald_opacity"] <= 0.25
-    assert len(build_reciprocal_space_snapshot(_nominal_geometry(), index_limit=2).nodes) == 125
+    assert len(build_reciprocal_space_snapshot(_nominal_geometry(), index_limit=5).nodes) == 1330
     scene, _initial_payload = _prepared_scene()
     scene._reciprocal_space_options = normalize_reciprocal_space_options({
         "visible": True, "show_nodes": True, "show_ewald_sphere": True,
@@ -594,8 +701,9 @@ def test_reciprocal_default_view_is_sparse_and_sphere_mesh_is_restrained():
     assert len(payload["actors"]) < 12
 
 
-def test_reciprocal_picker_has_screen_space_hit_target_independent_of_glyph_radius():
+def test_reciprocal_picker_uses_vtk_point_picker_with_screen_scaled_tolerance():
     vtk = _vtk_modules()
+    from vtkmodules.vtkRenderingCore import vtkRenderWindow
     renderer = vtk["vtkRenderer"]()
     camera = renderer.GetActiveCamera()
     camera.SetPosition(0.0, 0.0, 10.0)
@@ -603,41 +711,63 @@ def test_reciprocal_picker_has_screen_space_hit_target_independent_of_glyph_radi
     camera.SetViewUp(0.0, 1.0, 0.0)
     camera.ParallelProjectionOn()
     camera.SetParallelScale(2.0)
-    from vtkmodules.vtkRenderingCore import vtkRenderWindow
+
+    points = vtk["vtkPoints"]()
+    points.InsertNextPoint(0.0, 0.0, 0.0)
+    vertices = vtk["vtkCellArray"]()
+    vertices.InsertNextCell(1)
+    vertices.InsertCellPoint(0)
+    polydata = vtk["vtkPolyData"]()
+    polydata.SetPoints(points)
+    polydata.SetVerts(vertices)
+    glyph = vtk["vtkSphereSource"]()
+    glyph.SetRadius(0.01)
+    mapper = vtk["vtkGlyph3DMapper"]()
+    mapper.SetInputData(polydata)
+    mapper.SetSourceConnection(glyph.GetOutputPort())
+    mapper.SetScaleModeToNoDataScaling()
+    actor = vtk["vtkActor"]()
+    actor.SetMapper(mapper)
+    actor.PickableOn()
+    renderer.AddActor(actor)
+
     render_window = vtkRenderWindow()
     render_window.SetSize(500, 500)
     render_window.SetOffScreenRendering(1)
     render_window.AddRenderer(renderer)
+    renderer.ResetCameraClippingRange()
     render_window.Render()
+
+    picker = vtk["vtkPointPicker"]()
+    picker.PickFromListOn()
+    picker.InitializePickList()
+    picker.AddPickList(actor)
     scene = object.__new__(InstrumentKinematicsVTKScene)
     scene._finalized = False
     scene._render_window = render_window
     scene._renderer = renderer
     scene._detail_renderer = None
-    scene._reciprocal_actors = [object()]
-    scene._reciprocal_node_actor = type("NodeActor", (), {"GetVisibility": lambda self: 1})()
+    scene._reciprocal_actors = [actor]
+    scene._reciprocal_node_actor = actor
+    scene._reciprocal_node_point_picker = picker
+    scene._reciprocal_nodes = (object(),)
     scene._reciprocal_node_positions_lab_mm = ((0.0, 0.0, 0.0),)
-    scene._reciprocal_node_glyph_radius_mm = 0.01
-    scene._reciprocal_occlusion_locator = None
     scene._reciprocal_space_options = normalize_reciprocal_space_options({
         "visible": True, "show_nodes": True, "show_occluded_nodes": False,
     })
+    scene._node_is_occluded_by_hardware = lambda _position: False
     renderer.SetWorldPoint(0.0, 0.0, 0.0, 1.0)
     renderer.WorldToDisplay()
     display = renderer.GetDisplayPoint()
-    # Nine display pixels from the projected centre is intentionally larger
-    # than the tiny glyph, but within the fixed 10 px usability target.
-    picked = scene.pick_reciprocal_node_at_display(display[0] + 9.0, display[1])
-    assert picked == 0
-    # The same CPU picker can deliberately include the ghost layer when it is
-    # visible; without that option, the hardware occlusion check rejects it.
+    # A 9 px offset is outside the tiny glyph itself but inside the ROI-style
+    # screen-space tolerance, demonstrating that hit testing is not world-sized.
+    assert scene.pick_reciprocal_node_at_display(display[0] + 9.0, display[1]) == 0
     scene._node_is_occluded_by_hardware = lambda _position: True
     assert scene.pick_reciprocal_node_at_display(display[0], display[1]) is None
     scene._reciprocal_space_options["show_occluded_nodes"] = True
     assert scene.pick_reciprocal_node_at_display(display[0], display[1]) == 0
+    assert picker.GetPickFromList() == 1
     render_window.Finalize()
-
-
 
 def test_reciprocal_picker_uses_explicit_screen_hit_radius_and_optional_ghost_selection():
     dialog_source = (PROJECT_ROOT / "src" / "roc_mcs" / "gui" / "instrument_kinematics" / "reciprocal_space_dialog.py").read_text(
@@ -650,23 +780,57 @@ def test_reciprocal_picker_uses_explicit_screen_hit_radius_and_optional_ghost_se
     workspace = (PROJECT_ROOT / "src" / "roc_mcs" / "gui" / "instrument_kinematics" / "workspace.py").read_text(
         encoding="utf-8"
     )
-    assert "hit_radius_px: float = 12.0" in source
-    assert "include_occluded=bool(options[\"show_occluded_nodes\"])" in source
-    assert "hit_radius_px=16.0" in workspace
-    assert "if self._reciprocal_nodes[node_index].hkl == self._selected_reciprocal_hkl" in source
+    assert "hit_radius_px: float = 16.0" in source
+    assert 'self._reciprocal_node_point_picker = self._vtk["vtkPointPicker"]()' in source
+    assert "self._reciprocal_node_point_picker.PickFromListOn()" in source
+    assert "hit_radius_px=20.0" in workspace
+    assert "additive: bool = False" in source
+    assert "self._selected_reciprocal_hkls = tuple(selected)" in source
 
 
-def test_workspace_captures_node_at_press_and_does_not_clear_selection_on_miss():
+def test_workspace_routes_real_qt_left_click_after_qvtk_event_dispatch():
     source = (PROJECT_ROOT / "src" / "roc_mcs" / "gui" / "instrument_kinematics" / "workspace.py").read_text(
         encoding="utf-8"
     )
-    press = source[source.index("def _on_reciprocal_node_click_press"):source.index("def _on_reciprocal_node_click_release")]
-    release = source[source.index("def _on_reciprocal_node_click_release"):source.index("def set_reciprocal_pose_preview_active")]
-    assert "reciprocal_click_press_candidate" in press
-    assert "pick_reciprocal_node_at_display" in press
-    assert 'candidate = getattr(panel, "reciprocal_click_press_candidate", None)' in release
-    assert "Do not erase a valid previous selection" in release
-    assert "dx * dx + dy * dy > 100" in release
+    mouse_press = source[source.index("def mousePressEvent(self, event):"):source.index("def mouseMoveEvent(self, event):")]
+    assert "super().mousePressEvent(event)" in mouse_press
+    assert "self._roc_reciprocal_click_callback" in mouse_press
+    assert mouse_press.index("super().mousePressEvent(event)") < mouse_press.index("callback(event)")
+    assert "event.button() == Qt.MouseButton.LeftButton" in mouse_press
+    assert "canvas.set_reciprocal_click_callback(" in source
+    assert "Qt.KeyboardModifier.ControlModifier" in source
+    assert "def _on_reciprocal_node_click(self, panel" in source
+    click_handler = source[source.index("def _on_reciprocal_node_click(self, panel"):source.index("def set_reciprocal_pose_preview_active")]
+    assert "pick_reciprocal_node_at_display" in click_handler
+    assert "additive=bool(control_pressed)" in click_handler
+    assert "logger.exception" in click_handler
+
+
+def test_reciprocal_display_projection_fallback_is_bounded_to_node_centres():
+    vtk = _vtk_modules()
+    from vtkmodules.vtkRenderingCore import vtkRenderWindow
+    renderer = vtk["vtkRenderer"]()
+    camera = renderer.GetActiveCamera()
+    camera.SetPosition(0.0, 0.0, 10.0)
+    camera.SetFocalPoint(0.0, 0.0, 0.0)
+    camera.SetViewUp(0.0, 1.0, 0.0)
+    camera.ParallelProjectionOn()
+    camera.SetParallelScale(2.0)
+    render_window = vtkRenderWindow()
+    render_window.SetSize(500, 500)
+    render_window.SetOffScreenRendering(1)
+    render_window.AddRenderer(renderer)
+    render_window.Render()
+    scene = object.__new__(InstrumentKinematicsVTKScene)
+    scene._render_window = render_window
+    scene._renderer = renderer
+    scene._reciprocal_node_positions_lab_mm = ((0.0, 0.0, 0.0),)
+    renderer.SetWorldPoint(0.0, 0.0, 0.0, 1.0)
+    renderer.WorldToDisplay()
+    x, y, _z = renderer.GetDisplayPoint()
+    assert scene._pick_reciprocal_node_by_display_projection(x + 15.0, y, radius_px=20.0) == 0
+    assert scene._pick_reciprocal_node_by_display_projection(x + 21.0, y, radius_px=20.0) is None
+    render_window.Finalize()
 
 
 def test_previous_dense_reciprocal_preferences_migrate_once_and_preserve_visibility():
@@ -674,7 +838,8 @@ def test_previous_dense_reciprocal_preferences_migrate_once_and_preserve_visibil
         encoding="utf-8"
     )
     assert 'preferences.get("reciprocal_space_options_version", 0)' in source
-    assert 'if reciprocal_options_version < 3:' in source
+    assert 'if reciprocal_options_version < 4:' in source
     assert 'migrated_options = dict(DEFAULT_RECIPROCAL_SPACE_OPTIONS)' in source
-    assert 'migrated_options["visible"] = bool(reciprocal_options.get("visible", False))' in source
-    assert 'preferences["reciprocal_space_options_version"] = 3' in source
+    assert 'migrated_options.update(reciprocal_options)' in source
+    assert 'migrated_options["index_limit"] = max(' in source
+    assert 'preferences["reciprocal_space_options_version"] = 4' in source

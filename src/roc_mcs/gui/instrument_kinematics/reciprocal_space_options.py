@@ -12,8 +12,10 @@ DEFAULT_RECIPROCAL_SPACE_OPTIONS = {
     "show_ewald_sphere": True,
     "show_nodes": True,
     "show_hkl_labels": False,
-    # A compact, readable starting constellation. Expand deliberately from the UI.
-    "index_limit": min(DEFAULT_INDEX_LIMIT, 2),
+    # Default physical range (±5). For nominal α-quartz this
+    # displays about 1,330 geometrically accessible reciprocal-lattice nodes.
+    # The user can reduce this range in the options dialog when needed.
+    "index_limit": DEFAULT_INDEX_LIMIT,
     # Pure display multiplier. At 2, R_Ewald,display = 3.4 * D_eff.
     # It is NOT a conversion that equates millimetres and inverse angstroms.
     "display_scale": 2.0,

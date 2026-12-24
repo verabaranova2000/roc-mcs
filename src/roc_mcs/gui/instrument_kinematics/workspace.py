@@ -7,6 +7,7 @@ It follows the proven ROI Explorer/rocking-simulator interaction model without
 changing the existing three-panel PlotMdiArea implementation.
 """
 
+import logging
 import time
 
 from PyQt6.QtCore import QEvent, QRect, QSize, Qt, QTimer, pyqtSignal
@@ -27,6 +28,8 @@ from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, 
 
 LAYOUTS = ("grid", "row", "column", "focus_3d", "focus_a")
 LAYOUT_VERSION = 1
+logger = logging.getLogger(__name__)
+
 PANEL_ORDER = ("a", "b", "c", "d")
 PANEL_TITLES = {
     "a": "A · ВИД СБОКУ · X–Z",
@@ -975,6 +978,11 @@ class InstrumentWorkspaceWidget(QWidget):
                         self._roc_drag_previous_vtk_position = None
                         self._roc_finalized = False
                         self._roc_resources_finalized = False
+                        self._roc_reciprocal_click_callback = None
+
+                    def set_reciprocal_click_callback(self, callback):
+                        """Install the workspace-owned click handler after QVTK dispatch."""
+                        self._roc_reciprocal_click_callback = callback
 
                     def _setEventInformation(self, x, y, ctrl, shift, key, repeat=0, keysum=None):
                         if self._roc_finalized or self._roc_resources_finalized:
@@ -1068,6 +1076,18 @@ class InstrumentWorkspaceWidget(QWidget):
                                 )
                         except Exception:
                             self._roc_drag_previous_vtk_position = None
+                        # Selection is dispatched from the real Qt mouse event,
+                        # after QVTK has copied its HiDPI-correct coordinates and
+                        # modifier state into vtkRenderWindowInteractor.  This
+                        # avoids depending on a later VTK release event, which is
+                        # not consistently delivered by all Qt/VTK combinations.
+                        if event.button() == Qt.MouseButton.LeftButton:
+                            callback = self._roc_reciprocal_click_callback
+                            if callable(callback):
+                                try:
+                                    callback(event)
+                                except Exception:
+                                    logger.exception("Ошибка обработки щелчка по узлу обратной решётки")
 
                     def mouseMoveEvent(self, event):
                         if self._roc_finalized:
@@ -1220,9 +1240,6 @@ class InstrumentWorkspaceWidget(QWidget):
             panel.reciprocal_hover_observer_id = None
             panel.reciprocal_hover_last_pick_time = 0.0
             panel.reciprocal_hover_last_key = None
-            panel.reciprocal_click_press_position = None
-            panel.reciprocal_click_press_observer_id = None
-            panel.reciprocal_click_release_observer_id = None
 
             if key in {"a", "b", "c"}:
                 figure = make_panel_figure(geometry, key, theme=self._theme)
@@ -1246,6 +1263,15 @@ class InstrumentWorkspaceWidget(QWidget):
                     tools.camera_axis_direction_requested.connect(scene.set_camera_axis)
                     tools.perspective_view_requested.connect(scene.set_isometric_view)
                     panel.scene = scene
+                    if hasattr(canvas, "set_reciprocal_click_callback"):
+                        canvas.set_reciprocal_click_callback(
+                            lambda event, target_panel=panel: self._on_reciprocal_node_click(
+                                target_panel,
+                                control_pressed=bool(
+                                    event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                                ),
+                            )
+                        )
                     tools.beam_appearance_changed.connect(
                         lambda values, vtk_scene=scene, toolbar=tools:
                         self._queue_toolbar_beam_appearance(values, vtk_scene, toolbar)
@@ -1266,18 +1292,6 @@ class InstrumentWorkspaceWidget(QWidget):
                         lambda caller, event, target_panel=panel:
                         self._on_reciprocal_space_hover(target_panel),
                         0.08,
-                    )
-                    panel.reciprocal_click_press_observer_id = scene.interactor.AddObserver(
-                        "LeftButtonPressEvent",
-                        lambda caller, event, target_panel=panel:
-                        self._on_reciprocal_node_click_press(target_panel),
-                        1.0,
-                    )
-                    panel.reciprocal_click_release_observer_id = scene.interactor.AddObserver(
-                        "LeftButtonReleaseEvent",
-                        lambda caller, event, target_panel=panel:
-                        self._on_reciprocal_node_click_release(target_panel),
-                        1.0,
                     )
                     panel.destroyed.connect(
                         lambda _object=None, vtk_scene=scene: vtk_scene.finalize()
@@ -1373,7 +1387,10 @@ class InstrumentWorkspaceWidget(QWidget):
             panel = self._view_panels.get("d")
             tools = getattr(panel, "tools_widget", None) if panel is not None else None
             if tools is not None:
-                tools.set_reciprocal_node_selection(scene.selected_reciprocal_node_info())
+                tools.set_reciprocal_node_selection(
+                    scene.selected_reciprocal_node_info(),
+                    selected_count=scene.selected_reciprocal_node_count,
+                )
         self._install_panel_figures(prepared)
         self._geometry = geometry
 
@@ -1475,10 +1492,11 @@ class InstrumentWorkspaceWidget(QWidget):
                     scene.set_selected_reciprocal_node(None)
                 except Exception:
                     pass
-                panel.tools_widget.set_reciprocal_node_selection(None)
+                panel.tools_widget.set_reciprocal_node_selection(None, selected_count=0)
             else:
                 panel.tools_widget.set_reciprocal_node_selection(
-                    scene.selected_reciprocal_node_info()
+                    scene.selected_reciprocal_node_info(),
+                    selected_count=scene.selected_reciprocal_node_count,
                 )
         QToolTip.hideText()
 
@@ -1542,56 +1560,43 @@ class InstrumentWorkspaceWidget(QWidget):
         parts.append('</div>')
         return ''.join(parts)
 
-    def _on_reciprocal_node_click_press(self, panel) -> None:
-        """Capture the node under the press before the camera style handles it."""
-        scene = getattr(panel, "scene", None)
-        if scene is None:
-            return
-        try:
-            position = scene.interactor.GetEventPosition()
-            x, y = int(position[0]), int(position[1])
-            panel.reciprocal_click_press_position = (x, y)
-            # Resolve the target at press time. The trackball style may update
-            # the camera during the release sequence, so re-picking only on
-            # release can lose the node even for a normal click.
-            panel.reciprocal_click_press_candidate = scene.pick_reciprocal_node_at_display(x, y, hit_radius_px=16.0)
-        except Exception:
-            panel.reciprocal_click_press_position = None
-            panel.reciprocal_click_press_candidate = None
+    def _on_reciprocal_node_click(self, panel, *, control_pressed: bool = False) -> None:
+        """Select a reciprocal node directly from the QVTK widget's Qt click.
 
-    def _on_reciprocal_node_click_release(self, panel) -> None:
-        """Select a node captured on press; camera drags never become selections."""
+        QVTK first forwards the Qt event into vtkRenderWindowInteractor; this
+        callback then uses the resulting VTK display coordinates.  Selection
+        does not depend on LeftButtonReleaseEvent or interactor-style state.
+        """
         if self._vtk_shutdown:
             return
         scene = getattr(panel, "scene", None)
         tools = getattr(panel, "tools_widget", None)
         if scene is None or tools is None:
             return
-        press = getattr(panel, "reciprocal_click_press_position", None)
-        candidate = getattr(panel, "reciprocal_click_press_candidate", None)
-        panel.reciprocal_click_press_position = None
-        panel.reciprocal_click_press_candidate = None
-        if press is None:
-            return
         try:
-            current = scene.interactor.GetEventPosition()
-            dx = int(current[0]) - press[0]
-            dy = int(current[1]) - press[1]
-            if dx * dx + dy * dy > 100:
-                return  # A real camera drag, not a click.
+            position = scene.interactor.GetEventPosition()
+            x, y = int(position[0]), int(position[1])
+            candidate = scene.pick_reciprocal_node_at_display(
+                float(x), float(y), hit_radius_px=20.0,
+            )
             if candidate is None:
-                candidate = scene.pick_reciprocal_node_at_display(
-                    float(current[0]), float(current[1]), hit_radius_px=16.0,
-                )
-            # Do not erase a valid previous selection because the user clicked
-            # empty space or the specimen-detail inset. This is less surprising
-            # than silently clearing the selected reflection.
-            if candidate is None:
+                # Preserve the last selection on empty-space clicks.  A short
+                # diagnostic makes it clear that the click reached this handler
+                # but no visible reciprocal node was under the pointer.
                 if scene.selected_reciprocal_node_info() is None:
-                    QToolTip.hideText()
+                    QToolTip.showText(
+                        QCursor.pos(),
+                        "Узел не обнаружен. Щёлкните ближе к центру маркера; "
+                        "для узлов за аппаратурой включите отображение скрытых узлов.",
+                        panel.canvas,
+                    )
                 return
-            info = scene.set_selected_reciprocal_node(candidate)
-            tools.set_reciprocal_node_selection(info)
+            info = scene.set_selected_reciprocal_node(
+                candidate, additive=bool(control_pressed),
+            )
+            tools.set_reciprocal_node_selection(
+                info, selected_count=scene.selected_reciprocal_node_count,
+            )
             if scene._render_window is not None:
                 scene._render_window.Render()
             panel.reciprocal_hover_last_key = None
@@ -1600,14 +1605,18 @@ class InstrumentWorkspaceWidget(QWidget):
                     QCursor.pos(),
                     self._reciprocal_hover_html(info)
                     + '<div style="margin-top:4px;color:#D89A42;">'
-                    + 'Рефлекс выбран. Рассчитанную позу можно применить к виртуальной геометрии '
-                    + 'через меню дополнительных объектов 3D-сцены.</div>',
+                    + ('Рефлекс добавлен/снят через Ctrl+щелчок. ' if control_pressed else 'Рефлекс выбран. ')
+                    + 'Рассчитанную позу можно применить к виртуальной геометрии ' +
+                    'через меню дополнительных объектов 3D-сцены.</div>',
                     panel.canvas,
                 )
         except Exception:
-            # Keep the last known selection rather than clearing it on a transient
-            # picker/graphics exception. The scene remains usable for navigation.
-            QToolTip.hideText()
+            logger.exception("Не удалось выбрать узел обратной решётки по щелчку мыши")
+            QToolTip.showText(
+                QCursor.pos(),
+                "Ошибка выбора узла обратной решётки. Подробности записаны в журнал приложения.",
+                panel.canvas,
+            )
 
     def set_reciprocal_pose_preview_active(self, active: bool) -> None:
         """Reflect the virtual motor-pose preview state in the 3D toolbar."""
@@ -1695,6 +1704,11 @@ class InstrumentWorkspaceWidget(QWidget):
             return
         canvas = getattr(panel, "canvas", None)
         scene = getattr(panel, "scene", None)
+        if canvas is not None and hasattr(canvas, "set_reciprocal_click_callback"):
+            try:
+                canvas.set_reciprocal_click_callback(None)
+            except RuntimeError:
+                pass
         # 0. Detach the lightweight hover observer while the interactor is alive.
         observer_id = getattr(panel, "reciprocal_hover_observer_id", None)
         if observer_id is not None and scene is not None:
@@ -1703,17 +1717,6 @@ class InstrumentWorkspaceWidget(QWidget):
             except Exception:
                 pass
             panel.reciprocal_hover_observer_id = None
-        for name in (
-            "reciprocal_click_press_observer_id",
-            "reciprocal_click_release_observer_id",
-        ):
-            click_observer_id = getattr(panel, name, None)
-            if click_observer_id is not None and scene is not None:
-                try:
-                    scene.interactor.RemoveObserver(click_observer_id)
-                except Exception:
-                    pass
-                setattr(panel, name, None)
         QToolTip.hideText()
         # 1. Stop queued toolbar camera commands before the scene is detached.
         tools = getattr(panel, "tools_widget", None)

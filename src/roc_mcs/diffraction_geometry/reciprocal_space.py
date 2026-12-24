@@ -22,6 +22,9 @@ _EPS = 1.0e-12
 # This deliberately matches current_reflection_exit_direction's render-level
 # kf-norm tolerance. It is not a physical Darwin width / measured acceptance.
 SCENE_EWALD_RELATIVE_TOLERANCE = 2.0e-3
+# Default HKL half-range: -5…+5 on each index (1,330 nodes for nominal α-quartz).
+# Change this single constant to adjust the initial density; the settings dialog
+# continues to allow per-user overrides.
 DEFAULT_INDEX_LIMIT = 5
 MAX_INDEX_LIMIT = 12
 DEFAULT_MAX_NODES = 12_000

@@ -1268,7 +1268,7 @@ def _vtk_modules():
         from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
         from vtkmodules.vtkRenderingCore import (
             vtkActor, vtkBillboardTextActor3D, vtkGlyph3DMapper,
-            vtkPolyDataMapper, vtkRenderer, vtkTextActor,
+            vtkPointPicker, vtkPolyDataMapper, vtkRenderer, vtkTextActor,
         )
         from vtkmodules.vtkRenderingAnnotation import vtkCubeAxesActor
         from vtkmodules.vtkFiltersSources import vtkSphereSource, vtkLineSource
@@ -1337,6 +1337,13 @@ class InstrumentKinematicsVTKScene:
 
     def __init__(self, render_window, interactor, geometry, theme: str = "light"):
         self._vtk = _vtk_modules()
+        # Match ROI Explorer's proven source-point picking strategy.  The picker
+        # is restricted to the reciprocal-node glyph actor; its point id maps
+        # directly to the snapshot node index, never to sphere/line decoration.
+        self._reciprocal_node_point_picker = self._vtk["vtkPointPicker"]()
+        self._reciprocal_node_point_picker.SetTolerance(0.012)
+        self._reciprocal_node_point_picker.PickFromListOn()
+        self._reciprocal_node_point_picker.InitializePickList()
         self._render_window = render_window
         self._interactor = interactor
         self._render_window.SetNumberOfLayers(max(3, int(self._render_window.GetNumberOfLayers())))
@@ -1411,6 +1418,7 @@ class InstrumentKinematicsVTKScene:
         self._reciprocal_snapshot: ReciprocalSpaceSnapshot | None = None
         self._reciprocal_nodes: tuple[ReciprocalLatticeNode, ...] = ()
         self._selected_reciprocal_hkl: tuple[int, int, int] | None = None
+        self._selected_reciprocal_hkls: tuple[tuple[int, int, int], ...] = ()
         self._reciprocal_display_scale_mm_per_Ainv = 0.0
         self._reciprocal_display_origin_lab_mm = (0.0, 0.0, 0.0)
         self._reciprocal_node_positions_lab_mm: tuple[tuple[float, float, float], ...] = ()
@@ -1891,12 +1899,15 @@ class InstrumentKinematicsVTKScene:
             color_array.SetName("reciprocal_node_rgba")
             node_colors: list[tuple[int, int, int]] = []
             selected_hkl = getattr(self, "_selected_reciprocal_hkl", None)
+            selected_hkls = set(getattr(self, "_selected_reciprocal_hkls", ()) or ())
+            if selected_hkl is not None:
+                selected_hkls.add(selected_hkl)
             node_alpha = int(round(255.0 * float(options["node_opacity"])))
             for index, (node, position) in enumerate(zip(snapshot.nodes, node_positions)):
                 points.InsertNextPoint(*position)
                 vertices.InsertNextCell(1)
                 vertices.InsertCellPoint(index)
-                if node.hkl == selected_hkl:
+                if node.hkl in selected_hkls:
                     color = options["selected_node_color"]
                 elif node.is_configured_reflection:
                     color = options["configured_reflection_color"]
@@ -1941,21 +1952,30 @@ class InstrumentKinematicsVTKScene:
             result["node_glyph_radius_mm"] = float(glyph_radius)
 
             # A dedicated wireframe halo is more reliable and legible than
-            # relying on one scalar colour change in a dense point cloud.
-            selected_index = (
-                next((i for i, node in enumerate(snapshot.nodes) if node.hkl == selected_hkl), None)
-                if selected_hkl is not None else None
-            )
-            # Always create the halo while nodes are enabled. Otherwise the
-            # first click would have no actor to reveal until a full scene rebuild.
-            selection_pos = node_positions[selected_index] if selected_index is not None else origin
-            selection_source = self._vtk["vtkSphereSource"]()
-            selection_source.SetCenter(*map(float, selection_pos))
-            selection_source.SetRadius(max(float(glyph_radius) * 2.40, radius_mm * 0.025))
-            selection_source.SetThetaResolution(18)
-            selection_source.SetPhiResolution(14)
-            selection_mapper = self._vtk["vtkPolyDataMapper"]()
-            selection_mapper.SetInputConnection(selection_source.GetOutputPort())
+            # relying on scalar colour alone.  The selection input is a point set,
+            # so ordinary click and Ctrl+click can highlight several HKLs at once.
+            selection_points = self._vtk["vtkPoints"]()
+            selection_points.SetDataTypeToDouble()
+            selection_vertices = self._vtk["vtkCellArray"]()
+            selected_indices = [
+                i for i, node in enumerate(snapshot.nodes) if node.hkl in selected_hkls
+            ]
+            for output_index, node_index in enumerate(selected_indices):
+                selection_points.InsertNextPoint(*map(float, node_positions[node_index]))
+                selection_vertices.InsertNextCell(1)
+                selection_vertices.InsertCellPoint(output_index)
+            selection_polydata = self._vtk["vtkPolyData"]()
+            selection_polydata.SetPoints(selection_points)
+            selection_polydata.SetVerts(selection_vertices)
+            selection_sphere = self._vtk["vtkSphereSource"]()
+            selection_sphere.SetRadius(1.0)
+            selection_sphere.SetThetaResolution(18)
+            selection_sphere.SetPhiResolution(14)
+            selection_mapper = self._vtk["vtkGlyph3DMapper"]()
+            selection_mapper.SetInputData(selection_polydata)
+            selection_mapper.SetSourceConnection(selection_sphere.GetOutputPort())
+            selection_mapper.SetScaleModeToNoDataScaling()
+            selection_mapper.SetScaleFactor(max(float(glyph_radius) * 2.40, radius_mm * 0.025))
             selection_actor = self._vtk["vtkActor"]()
             selection_actor.SetMapper(selection_mapper)
             selection_actor.SetPickable(0)
@@ -1965,13 +1985,18 @@ class InstrumentKinematicsVTKScene:
             selection_actor.GetProperty().SetOpacity(1.0)
             selection_actor.GetProperty().SetAmbient(1.0)
             selection_actor.GetProperty().SetDiffuse(0.0)
-            selection_actor.SetVisibility(1 if selected_index is not None else 0)
+            selection_actor.SetVisibility(1 if selected_indices else 0)
             actors.append(selection_actor)
-            result["selection_source"] = selection_source
+            result["selection_source"] = selection_polydata
             result["selection_actor"] = selection_actor
 
+            selected_index = (
+                next((i for i, node in enumerate(snapshot.nodes) if node.hkl == selected_hkl), None)
+                if selected_hkl is not None else None
+            )
             # Persistent in-scene label: selection must remain apparent after
-            # the transient hover tooltip disappears.
+            # the transient hover tooltip disappears.  It follows the active (last
+            # added) HKL while all Ctrl-selected nodes retain their halos.
             selection_label = self._vtk["vtkBillboardTextActor3D"]()
             selection_label.SetInput("")
             selection_label.SetPickable(0)
@@ -1983,7 +2008,8 @@ class InstrumentKinematicsVTKScene:
             label_prop.SetColor(*_rgb(options["selected_node_color"]))
             if selected_index is not None:
                 h, kk, l = selected_hkl
-                selection_label.SetInput(f"◎  ({h} {kk} {l})")
+                suffix = f"  +{len(selected_hkls)-1}" if len(selected_hkls) > 1 else ""
+                selection_label.SetInput(f"◎  ({h} {kk} {l}){suffix}")
                 label_position = np.asarray(node_positions[selected_index], dtype=np.float64)
                 radial = label_position - origin
                 radial_norm = float(np.linalg.norm(radial))
@@ -2120,101 +2146,161 @@ class InstrumentKinematicsVTKScene:
                 return True
         return False
 
-    def _nearest_reciprocal_node_in_display(
-        self, x: float, y: float, *, hit_radius_px: float = 12.0,
-        include_occluded: bool = False,
-    ) -> int | None:
-        """Select a projected node centre; optionally include enabled ghost nodes."""
-        positions = getattr(self, "_reciprocal_node_positions_lab_mm", ())
-        if len(positions) == 0:
-            return None
-        renderer = self._renderer
-        width, height = self._render_window.GetSize()
-        camera = renderer.GetActiveCamera()
-        camera_position = np.asarray(camera.GetPosition(), dtype=np.float64)
-        view_direction = np.asarray(camera.GetFocalPoint(), dtype=np.float64) - camera_position
-        view_norm = float(np.linalg.norm(view_direction))
-        if view_norm <= 1.0e-12:
-            return None
-        view_direction /= view_norm
-        view_up = np.asarray(camera.GetViewUp(), dtype=np.float64)
-        right = np.cross(view_direction, view_up)
-        right_norm = float(np.linalg.norm(right))
-        if right_norm <= 1.0e-12:
-            return None
-        right /= right_norm
-        glyph_radius = max(float(getattr(self, "_reciprocal_node_glyph_radius_mm", 0.0)), 0.0)
-        candidates = []
-        for index, position in enumerate(positions):
-            p = tuple(float(v) for v in position)
-            renderer.SetWorldPoint(p[0], p[1], p[2], 1.0)
-            renderer.WorldToDisplay()
-            display = renderer.GetDisplayPoint()
-            px, py, pz = float(display[0]), float(display[1]), float(display[2])
-            if not (0.0 <= px < width and 0.0 <= py < height and 0.0 <= pz <= 1.0):
-                continue
-            dx, dy = px - float(x), py - float(y)
-            distance_sq = dx * dx + dy * dy
-            renderer.SetWorldPoint(*(np.asarray(p, dtype=np.float64) + right * glyph_radius), 1.0)
-            renderer.WorldToDisplay()
-            edge = renderer.GetDisplayPoint()
-            projected_radius = float(np.hypot(edge[0] - px, edge[1] - py))
-            tolerance_px = max(float(hit_radius_px), projected_radius * 2.2)
-            if distance_sq <= tolerance_px * tolerance_px:
-                occluded = self._node_is_occluded_by_hardware(p)
-                if occluded and not include_occluded:
-                    continue
-                # pz is the projected depth (near=0, far=1); when several
-                # reciprocal nodes overlap on screen, prefer the frontmost.
-                candidates.append((distance_sq, pz, index, p, occluded))
-        renderer.SetWorldPoint(*(0.0, 0.0, 0.0), 1.0)
-        renderer.WorldToDisplay()
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return candidates[0][2] if candidates else None
-
     def pick_reciprocal_node_at_display(
-        self, x: float, y: float, *, hit_radius_px: float = 12.0,
+        self, x: float, y: float, *, hit_radius_px: float = 16.0,
     ) -> int | None:
-        """Pick a visible node, or an explicitly enabled ghost node, using CPU projection.
+        """Pick a real reciprocal-node glyph using ROI Explorer's VTK pattern.
 
-        This avoids GPU hardware-selection extensions and tests occlusion only
-        against opaque machine surfaces, never against glyphs, lines or labels.
+        The vtkPointPicker is restricted to the reciprocal-node actor. Its point id
+        is therefore the source-polydata index and maps directly to ``snapshot.nodes``.
+        Opaque hardware occlusion is checked separately so ghost-node policy remains
+        explicit and consistent with the optional hidden-node display.
         """
-        if (self._finalized or not self._reciprocal_actors
-                or self._reciprocal_node_actor is None
-                or not self._reciprocal_node_actor.GetVisibility()):
+        actor = getattr(self, "_reciprocal_node_actor", None)
+        picker = getattr(self, "_reciprocal_node_point_picker", None)
+        if (self._finalized or not self._reciprocal_actors or actor is None
+                or picker is None or not actor.GetVisibility()):
             return None
         try:
             width, height = self._render_window.GetSize()
-            if not (0.0 <= float(x) < width and 0.0 <= float(y) < height):
+            width, height = int(width), int(height)
+            if width <= 0 or height <= 0 or not (0.0 <= float(x) < width and 0.0 <= float(y) < height):
                 return None
             detail_renderer = getattr(self, "_detail_renderer", None)
             if detail_renderer is not None and detail_renderer.GetDraw():
                 vx0, vy0, vx1, vy1 = detail_renderer.GetViewport()
-                inset = (vx0 * width <= float(x) < vx1 * width
-                         and vy0 * height <= float(y) < vy1 * height)
-                if inset:
+                if (vx0 * width <= float(x) < vx1 * width
+                        and vy0 * height <= float(y) < vy1 * height):
                     return None
+
+            # Match ROI Explorer's point-picker tolerance model: a marker-size
+            # target expressed as a fraction of the viewport, not a world-space
+            # radius.  This remains usable at different window sizes and zooms.
+            min_dimension = max(1, min(width, height))
+            marker_size_px = max(4.0, min(10.0, float(hit_radius_px) * 0.5))
+            tolerance = max(0.006, min(0.05, 1.8 * marker_size_px / min_dimension))
             options = normalize_reciprocal_space_options(getattr(
                 self, "_reciprocal_space_options", DEFAULT_RECIPROCAL_SPACE_OPTIONS,
             ))
-            return self._nearest_reciprocal_node_in_display(
-                float(x), float(y), hit_radius_px=hit_radius_px,
-                include_occluded=bool(options["show_occluded_nodes"]),
-            )
+            allow_occluded = bool(options["show_occluded_nodes"])
+            picker.SetTolerance(float(tolerance))
+            point_id = None
+            hit = picker.Pick(float(x), float(y), 0.0, self._renderer)
+            if hit:
+                picked_actor = picker.GetActor()
+                if self._same_vtk_prop(picked_actor, actor):
+                    candidate_id = int(picker.GetPointId())
+                    if 0 <= candidate_id < len(self._reciprocal_nodes):
+                        point_id = candidate_id
+
+            # A VTK hit can still refer to a node behind hardware.  Reject it
+            # here and let the bounded fallback consider another visible node
+            # with a nearby screen projection instead of returning a false miss.
+            if point_id is not None and not allow_occluded:
+                if self._node_is_occluded_by_hardware(
+                    self._reciprocal_node_positions_lab_mm[point_id]
+                ):
+                    point_id = None
+
+            # vtkPointPicker is the primary path, matching ROI Explorer.  Some
+            # VTK builds do not return source point ids for vtkGlyph3DMapper
+            # consistently (the rendered glyph is an instanced sphere, while
+            # the input is a vertex-only polydata).  In that case use a strictly
+            # bounded screen-space fallback over the same source points.  This
+            # fallback cannot select spheres, lines, hardware, or annotations.
+            if point_id is None:
+                point_id = self._pick_reciprocal_node_by_display_projection(
+                    float(x), float(y), radius_px=max(12.0, float(hit_radius_px)),
+                    allow_occluded=allow_occluded,
+                )
+            return point_id
+        except Exception:
+            # Picking is an optional UI affordance. A VTK backend exception must
+            # never prevent the trackball camera from processing the same event.
+            return None
+
+    def _pick_reciprocal_node_by_display_projection(
+        self, x: float, y: float, *, radius_px: float = 20.0,
+        allow_occluded: bool = False,
+    ) -> int | None:
+        """Bounded fallback hit-test for source-node centres in display pixels.
+
+        The VTK point picker remains authoritative whenever it reports a valid
+        source point id.  This fallback only handles glyph-mapper backends that
+        fail to expose instanced-glyph point ids; it searches the exact source
+        node catalogue, honours the active camera and never scans instrument
+        geometry or decorative props.  The nearest projected node wins; ties
+        are resolved in favour of the nearer camera-space point.
+        """
+        try:
+            width, height = (int(v) for v in self._render_window.GetSize())
+            if width <= 0 or height <= 0:
+                return None
+            radius2 = max(1.0, float(radius_px) ** 2)
+            candidates = []
+            for index, position in enumerate(self._reciprocal_node_positions_lab_mm):
+                self._renderer.SetWorldPoint(
+                    float(position[0]), float(position[1]), float(position[2]), 1.0,
+                )
+                self._renderer.WorldToDisplay()
+                display = self._renderer.GetDisplayPoint()
+                dx = float(display[0]) - float(x)
+                dy = float(display[1]) - float(y)
+                distance2 = dx * dx + dy * dy
+                if (distance2 <= radius2 and 0.0 <= float(display[2]) <= 1.0
+                        and 0.0 <= float(display[0]) < width
+                        and 0.0 <= float(display[1]) < height):
+                    if not allow_occluded and self._node_is_occluded_by_hardware(position):
+                        continue
+                    candidates.append((distance2, float(display[2]), index))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda row: (row[0], row[1]))
+            return int(candidates[0][2])
         except Exception:
             return None
 
-    def set_selected_reciprocal_node(self, node_index: int | None) -> dict | None:
-        """Highlight one HKL glyph and return its current motor guidance."""
+    @property
+    def selected_reciprocal_node_count(self) -> int:
+        """Number of currently selected HKL nodes (Ctrl+click multi-selection)."""
+        return len(getattr(self, "_selected_reciprocal_hkls", ()) or ())
+
+    def set_selected_reciprocal_node(
+        self, node_index: int | None, *, additive: bool = False,
+    ) -> dict | None:
+        """Select one HKL, or toggle it in a Ctrl+click multi-selection.
+
+        The last added node is the active reflection used for motor guidance;
+        all selected nodes receive the same persistent visual highlight.
+        Passing ``None`` clears the complete selection.
+        """
+        selected = list(getattr(self, "_selected_reciprocal_hkls", ()) or ())
+        active = getattr(self, "_selected_reciprocal_hkl", None)
+        if active is not None and active not in selected:
+            selected.append(active)
+
         if node_index is None:
-            self._selected_reciprocal_hkl = None
+            selected = []
+            active = None
         else:
             index = int(node_index)
-            self._selected_reciprocal_hkl = (
-                self._reciprocal_nodes[index].hkl
-                if 0 <= index < len(self._reciprocal_nodes) else None
-            )
+            if index < 0 or index >= len(self._reciprocal_nodes):
+                return None
+            hkl = tuple(self._reciprocal_nodes[index].hkl)
+            if additive:
+                if hkl in selected:
+                    selected.remove(hkl)
+                    active = selected[-1] if selected else None
+                else:
+                    selected.append(hkl)
+                    active = hkl
+            else:
+                selected = [hkl]
+                active = hkl
+
+        self._selected_reciprocal_hkls = tuple(selected)
+        self._selected_reciprocal_hkl = active
+        selected_set = set(selected)
         scalars = (
             self._reciprocal_polydata.GetPointData().GetScalars()
             if self._reciprocal_polydata is not None else None
@@ -2223,7 +2309,7 @@ class InstrumentKinematicsVTKScene:
         if scalars is not None:
             alpha = int(round(255.0 * float(options["node_opacity"])))
             for index, node in enumerate(self._reciprocal_nodes):
-                if node.hkl == self._selected_reciprocal_hkl:
+                if node.hkl in selected_set:
                     colour = options["selected_node_color"]
                 elif node.is_configured_reflection:
                     colour = options["configured_reflection_color"]
@@ -2235,34 +2321,39 @@ class InstrumentKinematicsVTKScene:
                 scalars.SetTuple4(index, *rgb, alpha)
             scalars.Modified()
             self._reciprocal_polydata.Modified()
-        if self._reciprocal_selection_source is not None:
-            if self._selected_reciprocal_hkl is None:
-                self._reciprocal_selection_source.SetCenter(0.0, 0.0, 0.0)
-                if self._reciprocal_selection_actor is not None:
-                    self._reciprocal_selection_actor.SetVisibility(0)
-            else:
-                try:
-                    index = next(i for i, node in enumerate(self._reciprocal_nodes)
-                                 if node.hkl == self._selected_reciprocal_hkl)
-                    self._reciprocal_selection_source.SetCenter(
-                        *map(float, self._reciprocal_node_positions_lab_mm[index])
-                    )
-                    self._reciprocal_selection_source.Modified()
-                    self._reciprocal_selection_actor.SetVisibility(1)
-                except (StopIteration, IndexError, AttributeError):
-                    self._reciprocal_selection_actor.SetVisibility(0)
+
+        selection_polydata = self._reciprocal_selection_source
+        selection_actor = self._reciprocal_selection_actor
+        if selection_polydata is not None:
+            points = selection_polydata.GetPoints()
+            vertices = selection_polydata.GetVerts()
+            points.Reset()
+            vertices.Reset()
+            output_index = 0
+            for index, node in enumerate(self._reciprocal_nodes):
+                if node.hkl not in selected_set:
+                    continue
+                points.InsertNextPoint(*map(float, self._reciprocal_node_positions_lab_mm[index]))
+                vertices.InsertNextCell(1)
+                vertices.InsertCellPoint(output_index)
+                output_index += 1
+            points.Modified()
+            vertices.Modified()
+            selection_polydata.Modified()
+            if selection_actor is not None:
+                selection_actor.SetVisibility(1 if output_index else 0)
+
         label_actor = getattr(self, "_reciprocal_selection_label_actor", None)
         if label_actor is not None:
-            if self._selected_reciprocal_hkl is None:
+            if active is None:
                 label_actor.SetVisibility(0)
             else:
                 try:
                     label_index = next(
-                        i for i, node in enumerate(self._reciprocal_nodes)
-                        if node.hkl == self._selected_reciprocal_hkl
+                        i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == active
                     )
-                    h, k, l = self._selected_reciprocal_hkl
-                    label_actor.SetInput(f"◎  ({h} {k} {l})")
+                    h, k, l = active
+                    label_actor.SetInput(f"◎  ({h} {k} {l})" + (f"  +{len(selected)-1}" if len(selected) > 1 else ""))
                     label_position = np.asarray(
                         self._reciprocal_node_positions_lab_mm[label_index], dtype=np.float64
                     )
@@ -2277,18 +2368,18 @@ class InstrumentKinematicsVTKScene:
                     label_actor.SetVisibility(1)
                 except (StopIteration, IndexError, AttributeError):
                     label_actor.SetVisibility(0)
+
         self._update_reciprocal_node_depth_cue(force=True)
         self._update_reciprocal_occlusion(force=True)
-        if self._selected_reciprocal_hkl is None:
+        if active is None:
             return None
         try:
-            selected_index = next(
-                i for i, node in enumerate(self._reciprocal_nodes)
-                if node.hkl == self._selected_reciprocal_hkl
+            active_index = next(
+                i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == active
             )
         except StopIteration:
             return None
-        return self.reciprocal_node_hover_info(selected_index)
+        return self.reciprocal_node_hover_info(active_index)
 
     def _on_reciprocal_camera_modified(self, _caller=None, _event=None) -> None:
         """Throttle the optional atmospheric depth cue during camera drags."""
@@ -2333,7 +2424,7 @@ class InstrumentKinematicsVTKScene:
             attenuation = 1.0 - 0.72 * strength * t
             colour = np.asarray(rgb, dtype=float) * attenuation + background * (1.0 - attenuation)
             alpha = int(round(alpha0 * (1.0 - 0.58 * strength * t)))
-            if self._reciprocal_nodes[index].hkl == self._selected_reciprocal_hkl:
+            if self._reciprocal_nodes[index].hkl in set(getattr(self, "_selected_reciprocal_hkls", ())):
                 colour = np.asarray(tuple(int(options["selected_node_color"][i:i + 2], 16)
                                           for i in (1, 3, 5)), dtype=float)
                 alpha = 255
@@ -2433,7 +2524,7 @@ class InstrumentKinematicsVTKScene:
                 attenuation = 1.0 - 0.72 * depth_strength * depth_t
                 rgb = ghost_rgb_base * attenuation + background_rgb * (1.0 - attenuation)
                 alpha = int(round(255.0 * (1.0 - 0.58 * depth_strength * depth_t)))
-                if self._reciprocal_nodes[node_index].hkl == self._selected_reciprocal_hkl:
+                if self._reciprocal_nodes[node_index].hkl in set(getattr(self, "_selected_reciprocal_hkls", ())):
                     selected_hex = options["selected_node_color"]
                     rgb = np.asarray(
                         tuple(int(selected_hex[i:i + 2], 16) for i in (1, 3, 5)),
@@ -2507,15 +2598,25 @@ class InstrumentKinematicsVTKScene:
         return info
 
     def selected_reciprocal_node_info(self) -> dict | None:
-        """Refresh selected-node guidance after the installation pose changes."""
-        hkl = self._selected_reciprocal_hkl
-        if hkl is None:
+        """Refresh active-node guidance after pose/range changes.
+
+        If a user reduces the HKL range, retain still-present Ctrl-selected nodes
+        and promote the last remaining one to active rather than leaving a stale
+        selection count or a motor action with no corresponding node.
+        """
+        available = {node.hkl for node in self._reciprocal_nodes}
+        selected = tuple(
+            hkl for hkl in getattr(self, "_selected_reciprocal_hkls", ())
+            if hkl in available
+        )
+        active = getattr(self, "_selected_reciprocal_hkl", None)
+        if active not in selected:
+            active = selected[-1] if selected else None
+        self._selected_reciprocal_hkls = selected
+        self._selected_reciprocal_hkl = active
+        if active is None:
             return None
-        try:
-            index = next(i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == hkl)
-        except StopIteration:
-            self._selected_reciprocal_hkl = None
-            return None
+        index = next(i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == active)
         return self.reciprocal_node_hover_info(index)
 
     def commit(self, prepared, *, preserve_camera: bool = True) -> None:
@@ -2637,6 +2738,9 @@ class InstrumentKinematicsVTKScene:
             )
             self._reciprocal_polydata = reciprocal.get("polydata")
             self._reciprocal_node_actor = reciprocal.get("node_actor")
+            self._reciprocal_node_point_picker.InitializePickList()
+            if self._reciprocal_node_actor is not None:
+                self._reciprocal_node_point_picker.AddPickList(self._reciprocal_node_actor)
             self._reciprocal_selection_source = reciprocal.get("selection_source")
             self._reciprocal_selection_actor = reciprocal.get("selection_actor")
             self._reciprocal_selection_label_actor = reciprocal.get("selection_label_actor")
@@ -2735,6 +2839,12 @@ class InstrumentKinematicsVTKScene:
                 self._reciprocal_ghost_actors,
                 self._reciprocal_node_base_rgb, self._reciprocal_node_glyph_radius_mm,
             ) = old_reciprocal_state
+            try:
+                self._reciprocal_node_point_picker.InitializePickList()
+                if self._reciprocal_node_actor is not None:
+                    self._reciprocal_node_point_picker.AddPickList(self._reciprocal_node_actor)
+            except Exception:
+                pass
             self._actors = old_actors
             self._detail_actors = old_detail_actors
             self._reciprocal_actors = old_reciprocal_actors
@@ -3027,6 +3137,10 @@ class InstrumentKinematicsVTKScene:
 
         main_renderer = self._renderer
         detail_renderer = self._detail_renderer
+        try:
+            self._reciprocal_node_point_picker.InitializePickList()
+        except Exception:
+            pass
         occluded_renderer = self._occluded_renderer
         try:
             if self._reciprocal_occlusion_observer_id is not None:
@@ -3101,6 +3215,7 @@ class InstrumentKinematicsVTKScene:
         self._detail_caption_actor = None
         self._reciprocal_caption_actor = None
         self._reciprocal_node_actor = None
+        self._reciprocal_node_point_picker = None
         self._reciprocal_polydata = None
         self._reciprocal_snapshot = None
         self._reciprocal_nodes = ()
