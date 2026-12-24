@@ -513,6 +513,9 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.workspace.beam_appearance_changed.connect(
             lambda _values: self._schedule_ui_preferences_save()
         )
+        self.workspace.reciprocal_space_options_changed.connect(
+            lambda _values: self._schedule_ui_preferences_save()
+        )
         self.main_splitter.addWidget(self.workspace)
         self.main_splitter.setCollapsible(0, True)
         self.main_splitter.setStretchFactor(0, 0)
@@ -2795,6 +2798,33 @@ class InstrumentKinematicsWindow(QMainWindow):
                     # Invalid visual preferences must not prevent the instrument
                     # workbench from opening with its validated defaults.
                     pass
+            reciprocal_options = preferences.get("reciprocal_space_options")
+            try:
+                reciprocal_options_version = int(
+                    preferences.get("reciprocal_space_options_version", 0) or 0
+                )
+            except (TypeError, ValueError, OverflowError):
+                reciprocal_options_version = 0
+            if reciprocal_options_version < 3:
+                # Previous reciprocal-space builds persisted an overly dense view
+                # (large hkl range, strong sphere mesh and optional ghost layer).
+                # Migrate once to a restrained profile while preserving the user's
+                # explicit choice to show/hide the reciprocal-space layer.
+                from roc_mcs.gui.instrument_kinematics.reciprocal_space_options import (
+                    DEFAULT_RECIPROCAL_SPACE_OPTIONS,
+                )
+                migrated_options = dict(DEFAULT_RECIPROCAL_SPACE_OPTIONS)
+                if isinstance(reciprocal_options, dict):
+                    migrated_options["visible"] = bool(reciprocal_options.get("visible", False))
+                reciprocal_options = migrated_options
+                preferences["reciprocal_space_options_version"] = 3
+                preferences["reciprocal_space_options"] = dict(migrated_options)
+            if isinstance(reciprocal_options, dict):
+                try:
+                    self.workspace.set_reciprocal_space_options(reciprocal_options)
+                except (TypeError, ValueError, RuntimeError):
+                    # A stale or invalid display preference is safely ignored.
+                    pass
         finally:
             self._restoring_ui_preferences = False
 
@@ -2834,6 +2864,10 @@ class InstrumentKinematicsWindow(QMainWindow):
             beam_appearance = self.workspace.beam_appearance
             if beam_appearance:
                 preferences["beam_appearance"] = beam_appearance
+            reciprocal_options = self.workspace.reciprocal_space_options
+            if reciprocal_options:
+                preferences["reciprocal_space_options"] = reciprocal_options
+                preferences["reciprocal_space_options_version"] = 3
             preferences["parameter_sections_expanded"] = {
                 key: section.isExpanded() for key, section in self._sections.items()
             }

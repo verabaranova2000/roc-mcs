@@ -709,6 +709,7 @@ class InstrumentWorkspaceWidget(QWidget):
     scan_capture_requested = pyqtSignal()
     restore_scan_requested = pyqtSignal(str)
     beam_appearance_changed = pyqtSignal(dict)
+    reciprocal_space_options_changed = pyqtSignal(dict)
     reciprocal_pose_apply_requested = pyqtSignal(dict)
     reciprocal_pose_restore_requested = pyqtSignal()
 
@@ -1270,13 +1271,13 @@ class InstrumentWorkspaceWidget(QWidget):
                         "LeftButtonPressEvent",
                         lambda caller, event, target_panel=panel:
                         self._on_reciprocal_node_click_press(target_panel),
-                        0.08,
+                        1.0,
                     )
                     panel.reciprocal_click_release_observer_id = scene.interactor.AddObserver(
                         "LeftButtonReleaseEvent",
                         lambda caller, event, target_panel=panel:
                         self._on_reciprocal_node_click_release(target_panel),
-                        0.08,
+                        1.0,
                     )
                     panel.destroyed.connect(
                         lambda _object=None, vtk_scene=scene: vtk_scene.finalize()
@@ -1377,6 +1378,37 @@ class InstrumentWorkspaceWidget(QWidget):
         self._geometry = geometry
 
     @property
+    def reciprocal_space_options(self) -> dict:
+        panel = self._view_panels.get("d")
+        tools = getattr(panel, "tools_widget", None) if panel is not None else None
+        return tools.reciprocal_space_options if tools is not None else {}
+
+    def set_reciprocal_space_options(self, values: dict | None) -> None:
+        """Restore validated reciprocal-view preferences without changing geometry."""
+        from roc_mcs.gui.instrument_kinematics.reciprocal_space_options import (
+            normalize_reciprocal_space_options,
+        )
+        normalized = normalize_reciprocal_space_options(values)
+        panel = self._view_panels.get("d")
+        if panel is None:
+            return
+        scene = getattr(panel, "scene", None)
+        tools = getattr(panel, "tools_widget", None)
+        previous = scene.reciprocal_space_options if scene is not None else None
+        try:
+            if scene is not None:
+                scene.set_reciprocal_space_options(normalized)
+            if tools is not None:
+                tools.set_reciprocal_space_options(normalized, emit=False)
+        except Exception:
+            if scene is not None and previous is not None:
+                try:
+                    scene.set_reciprocal_space_options(previous)
+                except Exception:
+                    pass
+            raise
+
+    @property
     def beam_appearance(self) -> dict:
         panel = self._view_panels.get("d")
         tools = getattr(panel, "tools_widget", None) if panel is not None else None
@@ -1433,6 +1465,7 @@ class InstrumentWorkspaceWidget(QWidget):
             except RuntimeError:
                 pass
             return
+        self.reciprocal_space_options_changed.emit(scene.reciprocal_space_options)
         panel = self._view_panels.get("d")
         if panel is not None:
             panel.reciprocal_hover_last_key = None
@@ -1466,6 +1499,10 @@ class InstrumentWorkspaceWidget(QWidget):
         selected_line = (
             '<div style="color:#D89A42; font-weight:600;">Выбранный конфигурацией рефлекс</div>'
             if selected else ""
+        )
+        occluded_line = (
+            '<div style="color:#C47A45; font-weight:600;">Узел скрыт непрозрачной деталью установки; показан призрачным маркером.</div>'
+            if info.get("is_occluded_by_hardware") else ""
         )
         parts = [
             '<div style="white-space:nowrap; padding:3px 5px;">',
@@ -1506,18 +1543,24 @@ class InstrumentWorkspaceWidget(QWidget):
         return ''.join(parts)
 
     def _on_reciprocal_node_click_press(self, panel) -> None:
-        """Record the press location so camera drags are never treated as star clicks."""
+        """Capture the node under the press before the camera style handles it."""
         scene = getattr(panel, "scene", None)
         if scene is None:
             return
         try:
             position = scene.interactor.GetEventPosition()
-            panel.reciprocal_click_press_position = (int(position[0]), int(position[1]))
+            x, y = int(position[0]), int(position[1])
+            panel.reciprocal_click_press_position = (x, y)
+            # Resolve the target at press time. The trackball style may update
+            # the camera during the release sequence, so re-picking only on
+            # release can lose the node even for a normal click.
+            panel.reciprocal_click_press_candidate = scene.pick_reciprocal_node_at_display(x, y, hit_radius_px=16.0)
         except Exception:
             panel.reciprocal_click_press_position = None
+            panel.reciprocal_click_press_candidate = None
 
     def _on_reciprocal_node_click_release(self, panel) -> None:
-        """Select an HKL only on a click-like gesture over a reciprocal glyph."""
+        """Select a node captured on press; camera drags never become selections."""
         if self._vtk_shutdown:
             return
         scene = getattr(panel, "scene", None)
@@ -1525,19 +1568,29 @@ class InstrumentWorkspaceWidget(QWidget):
         if scene is None or tools is None:
             return
         press = getattr(panel, "reciprocal_click_press_position", None)
+        candidate = getattr(panel, "reciprocal_click_press_candidate", None)
         panel.reciprocal_click_press_position = None
+        panel.reciprocal_click_press_candidate = None
         if press is None:
             return
         try:
             current = scene.interactor.GetEventPosition()
             dx = int(current[0]) - press[0]
             dy = int(current[1]) - press[1]
-            if dx * dx + dy * dy > 16:
+            if dx * dx + dy * dy > 100:
                 return  # A real camera drag, not a click.
-            node_index = scene.pick_reciprocal_node_at_display(
-                float(current[0]), float(current[1]),
-            )
-            info = scene.set_selected_reciprocal_node(node_index)
+            if candidate is None:
+                candidate = scene.pick_reciprocal_node_at_display(
+                    float(current[0]), float(current[1]), hit_radius_px=16.0,
+                )
+            # Do not erase a valid previous selection because the user clicked
+            # empty space or the specimen-detail inset. This is less surprising
+            # than silently clearing the selected reflection.
+            if candidate is None:
+                if scene.selected_reciprocal_node_info() is None:
+                    QToolTip.hideText()
+                return
+            info = scene.set_selected_reciprocal_node(candidate)
             tools.set_reciprocal_node_selection(info)
             if scene._render_window is not None:
                 scene._render_window.Render()
@@ -1547,18 +1600,13 @@ class InstrumentWorkspaceWidget(QWidget):
                     QCursor.pos(),
                     self._reciprocal_hover_html(info)
                     + '<div style="margin-top:4px;color:#D89A42;">'
-                    + 'Звезда выбрана. Откройте «Дополнительные объекты 3D-сцены» → '
-                    + '«Применить моторную позу выбранной звезды».</div>',
+                    + 'Рефлекс выбран. Рассчитанную позу можно применить к виртуальной геометрии '
+                    + 'через меню дополнительных объектов 3D-сцены.</div>',
                     panel.canvas,
                 )
-            else:
-                QToolTip.hideText()
         except Exception:
-            try:
-                tools.set_reciprocal_node_selection(None)
-                scene.set_selected_reciprocal_node(None)
-            except Exception:
-                pass
+            # Keep the last known selection rather than clearing it on a transient
+            # picker/graphics exception. The scene remains usable for navigation.
             QToolTip.hideText()
 
     def set_reciprocal_pose_preview_active(self, active: bool) -> None:
@@ -1569,7 +1617,7 @@ class InstrumentWorkspaceWidget(QWidget):
             tools.set_reciprocal_pose_preview_active(active)
 
     def _on_reciprocal_space_hover(self, panel) -> None:
-        """Throttled, non-blocking hover over reciprocal-lattice star glyphs."""
+        """Throttled, non-blocking hover over reciprocal-lattice nodes."""
         if self._vtk_shutdown:
             return
         scene = getattr(panel, "scene", None)

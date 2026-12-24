@@ -263,11 +263,11 @@ class InstrumentPlotToolsWidget(QWidget):
         reciprocal_settings_action.triggered.connect(self.open_reciprocal_space_dialog)
         menu.addAction(reciprocal_settings_action)
         menu.addSeparator()
-        apply_pose_action = QAction("Применить моторную позу выбранной звезды", menu)
+        apply_pose_action = QAction("Применить рассчитанную позу для выбранного hkl", menu)
         apply_pose_action.setObjectName("instrumentReciprocalApplyMotorPose")
         apply_pose_action.setEnabled(False)
         apply_pose_action.setToolTip(
-            "Сначала щёлкните по звезде в основной 3D-сцене. Затем примените "
+            "Сначала выберите узел обратной решётки в основной 3D-сцене. Затем примените "
             "рассчитанные ψ/ω только к виртуальной геометрии; моторы не управляются."
         )
         apply_pose_action.triggered.connect(self._apply_selected_reciprocal_pose)
@@ -303,20 +303,25 @@ class InstrumentPlotToolsWidget(QWidget):
         if self.reciprocal_pose_apply_action is not None:
             self.reciprocal_pose_apply_action.setEnabled(can_apply)
             if self._selected_reciprocal_node is None:
+                self.reciprocal_pose_apply_action.setText("Применить рассчитанную позу выбранного hkl")
                 self.reciprocal_pose_apply_action.setToolTip(
-                    "Щёлкните по звезде в основной 3D-сцене, чтобы выбрать рефлекс."
-                )
-            elif not can_apply:
-                self.reciprocal_pose_apply_action.setToolTip(
-                    "Для выбранного узла нет точного достижимого решения ψ/ω "
-                    "с совместимым путём через срез."
+                    "Щёлкните по маркеру узла обратной решётки в основной 3D-сцене, чтобы выбрать рефлекс."
                 )
             else:
                 h, k, l = self._selected_reciprocal_node.get("hkl", (0, 0, 0))
-                self.reciprocal_pose_apply_action.setToolTip(
-                    f"Применить рассчитанные ψ/ω для рефлекса ({h} {k} {l}) "
-                    "к виртуальной модели установки. Моторы не управляются."
+                self.reciprocal_pose_apply_action.setText(
+                    f"Применить ψ/ω для ({h} {k} {l})"
                 )
+                if not can_apply:
+                    self.reciprocal_pose_apply_action.setToolTip(
+                        "Для выбранного узла нет точного достижимого решения ψ/ω "
+                        "с совместимым путём через срез."
+                    )
+                else:
+                    self.reciprocal_pose_apply_action.setToolTip(
+                        f"Применить рассчитанные ψ/ω для рефлекса ({h} {k} {l}) "
+                        "к виртуальной модели установки. Моторы не управляются."
+                    )
 
     def set_reciprocal_pose_preview_active(self, active: bool) -> None:
         self._reciprocal_pose_preview_active = bool(active)
