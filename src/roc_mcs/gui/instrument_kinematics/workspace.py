@@ -981,7 +981,7 @@ class InstrumentWorkspaceWidget(QWidget):
                         self._roc_reciprocal_click_callback = None
 
                     def set_reciprocal_click_callback(self, callback):
-                        """Install the workspace-owned click handler after QVTK dispatch."""
+                        """Install the workspace-owned double-click selection handler."""
                         self._roc_reciprocal_click_callback = callback
 
                     def _setEventInformation(self, x, y, ctrl, shift, key, repeat=0, keysum=None):
@@ -1076,18 +1076,32 @@ class InstrumentWorkspaceWidget(QWidget):
                                 )
                         except Exception:
                             self._roc_drag_previous_vtk_position = None
-                        # Selection is dispatched from the real Qt mouse event,
-                        # after QVTK has copied its HiDPI-correct coordinates and
-                        # modifier state into vtkRenderWindowInteractor.  This
-                        # avoids depending on a later VTK release event, which is
-                        # not consistently delivered by all Qt/VTK combinations.
+
+                    def mouseDoubleClickEvent(self, event):
+                        """Select reciprocal nodes only on an explicit double-click.
+
+                        QVTKRenderWindowInteractor does not override Qt's
+                        mouseDoubleClickEvent. Its mousePressEvent does,
+                        however, recognize MouseButtonDblClick and forwards
+                        repeat=1 into vtkRenderWindowInteractor. Calling that
+                        base handler here preserves VTK's native camera/event
+                        state while making selection a deliberate gesture.
+                        Ordinary mousePressEvent remains camera-only.
+                        """
+                        if self._roc_finalized or self._roc_resources_finalized:
+                            event.accept()
+                            return
+                        self._roc_drag_previous_vtk_position = None
+                        super().mousePressEvent(event)
                         if event.button() == Qt.MouseButton.LeftButton:
                             callback = self._roc_reciprocal_click_callback
                             if callable(callback):
                                 try:
                                     callback(event)
                                 except Exception:
-                                    logger.exception("Ошибка обработки щелчка по узлу обратной решётки")
+                                    logger.exception(
+                                        "Ошибка обработки двойного щелчка по узлу обратной решётки"
+                                    )
 
                     def mouseMoveEvent(self, event):
                         if self._roc_finalized:
@@ -1561,11 +1575,11 @@ class InstrumentWorkspaceWidget(QWidget):
         return ''.join(parts)
 
     def _on_reciprocal_node_click(self, panel, *, control_pressed: bool = False) -> None:
-        """Select a reciprocal node directly from the QVTK widget's Qt click.
+        """Select a reciprocal node from an explicit QVTK left double-click.
 
-        QVTK first forwards the Qt event into vtkRenderWindowInteractor; this
-        callback then uses the resulting VTK display coordinates.  Selection
-        does not depend on LeftButtonReleaseEvent or interactor-style state.
+        QVTK first forwards the Qt double-click press into the VTK interactor;
+        this callback then uses the resulting HiDPI-correct display coordinates.
+        Ordinary single clicks remain reserved for camera interaction.
         """
         if self._vtk_shutdown:
             return
@@ -1586,7 +1600,7 @@ class InstrumentWorkspaceWidget(QWidget):
                 if scene.selected_reciprocal_node_info() is None:
                     QToolTip.showText(
                         QCursor.pos(),
-                        "Узел не обнаружен. Щёлкните ближе к центру маркера; "
+                        "Узел не обнаружен. Выполните двойной щелчок ближе к центру маркера; "
                         "для узлов за аппаратурой включите отображение скрытых узлов.",
                         panel.canvas,
                     )
