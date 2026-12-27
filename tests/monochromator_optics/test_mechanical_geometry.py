@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from roc_mcs.diffraction_geometry import silicon_monochromator
+from roc_mcs.monochromator_optics.mechanical_geometry import (
+    MechanicalReconstruction,
+    build_mechanical_assembly,
+    cylindrical_cup_mesh,
+)
+from roc_mcs.monochromator_optics.model import MonochromatorOpticsConfig, calculate_optics
+
+
+def _fake_xraylib_bragg_data(hkl, wavelengths, lattice_parameter, cell_source):
+    del lattice_parameter, cell_source
+    lattice_a = 5.431020511
+    d_spacing = lattice_a / math.sqrt(sum(index * index for index in hkl))
+    theta1, theta2 = (math.asin(float(wavelength) / (2.0 * d_spacing))
+                      for wavelength in wavelengths)
+    hc = 12.398419843320026
+    return d_spacing, theta1, theta2, *(hc / float(w) for w in wavelengths), lattice_a
+
+
+@pytest.fixture(autouse=True)
+def _stub_xraylib(monkeypatch):
+    monkeypatch.setattr(silicon_monochromator, "_xraylib_bragg_data", _fake_xraylib_bragg_data)
+
+
+def _parts_by_name(parts):
+    return {part.name: part for part in parts}
+
+
+def test_cup_is_hollow_open_and_has_a_real_side_port():
+    cup = cylindrical_cup_mesh(
+        51.5, 47.0, -35.75, 35.75, 4.0,
+        side_port_radius=12.0, side_port_angle_deg=0.0,
+        side_port_center_z=0.0,
+    )
+    assert cup.vertices[:, 0].max() == pytest.approx(51.5)
+    assert cup.vertices[:, 2].min() == pytest.approx(-35.75)
+    assert cup.vertices[:, 2].max() == pytest.approx(35.75)
+    # The open mouth has no top-centre vertex/face; only the annular rim exists.
+    top = cup.vertices[np.isclose(cup.vertices[:, 2], 35.75)]
+    assert np.min(np.hypot(top[:, 0], top[:, 1])) == pytest.approx(47.0)
+    # The cylindrical side-port patch is removed from the outer and inner skins.
+    tri = cup.triangles
+    centroids = cup.vertices[tri].mean(axis=1)
+    radial = np.hypot(centroids[:, 0], centroids[:, 1])
+    through_port_surface = (
+        (radial > 46.5) & (radial < 52.0)
+        & (centroids[:, 0] > 44.0)
+        & (np.abs(centroids[:, 1]) < 3.0)
+        & (np.abs(centroids[:, 2]) < 8.0)
+    )
+    assert not np.any(through_port_surface)
+    # The inner wall begins at the top face of the bottom plate (z=-31.75 mm);
+    # there must be no interior cylindrical skin below that datum.
+    inner_wall_below_floor = (
+        (radial > 46.5) & (radial < 47.5)
+        & (centroids[:, 2] < -31.75)
+        & (centroids[:, 2] > -35.75)
+    )
+    assert not np.any(inner_wall_below_floor)
+    assert np.isfinite(cup.vertices).all()
+    assert cup.triangles.min() >= 0
+    assert cup.triangles.max() < len(cup.vertices)
+
+
+def test_mechanical_assembly_matches_photo_led_topology():
+    cfg = MonochromatorOpticsConfig(finite_beam_enabled=False)
+    result = calculate_optics(cfg)
+    parts = _parts_by_name(build_mechanical_assembly(cfg, result.bragg_trace.crystal_vertices))
+
+    housing = parts["Корпус · открытая цилиндрическая камера"]
+    assert np.ptp(housing.vertices[:, 0]) == pytest.approx(103.0)
+    assert np.ptp(housing.vertices[:, 1]) == pytest.approx(103.0)
+    assert np.ptp(housing.vertices[:, 2]) == pytest.approx(71.5)
+    assert "толщины стенки/днища — оценочные" in housing.source_status
+
+    segment = parts["Сегментная камера · продолжение корпуса"]
+    radius = np.hypot(segment.vertices[:, 0], segment.vertices[:, 1])
+    assert radius.max() == pytest.approx(95.0)
+    assert segment.vertices[:, 2].min() > -35.75
+    assert segment.vertices[:, 2].max() == pytest.approx(35.75)
+    # The segment inner boundary is open: no inner-radius cylindrical wall.
+    assert "интерфейс открыт" in segment.source_status
+
+    duct = parts["Коллиматор · прямоугольный полый канал"]
+    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(24.0)
+    assert np.ptp(duct.vertices[:, 2]) == pytest.approx(63.0)
+    assert duct.opacity < 0.3
+    assert duct.color != housing.color
+    assert duct.vertices[:, 0].min() == pytest.approx(95.0)
+
+    holder = parts["Кристаллодержатель · боковая несущая плита"]
+    assert "62×53" in holder.source_status
+    assert "окно" not in holder.name
+    assert not any("обод" in name or "рамка" in name for name in parts)
+
+    base = parts["Основание · фланец Ø68*"]
+    assert np.ptp(base.vertices[:, 0]) == pytest.approx(68.0)
+    spindle = parts["Основание · установочный хвостовик"]
+    assert np.ptp(spindle.vertices[:, 2]) == pytest.approx(89.0)
+    for part in parts.values():
+        assert np.isfinite(part.vertices).all(), part.name
+        assert np.isfinite(part.triangles).all(), part.name
+        assert part.triangles.min() >= 0
+        assert part.triangles.max() < len(part.vertices)
+        triangles = part.vertices[part.triangles]
+        twice_areas = np.linalg.norm(
+            np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]),
+            axis=1,
+        )
+        assert np.all(twice_areas > 1.0e-10), part.name
+
+
+def test_reconstruction_rejects_nonphysical_sector_geometry():
+    with pytest.raises(ValueError):
+        MechanicalReconstruction(screen_wall_thickness_mm=200.0)
+
+
+def test_configurable_offsets_move_holder_frame_with_crystal():
+    base_cfg = MonochromatorOpticsConfig(finite_beam_enabled=False)
+    offset_cfg = MonochromatorOpticsConfig(finite_beam_enabled=False, crystal_offset_y_mm=4.0)
+    base_result = calculate_optics(base_cfg)
+    offset_result = calculate_optics(offset_cfg)
+    base_holder = _parts_by_name(build_mechanical_assembly(
+        base_cfg, base_result.bragg_trace.crystal_vertices
+    ))["Кристаллодержатель · боковая несущая плита"]
+    optical_shift = np.array((0.0, 4.0, 0.0))
+    offset_holder = _parts_by_name(build_mechanical_assembly(
+        offset_cfg, offset_result.bragg_trace.crystal_vertices + optical_shift
+    ))["Кристаллодержатель · боковая несущая плита"]
+    assert offset_holder.vertices[:, 1].min() == pytest.approx(base_holder.vertices[:, 1].min()+4.0)
+    assert offset_holder.vertices[:, 1].max() == pytest.approx(base_holder.vertices[:, 1].max()+4.0)

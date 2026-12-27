@@ -35,7 +35,10 @@ def test_vtk_scene_builds_assembly_and_ray_actors():
     scene.set_isometric_view = lambda: None
     try:
         scene.set_result(calculate_optics(MonochromatorOpticsConfig()))
-        assert scene.renderer.GetActors().GetNumberOfItems() >= 10
+        assert scene.renderer.GetActors().GetNumberOfItems() >= 15
+        bounds = scene.renderer.ComputeVisiblePropBounds()
+        assert bounds[1] >= 270.0  # rectangular collimator outlet is present
+        assert bounds[4] <= -135.0  # 89 mm support spindle is present below the flange
     finally:
         scene.close()
         vtk_window.Finalize()

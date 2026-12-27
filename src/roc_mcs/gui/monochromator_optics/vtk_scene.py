@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from roc_mcs.monochromator_optics.model import MonochromatorOpticsResult, OpticalRay
+from roc_mcs.monochromator_optics.mechanical_geometry import build_mechanical_assembly
 
 
 class MonochromatorVTKScene:
@@ -85,6 +86,92 @@ class MonochromatorVTKScene:
             actor.GetProperty().SetLineWidth(1.0)
         self._add_actor(actor)
         return actor
+
+
+    def _mesh_actor(self, part):
+        """Convert one validated pure-mechanics mesh into a lit VTK actor."""
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper, vtkActor
+
+        points = vtkPoints()
+        for point in part.vertices:
+            points.InsertNextPoint(*map(float, point))
+        cells = vtkCellArray()
+        for triangle in part.triangles:
+            cells.InsertNextCell(3)
+            for index in triangle:
+                cells.InsertCellPoint(int(index))
+        poly = vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetPolys(cells)
+        normals = vtkPolyDataNormals()
+        normals.SetInputData(poly)
+        normals.ConsistencyOn()
+        normals.AutoOrientNormalsOn()
+        normals.SplittingOff()
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputConnection(normals.GetOutputPort())
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        self._property(actor, part.color, part.opacity,
+                       ambient=0.28 if part.metallic else 0.22,
+                       diffuse=0.72 if part.metallic else 0.78)
+        prop = actor.GetProperty()
+        prop.SetSpecular(0.42 if part.metallic else 0.24)
+        prop.SetSpecularPower(34.0 if part.metallic else 24.0)
+        prop.SetEdgeVisibility(False)
+        self._add_actor(actor)
+        return actor
+
+    def _draw_degree_scale(self, radius: float, z: float) -> None:
+        """Draw circumferential graduations on the vertical outer scale band."""
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper, vtkActor
+
+        points = vtkPoints()
+        lines = vtkCellArray()
+        scale_base_z = float(z) - 6.0
+        for degree in range(360):
+            theta = math.radians(float(degree))
+            major = degree % 10 == 0
+            medium = degree % 5 == 0
+            tick_height = 3.4 if major else 2.2 if medium else 1.1
+            x, y = float(radius) * math.cos(theta), float(radius) * math.sin(theta)
+            first = points.InsertNextPoint(x, y, scale_base_z)
+            second = points.InsertNextPoint(x, y, scale_base_z + tick_height)
+            lines.InsertNextCell(2)
+            lines.InsertCellPoint(first)
+            lines.InsertCellPoint(second)
+
+        # A continuous datum line makes the graduation legible in oblique view.
+        baseline_ids = []
+        baseline_radius = float(radius) + 0.25
+        for degree in range(361):
+            theta = math.radians(float(degree))
+            baseline_ids.append(points.InsertNextPoint(
+                baseline_radius * math.cos(theta),
+                baseline_radius * math.sin(theta),
+                scale_base_z,
+            ))
+        lines.InsertNextCell(len(baseline_ids))
+        for point_id in baseline_ids:
+            lines.InsertCellPoint(point_id)
+
+        poly = vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetLines(lines)
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        prop = actor.GetProperty()
+        prop.SetColor(0.30, 0.20, 0.10)
+        prop.SetLineWidth(1.0)
+        prop.SetOpacity(0.88)
+        self._add_actor(actor)
 
     def _line(self, start, end, color, width=2.0, opacity=1.0):
         from vtkmodules.vtkFiltersSources import vtkLineSource
@@ -248,47 +335,31 @@ class MonochromatorVTKScene:
         housing_r = cfg.housing_outer_diameter_mm / 2.0
         tube_start = cfg.collimator_start_x_mm
         tube_end = tube_start + cfg.collimator_length_mm
-        tube_length = tube_end - tube_start
         tube_r = cfg.collimator_outer_diameter_mm / 2.0
-        tube_center = (tube_start + tube_end) / 2.0
         optical_shift = np.array((cfg.crystal_offset_x_mm,
                                   cfg.crystal_offset_y_mm,
                                   cfg.crystal_offset_z_mm), dtype=float)
 
-        # Mechanical body envelope (semitransparent to reveal the idealized interior).
-        self._cylinder(housing_r, cfg.housing_height_mm, (0.0, 0.0, 0.0),
-                       "z", (0.55, 0.66, 0.75), 0.18)
-        # The broad cover datum is shown as a thin ring/collar around the upper rim.
-        self._cylinder(housing_r * 0.98, 1.8, (0.0, 0.0, cfg.housing_height_mm / 2.0 - 1.0),
-                       "z", (0.36, 0.46, 0.55), 0.32)
-        # Collimator shell and nominal clear bore are coaxial along +X (left on drawing).
-        self._cylinder(tube_r, tube_length,
-                       (tube_center, 0.0, 0.0), "x", (0.36, 0.49, 0.58), 0.38)
-        self._cylinder(cfg.collimator_bore_diameter_mm / 2.0, tube_length + 0.15,
-                       (tube_center, 0.0, 0.0), "x", (0.06, 0.09, 0.12), 0.34)
-
-        # Assumed slit plane: dimension and placement are configurable because
-        # the provided assembly drawing does not dimension the screen opening.
-        # Mechanical aperture is fixed to the housing datum; only the optical
-        # source/crystal coordinates receive the adjustable optical offset.
-        x_slit = cfg.slit_position_x_mm
-        cy = cfg.slit_center_y_mm
-        cz = cfg.slit_center_z_mm
-        half_y = cfg.slit_opening_y_mm / 2.0
-        half_z = cfg.slit_opening_z_mm / 2.0
-        frame_y = max(1.3, half_y * 0.18)
-        frame_z = max(1.3, half_z * 0.18)
-        # 4 tiny rods make the rectangular opening visible; width/height remain true.
-        self._line((x_slit, cy-half_y-frame_y, cz-half_z-frame_z),
-                   (x_slit, cy+half_y+frame_y, cz-half_z-frame_z), (0.20, 0.20, 0.20), 2.0)
-        self._line((x_slit, cy-half_y-frame_y, cz+half_z+frame_z),
-                   (x_slit, cy+half_y+frame_y, cz+half_z+frame_z), (0.20, 0.20, 0.20), 2.0)
-        self._line((x_slit, cy-half_y-frame_y, cz-half_z-frame_z),
-                   (x_slit, cy-half_y-frame_y, cz+half_z+frame_z), (0.20, 0.20, 0.20), 2.0)
-        self._line((x_slit, cy+half_y+frame_y, cz-half_z-frame_z),
-                   (x_slit, cy+half_y+frame_y, cz+half_z+frame_z), (0.20, 0.20, 0.20), 2.0)
-
+        # All mechanical shapes are generated in a pure NumPy module; the VTK
+        # scene is only a rendering adapter.  The cup is hollow and open at the
+        # top, the side screen is a separate open sector, and the collimator is
+        # a true annular tube with an unobstructed bore.
         crystal_vertices = np.asarray(result.bragg_trace.crystal_vertices, dtype=float) + optical_shift
+        mechanical_parts = build_mechanical_assembly(cfg, crystal_vertices)
+        for part in mechanical_parts:
+            self._mesh_actor(part)
+
+        z_top = cfg.housing_height_mm / 2.0
+        self._draw_degree_scale(housing_r + 0.2, z_top + 0.25)
+        # Equally spaced fasteners around the upper rim; the count is visible in
+        # the assembly view, while their exact fastener specification is not.
+        for degree in range(0, 360, 45):
+            theta = math.radians(float(degree))
+            self._cylinder(1.25, 1.2,
+                           ((housing_r - 2.4) * math.cos(theta),
+                            (housing_r - 2.4) * math.sin(theta), z_top + 0.15),
+                           "z", (0.32, 0.25, 0.16), 0.95)
+
         crystal_center = np.mean(crystal_vertices, axis=0)
         self._crystal(crystal_vertices)
         self._sphere(result.bragg_trace.source_point + optical_shift, 2.0, (0.22, 0.28, 0.34), 1.0)
@@ -298,29 +369,25 @@ class MonochromatorVTKScene:
             for bundle in result.finite_beam.bundles:
                 self._draw_finite_bundle(bundle, result)
 
-        # Datums and annotation remain distinct from measured drawing dimensions.
-        self._line((0, -housing_r-12, 0), (0, housing_r+12, 0), (0.38, 0.38, 0.38), 0.7, 0.35)
-        # The 62 mm cover dimension is kept as a construction/reference outline,
-        # not presented as a fully reconstructed solid part.
-        cover_half = cfg.housing_cover_width_mm / 2.0
-        cover_z = cfg.housing_height_mm / 2.0 + 0.8
-        cover_corners = ((-cover_half, -cover_half, cover_z), (cover_half, -cover_half, cover_z),
-                         (cover_half, cover_half, cover_z), (-cover_half, cover_half, cover_z))
-        for index in range(4):
-            self._line(cover_corners[index], cover_corners[(index + 1) % 4],
-                       (0.35, 0.44, 0.53), 1.0, 0.8)
-        self._text((0.0, -housing_r-18.0, cfg.housing_height_mm/2.0 + 8.0),
-                   "Корпус · габарит Ø103*", (0.18, 0.24, 0.30))
-        self._text((-cover_half, -cover_half-4.0, cover_z+2.0),
-                   "Контур крышки 62 мм", (0.18, 0.24, 0.30))
-        self._text((tube_end + 6.0, -tube_r - 5.0, 0.0), "Выход +X ←", (0.05, 0.20, 0.30))
-        self._text((x_slit, cy + 2.0, cz + 5.0), "Условная щель", (0.35, 0.25, 0.05))
+        # Concise annotations distinguish the drawing-derived assembly from
+        # uncertain dimensions without crowding the open-top view.
+        self._text((0.0, -housing_r-13.0, z_top+7.0),
+                   "Открытый корпус · Ø103* · без крышки", (0.35, 0.22, 0.08))
+        self._text((housing_r+22.0, -30.0, 25.0),
+                   "Экран · сектор ±45° · R=95*", (0.35, 0.22, 0.08))
+        self._text((tube_end+8.0, -tube_r-6.0, 0.0),
+                   "Коллиматор · Ø24 / Ø18", (0.20, 0.16, 0.10))
+        self._text((crystal_center[0]-28.0,
+                    crystal_center[1]+18.0,
+                    crystal_center[2]+30.0),
+                   "Кристаллодержатель · сборочный envelope 62×53", (0.20, 0.24, 0.28))
+        self._text((cfg.slit_position_x_mm+2.0,
+                    cfg.slit_center_y_mm+5.0,
+                    cfg.slit_center_z_mm+7.0),
+                   "Щель · положение/проём пока гипотеза", (0.28, 0.22, 0.12))
         if result.finite_beam is not None:
-            self._text((tube_start + 6.0, tube_r + 7.0, 0.0),
+            self._text((tube_start+8.0, tube_r+8.0, 2.0),
                        "Darwin-weighted finite-focus bundle", (0.18, 0.24, 0.30))
-        self._text((crystal_center[0] - 18.0,
-                    crystal_center[1] - 14.0,
-                    crystal_center[2] + 10.0), "Si crystal", (0.25, 0.16, 0.07))
 
         self.renderer.SetUseDepthPeeling(True)
         self.renderer.SetMaximumNumberOfPeels(80)
@@ -356,20 +423,22 @@ class MonochromatorVTKScene:
         if self._closed:
             return
         camera = self.renderer.GetActiveCamera()
-        camera.SetFocalPoint(30.0, 0.0, 0.0)
+        # Centre the full assembly (including the projecting collimator and the
+        # lower mounting spindle), not only the optical reflection point.
+        focal = np.asarray((155.0, 0.0, -38.0), dtype=float)
+        camera.SetFocalPoint(*map(float, focal))
         # View direction is chosen so +X appears to the left on screen, matching
-        # the supplied drawing's stated output direction.
-        direction = np.asarray((0.0, -1.0, -0.24), dtype=float)
+        # the supplied drawing's output direction and keeping the bore visible.
+        direction = np.asarray((0.0, -1.0, -0.20), dtype=float)
         direction /= np.linalg.norm(direction)
-        distance = 320.0
-        focal = np.asarray((30.0, 0.0, 0.0), dtype=float)
+        distance = 520.0
         camera.SetPosition(*(focal - distance * direction))
         right = np.asarray((-1.0, 0.0, 0.0), dtype=float)
         up = np.cross(right, direction)
         up /= np.linalg.norm(up)
         camera.SetViewUp(*map(float, up))
         camera.ParallelProjectionOn()
-        camera.SetParallelScale(105.0)
+        camera.SetParallelScale(150.0)
         camera.OrthogonalizeViewUp()
         self.renderer.ResetCameraClippingRange()
         self.render_window.Render()
@@ -387,7 +456,7 @@ class MonochromatorVTKScene:
         camera.SetPosition(*(focal + vector * 280.0))
         camera.SetViewUp(0.0, 0.0, 1.0) if axis != "z" else camera.SetViewUp(0.0, 1.0, 0.0)
         camera.ParallelProjectionOn()
-        camera.SetParallelScale(100.0)
+        camera.SetParallelScale(150.0)
         camera.OrthogonalizeViewUp()
         self.renderer.ResetCameraClippingRange()
         self.render_window.Render()
