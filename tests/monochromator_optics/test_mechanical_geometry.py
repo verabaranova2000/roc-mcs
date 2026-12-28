@@ -85,15 +85,28 @@ def test_mechanical_assembly_matches_photo_led_topology():
     assert radius.max() == pytest.approx(95.0)
     assert segment.vertices[:, 2].min() > -35.75
     assert segment.vertices[:, 2].max() == pytest.approx(35.75)
-    # The segment inner boundary is open: no inner-radius cylindrical wall.
+    # Внутренний интерфейс открыт, но обе радиальные боковые стенки доходят до него.
     assert "интерфейс открыт" in segment.source_status
+    inner_radius = 51.5 - 0.8
+    near_inner = np.isclose(radius, inner_radius, atol=1e-8)
+    assert np.count_nonzero(near_inner) >= 8
+    side_angles = np.arctan2(segment.vertices[:, 1], segment.vertices[:, 0])
+    radial_sides = (np.isclose(np.abs(side_angles), np.deg2rad(45.0), atol=0.04)
+                    & (radius >= inner_radius-1e-6) & (radius <= 95.0+1e-6))
+    assert np.count_nonzero(radial_sides) >= 8
 
-    duct = parts["Коллиматор · прямоугольный полый канал"]
-    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(24.0)
+    duct = parts["Коллиматор · прямоугольный корпус с круглым каналом"]
+    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(27.0)
     assert np.ptp(duct.vertices[:, 2]) == pytest.approx(63.0)
     assert duct.opacity < 0.3
     assert duct.color != housing.color
-    assert duct.vertices[:, 0].min() == pytest.approx(95.0)
+    assert duct.vertices[:, 0].min() == pytest.approx(96.0)
+    radial = np.hypot(duct.vertices[:, 1], duct.vertices[:, 2])
+    assert np.any(np.isclose(radial, 12.0))
+    assert np.any(np.isclose(radial, 9.0))
+    partition = parts["Перегородка коллиматора · проём 10×27"]
+    assert np.ptp(partition.vertices[:, 1]) == pytest.approx(27.0)
+    assert np.ptp(partition.vertices[:, 2]) == pytest.approx(63.0)
 
     holder = parts["Кристаллодержатель · боковая несущая плита"]
     assert "62×53" in holder.source_status
@@ -136,3 +149,14 @@ def test_configurable_offsets_move_holder_frame_with_crystal():
     ))["Кристаллодержатель · боковая несущая плита"]
     assert offset_holder.vertices[:, 1].min() == pytest.approx(base_holder.vertices[:, 1].min()+4.0)
     assert offset_holder.vertices[:, 1].max() == pytest.approx(base_holder.vertices[:, 1].max()+4.0)
+
+
+def test_collimator_profile_is_parameter_driven_and_validated():
+    cfg = MonochromatorOpticsConfig(finite_beam_enabled=False)
+    result = calculate_optics(cfg)
+    spec = MechanicalReconstruction(collimator_outer_width_mm=30.0)
+    duct = _parts_by_name(build_mechanical_assembly(cfg, result.bragg_trace.crystal_vertices, spec))[
+        "Коллиматор · прямоугольный корпус с круглым каналом"]
+    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(30.0)
+    with pytest.raises(ValueError):
+        MechanicalReconstruction(collimator_outer_width_mm=3.0, collimator_wall_thickness_mm=2.0)

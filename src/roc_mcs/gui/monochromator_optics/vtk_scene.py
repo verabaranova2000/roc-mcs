@@ -8,7 +8,7 @@ import math
 import numpy as np
 
 from roc_mcs.monochromator_optics.model import MonochromatorOpticsResult, OpticalRay
-from roc_mcs.monochromator_optics.mechanical_geometry import build_mechanical_assembly
+from roc_mcs.monochromator_optics.parametric_assembly import build_parametric_assembly
 
 
 class MonochromatorVTKScene:
@@ -27,6 +27,7 @@ class MonochromatorVTKScene:
         self.render_window.AddRenderer(self.renderer)
         self._actors: list[Any] = []
         self._result: MonochromatorOpticsResult | None = None
+        self._assembly = None
         from roc_mcs.gui.instrument_kinematics.beam_appearance_model import normalize_beam_appearance
         self._beam_appearance = normalize_beam_appearance({
             "kalpha1_color": "#D1495B", "kalpha2_color": "#277DA1",
@@ -340,25 +341,15 @@ class MonochromatorVTKScene:
                                   cfg.crystal_offset_y_mm,
                                   cfg.crystal_offset_z_mm), dtype=float)
 
-        # All mechanical shapes are generated in a pure NumPy module; the VTK
-        # scene is only a rendering adapter.  The cup is hollow and open at the
-        # top, the side screen is a separate open sector, and the collimator is
-        # a true annular tube with an unobstructed bore.
+        # Сборка и её параметры живут вне VTK; здесь только отображение компонентов.
         crystal_vertices = np.asarray(result.bragg_trace.crystal_vertices, dtype=float) + optical_shift
-        mechanical_parts = build_mechanical_assembly(cfg, crystal_vertices)
-        for part in mechanical_parts:
-            self._mesh_actor(part)
+        self._assembly = build_parametric_assembly(cfg, crystal_vertices)
+        for component in self._assembly.components:
+            self._mesh_actor(component.mesh)
 
         z_top = cfg.housing_height_mm / 2.0
-        self._draw_degree_scale(housing_r + 0.2, z_top + 0.25)
-        # Equally spaced fasteners around the upper rim; the count is visible in
-        # the assembly view, while their exact fastener specification is not.
-        for degree in range(0, 360, 45):
-            theta = math.radians(float(degree))
-            self._cylinder(1.25, 1.2,
-                           ((housing_r - 2.4) * math.cos(theta),
-                            (housing_r - 2.4) * math.sin(theta), z_top + 0.15),
-                           "z", (0.32, 0.25, 0.16), 0.95)
+        # Деления и крепёж не дорисовываются: они должны поступать из отдельных
+        # деталей сборки после восстановления их размеров по чертежам.
 
         crystal_center = np.mean(crystal_vertices, axis=0)
         self._crystal(crystal_vertices)
@@ -375,8 +366,8 @@ class MonochromatorVTKScene:
                    "Открытый корпус · Ø103* · без крышки", (0.35, 0.22, 0.08))
         self._text((housing_r+22.0, -30.0, 25.0),
                    "Экран · сектор ±45° · R=95*", (0.35, 0.22, 0.08))
-        self._text((tube_end+8.0, -tube_r-6.0, 0.0),
-                   "Коллиматор · Ø24 / Ø18", (0.20, 0.16, 0.10))
+        self._text((tube_end+8.0, -34.0, 0.0),
+                   "Коллиматор · 27×63 / Ø24→Ø18", (0.20, 0.22, 0.25))
         self._text((crystal_center[0]-28.0,
                     crystal_center[1]+18.0,
                     crystal_center[2]+30.0),
@@ -398,6 +389,13 @@ class MonochromatorVTKScene:
         else:
             self.render_window.Render()
 
+
+    def mechanical_diagnostics(self, *, exact_collision_check: bool = False) -> dict:
+        """Размерные цепи и диагностика; точную SAT-проверку можно включить отдельно."""
+        if self._assembly is None:
+            return {"dimensions": {}, "interferences": ()}
+        return {"dimensions": self._assembly.dimension_report(),
+                "interferences": self._assembly.collision_report(broad_phase_only=not exact_collision_check)}
 
     def set_beam_appearance(self, values: dict | None) -> None:
         """Apply the shared toolbar's wavelength-specific central-ray styles."""

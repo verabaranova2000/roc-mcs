@@ -85,6 +85,13 @@ class MechanicalReconstruction:
     support_spindle_length_mm: float = 89.0
     support_spindle_top_radius_mm: float = 15.0
     support_spindle_bottom_radius_mm: float = 8.0
+    collimator_outer_width_mm: float = 27.0
+    collimator_outer_height_mm: float = 63.0
+    collimator_wall_thickness_mm: float = 2.0
+    partition_thickness_mm: float = 2.0
+    partition_aperture_width_mm: float = 10.0
+    partition_aperture_height_mm: float = 27.0
+    collimator_counterbore_length_mm: float = 5.0
 
     def __post_init__(self) -> None:
         for name, value in self.__dict__.items():
@@ -94,6 +101,11 @@ class MechanicalReconstruction:
             raise ValueError("Толщина стенки сегментной камеры превышает её радиальную глубину")
         if self.housing_wall_thickness_mm >= 103.0 / 2.0:
             raise ValueError("Толщина стенки корпуса перекрывает его радиус")
+        if self.collimator_wall_thickness_mm*2.0 >= min(self.collimator_outer_width_mm, self.collimator_outer_height_mm):
+            raise ValueError("Толщина стенки коллиматора перекрывает его профиль")
+        if not (0 < self.partition_aperture_width_mm < self.collimator_outer_width_mm and
+                0 < self.partition_aperture_height_mm < self.collimator_outer_height_mm):
+            raise ValueError("Отверстие перегородки должно помещаться в её внешний контур")
 
 
 def _unit(vector: Iterable[float], name: str) -> np.ndarray:
@@ -483,9 +495,29 @@ def sector_screen_mesh(name: str, inner_radius: float, outer_radius: float,
         for iz in range(len(zvals)-1):
             faces.append((wall[0,ia,iz],wall[1,ia,iz],wall[1,ia,iz+1],wall[0,ia,iz+1]))
         faces.append((floor_top[0,ia],floor_top[-1,ia],floor_bot[-1,ia],floor_bot[0,ia]))
-    # Outer wall/floor and wall-top seam closures.
+    # Наружная дуга соединяется с днищем; верх остаётся открытым.
     for ia in range(angular_segments):
         faces.append((floor_top[-1,ia],floor_top[-1,ia+1],wall[0,ia,0],wall[0,ia+1,0]))
+
+    # Полноценные радиальные боковые стенки на обоих торцах сектора.
+    # У них есть внутренняя/наружная поверхности и замкнутые торцы по толщине.
+    angular_thickness = wall_thickness / max(inner_radius, 1.0)
+    z0 = z_bottom - wall_thickness
+    for boundary_angle in (-np.deg2rad(half_angle_deg), np.deg2rad(half_angle_deg)):
+        a0, a1 = boundary_angle-angular_thickness/2.0, boundary_angle+angular_thickness/2.0
+        side_points = []
+        for angle, radius, z in ((a0,inner_radius,z0),(a0,outer_radius,z0),
+                                 (a0,outer_radius,z_top),(a0,inner_radius,z_top),
+                                 (a1,inner_radius,z0),(a1,outer_radius,z0),
+                                 (a1,outer_radius,z_top),(a1,inner_radius,z_top)):
+            side_points.append((radius*np.cos(angle), radius*np.sin(angle), z))
+        offset = len(vertices); vertices.extend(side_points)
+        faces.extend(((offset,offset+1,offset+2,offset+3),
+                      (offset+4,offset+7,offset+6,offset+5),
+                      (offset,offset+4,offset+5,offset+1),
+                      (offset+3,offset+2,offset+6,offset+7),
+                      (offset,offset+3,offset+7,offset+4),
+                      (offset+1,offset+5,offset+6,offset+2)))
     return _mesh_part(name,vertices,faces,color,opacity,metallic=True,source_status=source_status)
 
 
@@ -514,11 +546,41 @@ def rectangular_hollow_tube_mesh(name: str, x0: float, x1: float,
         for i in range(4):
             j=(i+1)%4
             faces.append((base+i,base+j,inner+j,inner+i))
-    # Duplicate side panels at x1, connect end rings along the tube.
-    for i in range(4):
-        j=(i+1)%4
-        faces.append((4+i,4+j,12+j,12+i))
     return _mesh_part(name, vertices, faces, color, opacity, metallic=False, source_status=source_status)
+
+
+def rectangular_bore_duct_mesh(name: str, x0: float, x1: float, width_y: float, height_z: float,
+                               bore_radius: float, counterbore_radius: float, counterbore_length: float, *,
+                               color=(0.30, 0.33, 0.36), opacity=0.24,
+                               segments: int = 96, source_status="drawing + reconstruction") -> MeshPart:
+    """Прямоугольный наружный профиль с круглым осевым каналом и расточкой на входе."""
+    vals=(x0,x1,width_y,height_z,bore_radius,counterbore_radius,counterbore_length)
+    if not all(np.isfinite(float(v)) for v in vals) or x1<=x0 or min(width_y,height_z,bore_radius,counterbore_radius,counterbore_length)<=0:
+        raise ValueError("Некорректные размеры прямоугольного коллиматора")
+    if counterbore_length>=x1-x0 or bore_radius>=counterbore_radius or 2*counterbore_radius>=min(width_y,height_z):
+        raise ValueError("Расточка или канал не помещаются в профиль коллиматора")
+    vertices=[]; faces=[]
+    # Наружная прямоугольная оболочка без торцевых крышек.
+    corners=(( -width_y/2,-height_z/2),(width_y/2,-height_z/2),
+             (width_y/2,height_z/2),(-width_y/2,height_z/2))
+    for x in (x0,x1): vertices.extend((x,y,z) for y,z in corners)
+    for i in range(4):
+        j=(i+1)%4; faces.append((i,j,4+j,4+i))
+    # Круглый канал Ø18 и входная расточка Ø24 на длине 10 мм.
+    theta=np.linspace(0.0,2.0*np.pi,int(segments),endpoint=False)
+    ring_specs=((x0,counterbore_radius),(x0+counterbore_length,counterbore_radius),
+                (x0+counterbore_length,bore_radius),(x1,bore_radius))
+    ring_ids=[]
+    for x,radius in ring_specs:
+        ids=[]
+        for angle in theta:
+            ids.append(len(vertices)); vertices.append((x,radius*np.cos(angle),radius*np.sin(angle)))
+        ring_ids.append(ids)
+    for k in range(len(ring_ids)-1):
+        a,b=ring_ids[k],ring_ids[k+1]
+        for i in range(len(theta)):
+            j=(i+1)%len(theta); faces.append((a[i],b[i],b[j],a[j]))
+    return _mesh_part(name,vertices,faces,color,opacity,metallic=False,source_status=source_status)
 
 
 def _crystal_frame_axes(crystal_vertices: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -571,20 +633,32 @@ def build_mechanical_assembly(config, crystal_vertices: np.ndarray,
     parts.append(sector_screen_mesh(
         "Сегментная камера · продолжение корпуса", outer_r-0.8,
         spec.screen_outer_radius_mm, spec.screen_half_angle_deg,
-        z_bottom+spec.housing_floor_thickness_mm, z_top, spec.screen_wall_thickness_mm, aperture_width_mm=20.0, aperture_height_mm=59.0,
+        z_bottom+spec.housing_floor_thickness_mm, z_top, spec.screen_wall_thickness_mm,
+        aperture_width_mm=spec.partition_aperture_width_mm,
+        aperture_height_mm=spec.partition_aperture_height_mm,
         color=gold, opacity=0.34,
-        source_status="R95* и 45° — чертёж; интерфейс открыт; щель 20×59 — согласованная оценка по внутреннему сечению канала"))
+        source_status="R95* и ±45° — чертёж; интерфейс открыт; проём 10×27 восстановлен по финишному виду, толщина стенки оценочная"))
 
-    # Rectangular, non-gold, translucent collimator duct.  63x24 is an
-    # interpretation of the assembly envelope; wall thickness remains an
-    # explicit estimate until the component drawing is supplied.
+    # Переходная перегородка — отдельная деталь с реальным сквозным окном.
     duct_start=float(spec.screen_outer_radius_mm)
+    parts.append(rectangular_frame_mesh(
+        "Перегородка коллиматора · проём 10×27", (duct_start, 0.0, 0.0),
+        (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0),
+        outer_width=spec.collimator_outer_width_mm, outer_height=spec.collimator_outer_height_mm,
+        inner_width=spec.partition_aperture_width_mm, inner_height=spec.partition_aperture_height_mm,
+        depth=spec.partition_thickness_mm, color=(0.48, 0.51, 0.54), opacity=0.52,
+        source_status="27×63 и отверстие 10×27 — финишный сборочный чертёж; толщина перегородки параметрическая, исходно 2 мм — оценка"))
+
+    # Прямоугольный внешний профиль коллиматора; материал независим от корпуса.
     duct_end=duct_start+float(config.collimator_length_mm)
-    parts.append(rectangular_hollow_tube_mesh(
-        "Коллиматор · прямоугольный полый канал", duct_start, duct_end,
-        width_y=24.0, height_z=63.0, wall=2.0,
-        color=(0.72,0.76,0.80), opacity=0.24,
-        source_status="прямоугольная форма подтверждена фотографией/сборочным видом; 63×24 и стенка 2 мм требуют деталировки"))
+    parts.append(rectangular_bore_duct_mesh(
+        "Коллиматор · прямоугольный корпус с круглым каналом", duct_start+1.0, duct_start+1.0+float(config.collimator_length_mm),
+        width_y=spec.collimator_outer_width_mm, height_z=spec.collimator_outer_height_mm,
+        bore_radius=float(config.collimator_bore_diameter_mm)/2.0,
+        counterbore_radius=float(config.collimator_outer_diameter_mm)/2.0,
+        counterbore_length=spec.collimator_counterbore_length_mm,
+        color=(0.30,0.33,0.36), opacity=0.24,
+        source_status="L=180 и Ø24/Ø18 — финишный чертёж; профиль 27×63 перенесён на длинный канал по интерпретации вида; длина ступени 5 мм и сопряжения — оценка"))
 
     # Crystal is mounted to one side face of a simple carrier plate.  There is
     # no aperture frame, no surrounding cage, and no invented bezel stack.
@@ -620,6 +694,7 @@ __all__ = [
     "cylindrical_cup_mesh",
     "rectangular_frame_mesh",
     "rectangular_hollow_tube_mesh",
+    "rectangular_bore_duct_mesh",
     "sector_screen_mesh",
     "solid_tapered_cylinder_mesh",
 ]

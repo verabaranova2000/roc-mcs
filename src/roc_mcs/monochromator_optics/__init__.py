@@ -22,6 +22,10 @@ from .detector import (
     load_pixet_ascii,
     project_finite_beam_to_detector,
 )
+from .parametric_assembly import (
+    AssemblyComponent, Dimension, DimensionChain, Joint, ParametricAssembly,
+    build_parametric_assembly,
+)
 from .model import (
     MonochromatorOpticsConfig,
     MonochromatorOpticsResult,
@@ -52,4 +56,6 @@ __all__ = [
     "line_separation_on_detector",
     "load_pixet_ascii",
     "project_finite_beam_to_detector",
+    "AssemblyComponent", "Dimension", "DimensionChain", "Joint", "ParametricAssembly",
+    "build_parametric_assembly",
 ]
