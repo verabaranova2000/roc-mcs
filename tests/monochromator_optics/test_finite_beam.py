@@ -80,7 +80,10 @@ def test_finite_bundle_resolves_default_slit_and_two_spectral_components_separat
     assert ka1.reflected_fraction_of_local_window > 0.0
     assert ka1.fraction_of_reflected_after_slit > 0.0
     assert ka2.reflected_fraction_of_local_window > 0.0
-    assert ka2.fraction_of_reflected_after_slit < ka1.fraction_of_reflected_after_slit
+    # The drawing-defined 10×27 mm port is intentionally much wider than the
+    # old hypothetical 0.5×0.5 mm stop; both reflected bundles now clear it.
+    assert ka1.fraction_of_reflected_after_slit == pytest.approx(1.0)
+    assert ka2.fraction_of_reflected_after_slit == pytest.approx(1.0)
     assert ka2.output_fraction_of_local_window <= ka2.reflected_fraction_of_local_window
 
 
@@ -89,7 +92,7 @@ def test_wider_slit_cannot_reduce_finite_bundle_transmission():
         slit_opening_y_mm=0.5, slit_opening_z_mm=0.5,
     ))
     wide = calculate_optics(MonochromatorOpticsConfig(
-        slit_opening_y_mm=20.0, slit_opening_z_mm=20.0,
+        slit_opening_y_mm=20.0, slit_opening_z_mm=27.0,
     ))
     for n, w in zip(narrow.finite_beam.bundles, wide.finite_beam.bundles):
         assert w.fraction_of_reflected_after_slit >= n.fraction_of_reflected_after_slit

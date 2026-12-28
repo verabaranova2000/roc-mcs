@@ -37,7 +37,12 @@ def test_vtk_scene_builds_assembly_and_ray_actors():
         scene.set_result(calculate_optics(MonochromatorOpticsConfig()))
         assert scene.renderer.GetActors().GetNumberOfItems() >= 15
         bounds = scene.renderer.ComputeVisiblePropBounds()
-        assert bounds[1] >= 270.0  # rectangular collimator outlet is present
+        assert bounds[1] >= 350.0  # distal end of the reconstructed 255 mm round tube
+        pipe = next(c.mesh for c in scene._assembly.components if c.name.startswith("Коллиматор · круглая труба"))
+        assert pipe.vertices[:, 0].min() == pytest.approx(96.0)
+        assert pipe.vertices[:, 0].max() == pytest.approx(351.0)
+        radii = (pipe.vertices[:, 1]**2 + pipe.vertices[:, 2]**2) ** 0.5
+        assert all(abs(float(r) - 12.0) < 1e-8 or abs(float(r) - 9.0) < 1e-8 for r in radii)
         assert bounds[4] <= -135.0  # 89 mm support spindle is present below the flange
     finally:
         scene.close()

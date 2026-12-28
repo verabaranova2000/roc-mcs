@@ -41,8 +41,11 @@ def test_nominal_config_is_valid_and_round_trips():
     restored = config_from_mapping(config_to_mapping(config))
     assert restored == config
     assert restored.hkl == "440"
-    assert restored.collimator_start_x_mm == pytest.approx(51.5)
-    assert restored.collimator_length_mm == pytest.approx(180.0)
+    assert restored.collimator_start_x_mm == pytest.approx(96.0)
+    assert restored.collimator_length_mm == pytest.approx(255.0)
+    assert restored.slit_position_x_mm == pytest.approx(95.0)
+    assert restored.slit_opening_y_mm == pytest.approx(10.0)
+    assert restored.slit_opening_z_mm == pytest.approx(27.0)
     assert restored.asymmetry_deg == pytest.approx(-20.713270835304993)
 
 
@@ -56,6 +59,8 @@ def test_config_rejects_invalid_dimensions_and_unknown_keys():
         MonochromatorOpticsConfig(collimator_length_mm=0.0)
     with pytest.raises(ValueError, match="положительным"):
         MonochromatorOpticsConfig(slit_position_x_mm=0.0)
+    with pytest.raises(ValueError, match="высота должна быть не меньше ширины"):
+        MonochromatorOpticsConfig(slit_opening_y_mm=20.0, slit_opening_z_mm=10.0)
     with pytest.raises(ValueError, match="Неизвестные параметры"):
         config_from_mapping({"hkl": "440", "typo_parameter": 1})
 
@@ -119,7 +124,7 @@ def test_cylindrical_clearance_checks_full_bore_segment():
     assert clearance == pytest.approx(9.0)
     tilted = _tube_clearance(np.zeros(3), np.array((1.0, 0.05, 0.0)), config)
     assert tilted < 0.0
-    moved_start = MonochromatorOpticsConfig(collimator_start_x_mm=70.0)
+    moved_start = MonochromatorOpticsConfig(collimator_start_x_mm=70.0, slit_position_x_mm=60.0)
     assert _tube_clearance(np.zeros(3), np.array((1.0, 0.05, 0.0)), moved_start) != pytest.approx(tilted)
 
 
@@ -143,7 +148,7 @@ def test_optical_x_offset_cannot_move_reflection_past_slit_or_tube_outlet():
         calculate_optics(MonochromatorOpticsConfig(crystal_offset_x_mm=100.0))
     with pytest.raises(ValueError, match="выходным торцом"):
         _tube_clearance(
-            np.array((240.0, 0.0, 0.0)), np.array((1.0, 0.0, 0.0)),
+            np.array((360.0, 0.0, 0.0)), np.array((1.0, 0.0, 0.0)),
             MonochromatorOpticsConfig(),
         )
 

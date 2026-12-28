@@ -54,10 +54,19 @@ def test_parametric_builder_exposes_drawing_dimensions_and_fixed_joints(monkeypa
     result = calculate_optics(cfg)
     assembly = build_parametric_assembly(cfg, result.bragg_trace.crystal_vertices)
     report = assembly.dimension_report()
-    assert report["Длина коллиматора"]["nominal_mm"] == pytest.approx(180.0)
-    assert report["Высота окна переходника"]["nominal_mm"] == pytest.approx(27.0)
+    assert report["Дальний торец круглой трубы от оси корпуса"]["nominal_mm"] == pytest.approx(351.0)
+    assert report["Дальний торец круглой трубы от оси корпуса"]["minimum_mm"] == pytest.approx(348.0)
+    assert report["Дальний торец круглой трубы от оси корпуса"]["maximum_mm"] == pytest.approx(354.0)
+    assert report["Высота окна переходного адаптера"]["nominal_mm"] == pytest.approx(27.0)
     assert len(assembly.joints) == len(assembly.components)-1
-    assert any(c.name.startswith("Перегородка") for c in assembly.components)
+    adapter = next(c for c in assembly.components if c.name.startswith("Переходный адаптер"))
+    tube = next(c for c in assembly.components if c.name.startswith("Коллиматор · круглая труба"))
+    assert adapter.dimensions["aperture_width"].status == "drawing"
+    assert adapter.dimensions["adapter_depth"].status == "assumption"
+    assert tube.dimensions["tube_length"].status == "derived"
+    assert tube.dimensions["tube_length"].tolerance_plus_mm == pytest.approx(3.0)
+    assert tube.dimensions["tube_outer_diameter"].nominal_mm == pytest.approx(24.0)
+    assert tube.dimensions["tube_bore_diameter"].nominal_mm == pytest.approx(18.0)
 
 
 def test_joint_motion_coordinates_are_applied_in_local_axis():

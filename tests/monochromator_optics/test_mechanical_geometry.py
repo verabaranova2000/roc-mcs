@@ -95,18 +95,22 @@ def test_mechanical_assembly_matches_photo_led_topology():
                     & (radius >= inner_radius-1e-6) & (radius <= 95.0+1e-6))
     assert np.count_nonzero(radial_sides) >= 8
 
-    duct = parts["Коллиматор · прямоугольный корпус с круглым каналом"]
-    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(27.0)
-    assert np.ptp(duct.vertices[:, 2]) == pytest.approx(63.0)
-    assert duct.opacity < 0.3
-    assert duct.color != housing.color
+    duct = parts["Коллиматор · круглая труба Ø24 / проход Ø18"]
     assert duct.vertices[:, 0].min() == pytest.approx(96.0)
+    assert duct.vertices[:, 0].max() == pytest.approx(351.0)
+    assert np.ptp(duct.vertices[:, 0]) == pytest.approx(255.0)
     radial = np.hypot(duct.vertices[:, 1], duct.vertices[:, 2])
-    assert np.any(np.isclose(radial, 12.0))
-    assert np.any(np.isclose(radial, 9.0))
-    partition = parts["Перегородка коллиматора · проём 10×27"]
-    assert np.ptp(partition.vertices[:, 1]) == pytest.approx(27.0)
-    assert np.ptp(partition.vertices[:, 2]) == pytest.approx(63.0)
+    assert np.all(np.isclose(radial, 12.0) | np.isclose(radial, 9.0))
+    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(24.0, abs=1e-8)
+    assert np.ptp(duct.vertices[:, 2]) == pytest.approx(24.0, abs=1e-8)
+    assert "масштабная реконструкция" in duct.source_status
+    adapter = parts["Переходный адаптер · габарит 27×63 / капсульное окно 10×27"]
+    assert np.ptp(adapter.vertices[:, 1]) == pytest.approx(27.0)
+    assert np.ptp(adapter.vertices[:, 2]) == pytest.approx(63.0)
+    # The inner front loop is a capsule, not a 10×27 rectangle.
+    capsule_front = adapter.vertices[256:512, :]
+    assert np.max(np.abs(capsule_front[:, 1])) == pytest.approx(5.0, abs=1e-8)
+    assert np.max(np.abs(capsule_front[:, 2])) == pytest.approx(13.5, abs=1e-8)
 
     holder = parts["Кристаллодержатель · боковая несущая плита"]
     assert "62×53" in holder.source_status
@@ -155,8 +159,8 @@ def test_collimator_profile_is_parameter_driven_and_validated():
     cfg = MonochromatorOpticsConfig(finite_beam_enabled=False)
     result = calculate_optics(cfg)
     spec = MechanicalReconstruction(collimator_outer_width_mm=30.0)
-    duct = _parts_by_name(build_mechanical_assembly(cfg, result.bragg_trace.crystal_vertices, spec))[
-        "Коллиматор · прямоугольный корпус с круглым каналом"]
-    assert np.ptp(duct.vertices[:, 1]) == pytest.approx(30.0)
+    adapter = _parts_by_name(build_mechanical_assembly(cfg, result.bragg_trace.crystal_vertices, spec))[
+        "Переходный адаптер · габарит 27×63 / капсульное окно 10×27"]
+    assert np.ptp(adapter.vertices[:, 1]) == pytest.approx(30.0)
     with pytest.raises(ValueError):
-        MechanicalReconstruction(collimator_outer_width_mm=3.0, collimator_wall_thickness_mm=2.0)
+        MechanicalReconstruction(collimator_outer_width_mm=3.0)

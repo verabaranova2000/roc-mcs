@@ -366,8 +366,10 @@ class MonochromatorVTKScene:
                    "Открытый корпус · Ø103* · без крышки", (0.35, 0.22, 0.08))
         self._text((housing_r+22.0, -30.0, 25.0),
                    "Экран · сектор ±45° · R=95*", (0.35, 0.22, 0.08))
-        self._text((tube_end+8.0, -34.0, 0.0),
-                   "Коллиматор · 27×63 / Ø24→Ø18", (0.20, 0.22, 0.25))
+        self._text((tube_end+8.0, -18.0, 0.0),
+                   "Круглая труба · Ø24 / проход Ø18 · L≈255", (0.20, 0.22, 0.25))
+        self._text((cfg.slit_position_x_mm+2.0, -18.0, 18.0),
+                   "Переходный адаптер · 27×63 / окно-капсула 10×27", (0.20, 0.22, 0.25))
         self._text((crystal_center[0]-28.0,
                     crystal_center[1]+18.0,
                     crystal_center[2]+30.0),
@@ -375,7 +377,7 @@ class MonochromatorVTKScene:
         self._text((cfg.slit_position_x_mm+2.0,
                     cfg.slit_center_y_mm+5.0,
                     cfg.slit_center_z_mm+7.0),
-                   "Щель · положение/проём пока гипотеза", (0.28, 0.22, 0.12))
+                   "Капсульное окно 10×27 · по чертежу", (0.28, 0.22, 0.12))
         if result.finite_beam is not None:
             self._text((tube_start+8.0, tube_r+8.0, 2.0),
                        "Darwin-weighted finite-focus bundle", (0.18, 0.24, 0.30))

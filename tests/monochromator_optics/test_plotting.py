@@ -54,11 +54,16 @@ def test_b_view_does_not_draw_tube_bore_before_tube_starts():
     figure.clear()
 
 
-def test_b_view_draws_tube_bore_when_slit_plane_is_inside_tube():
-    result = calculate_optics(MonochromatorOpticsConfig(slit_position_x_mm=60.0))
+def test_b_view_uses_capsule_port_before_round_tube():
+    from matplotlib.patches import FancyBboxPatch
+
+    result = calculate_optics(MonochromatorOpticsConfig())
     figure = make_panel_figure(result, "b")
-    labels = [patch.get_label() for patch in figure.axes[0].patches]
-    assert "Проход коллиматора Ø18" in labels
+    patches = figure.axes[0].patches
+    assert any(isinstance(patch, FancyBboxPatch) for patch in patches)
+    labels = [patch.get_label() for patch in patches]
+    assert "Капсульное окно 10×27 по чертежу" in labels
+    assert "Проход коллиматора Ø18" not in labels
     figure.clear()
 
 

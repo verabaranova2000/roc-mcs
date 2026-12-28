@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from matplotlib.figure import Figure
-from matplotlib.patches import Circle, Rectangle
+from matplotlib.patches import Circle, FancyBboxPatch, Rectangle
 
 from .model import MonochromatorOpticsResult, OpticalRay
 from .finite_beam import darwin_reflectivity
@@ -61,9 +61,12 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                                2.0 * housing_r, cfg.housing_height_mm,
                                facecolor="#b7c8d6", edgecolor="#526575", alpha=0.23,
                                linewidth=1.1, label="Корпус · габарит"))
+        ax.add_patch(Rectangle((slit_x - 1.0, -31.5), 2.0, 63.0,
+                               facecolor="#b0bec5", edgecolor="#455a64", alpha=0.45,
+                               linewidth=1.0, label="Переходный адаптер 27×63"))
         ax.add_patch(Rectangle((tube_start, -tube_r), outlet_x - tube_start, 2.0 * tube_r,
                                facecolor="#90a4ae", edgecolor="#455a64", alpha=0.35,
-                               linewidth=1.0, label="Трубка · наружный Ø"))
+                               linewidth=1.0, label="Круглая труба · наружный Ø24"))
         ax.add_patch(Rectangle((tube_start, -bore_r), outlet_x - tube_start, 2.0 * bore_r,
                                facecolor="#ffffff", edgecolor="#607d8b", alpha=0.65,
                                linewidth=0.8, linestyle="--", label="Проход Ø отверстия"))
@@ -98,22 +101,22 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
 
     elif panel_key == "b":
         # Cross-section normal to +X at the user-defined aperture plane.
-        _configure_axes(ax, title=f"B · СЕЧЕНИЕ ЩЕЛИ · Y–Z при X={slit_x:.2f} мм",
+        _configure_axes(ax, title=f"B · КАПСУЛЬНОЕ ОКНО · Y–Z при X={slit_x:.2f} мм",
                         xlabel="Y, мм", ylabel="Z, мм")
-        # The default slit datum (X=30 mm) lies before the output tube's
-        # independently configured start datum. Do not draw the
-        # tube bore in that plane: it would imply a physical channel where the
-        # assembly drawing provides no such section.
+        # The window is in the transition adapter at X≈95 mm. The round tube
+        # begins at X≈96 mm, so its Ø18 bore is not drawn in this section.
         if slit_x >= tube_start:
             ax.add_patch(Circle((0.0, 0.0), bore_r, facecolor="#dbe7ee", edgecolor="#455a64",
                                 alpha=0.38, linewidth=1.4, label="Проход коллиматора Ø18"))
         slit_cy = cfg.slit_center_y_mm
         slit_cz = cfg.slit_center_z_mm
-        ax.add_patch(Rectangle((slit_cy - cfg.slit_opening_y_mm / 2.0,
-                                slit_cz - cfg.slit_opening_z_mm / 2.0),
-                               cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
-                               facecolor="#f9c74f", edgecolor="#b7791f", alpha=0.8,
-                               linewidth=1.2, label="Условная щель (допущение)"))
+        ax.add_patch(FancyBboxPatch(
+            (slit_cy - cfg.slit_opening_y_mm / 2.0,
+             slit_cz - cfg.slit_opening_z_mm / 2.0),
+            cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
+            boxstyle=f"round,pad=0,rounding_size={cfg.slit_opening_y_mm / 2.0}",
+            facecolor="#f9c74f", edgecolor="#b7791f", alpha=0.8,
+            linewidth=1.2, label="Капсульное окно 10×27 по чертежу"))
         _draw_bundle_slit_footprint(result, ax, maximum=650)
         for ray in result.rays:
             style = RAY_STYLES[ray.name]
@@ -152,9 +155,12 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         ax.add_patch(Circle((0.0, 0.0), housing_r,
                             facecolor="#b7c8d6", edgecolor="#526575", alpha=0.18,
                             linewidth=1.0, label="Габарит корпуса Ø103*"))
+        ax.add_patch(Rectangle((slit_x - 1.0, -13.5), 2.0, 27.0,
+                               facecolor="#b0bec5", edgecolor="#455a64", alpha=0.45,
+                               linewidth=1.0, label="Адаптер 27×63"))
         ax.add_patch(Rectangle((tube_start, -tube_r), outlet_x - tube_start, 2.0 * tube_r,
                                facecolor="#90a4ae", edgecolor="#455a64", alpha=0.32,
-                               linewidth=1.0, label="Наружный Ø24"))
+                               linewidth=1.0, label="Наружный Ø24 круглой трубы"))
         ax.add_patch(Rectangle((tube_start, -bore_r), outlet_x - tube_start, 2.0 * bore_r,
                                facecolor="#ffffff", edgecolor="#607d8b", alpha=0.75,
                                linewidth=0.8, linestyle="--", label="Проход Ø18"))
@@ -380,6 +386,8 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
         _configure_axes(ax, title="A · СБОКУ · X–Z", xlabel="X, мм", ylabel="Z, мм")
         ax.add_patch(Rectangle((-housing_r, -cfg.housing_height_mm / 2), 2*housing_r,
                                cfg.housing_height_mm, alpha=0.2, color="#b7c8d6"))
+        ax.add_patch(Rectangle((slit_x-1.0, -31.5), 2.0, 63.0,
+                               alpha=0.45, color="#b0bec5"))
         ax.add_patch(Rectangle((tube_start, -tube_r), outlet-tube_start, 2*tube_r,
                                alpha=0.3, color="#90a4ae"))
         for ray in result.rays:
@@ -394,10 +402,12 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
         _configure_axes(ax, title=f"B · СЕЧЕНИЕ · X={slit_x:.2f} мм", xlabel="Y, мм", ylabel="Z, мм")
         if slit_x >= tube_start:
             ax.add_patch(Circle((0,0), bore_r, alpha=0.3, color="#90a4ae"))
-        ax.add_patch(Rectangle((cfg.slit_center_y_mm-cfg.slit_opening_y_mm/2,
-                                cfg.slit_center_z_mm-cfg.slit_opening_z_mm/2),
-                               cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
-                               alpha=0.65, color="#f9c74f"))
+        ax.add_patch(FancyBboxPatch(
+            (cfg.slit_center_y_mm-cfg.slit_opening_y_mm/2,
+             cfg.slit_center_z_mm-cfg.slit_opening_z_mm/2),
+            cfg.slit_opening_y_mm, cfg.slit_opening_z_mm,
+            boxstyle=f"round,pad=0,rounding_size={cfg.slit_opening_y_mm/2}",
+            alpha=0.65, color="#f9c74f"))
         _draw_bundle_slit_footprint(result, ax, maximum=800)
         for ray in result.rays:
             st = RAY_STYLES[ray.name]
@@ -423,6 +433,7 @@ def _draw_projection_on_axes(result: MonochromatorOpticsResult, panel_key: str, 
     else:
         _configure_axes(ax, title="C · СВЕРХУ · X–Y", xlabel="X, мм", ylabel="Y, мм")
         ax.add_patch(Circle((0.0, 0.0), housing_r, alpha=0.15, color="#b7c8d6"))
+        ax.add_patch(Rectangle((slit_x-1.0,-13.5),2.0,27.0,alpha=0.45,color="#b0bec5"))
         ax.add_patch(Rectangle((tube_start,-tube_r),outlet-tube_start,2*tube_r,alpha=0.3,color="#90a4ae"))
         for ray in result.rays:
             st = RAY_STYLES[ray.name]

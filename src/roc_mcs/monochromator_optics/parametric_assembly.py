@@ -291,19 +291,28 @@ def build_parametric_assembly(config, crystal_vertices: np.ndarray, reconstructi
     from .mechanical_geometry import MechanicalReconstruction
     spec = reconstruction or MechanicalReconstruction()
     parts = build_mechanical_assembly(config, crystal_vertices, spec)
+    tube_start_x = float(config.collimator_start_x_mm)
+    tube_length = float(config.collimator_length_mm)
+    tube_end_x = tube_start_x + tube_length
+    adapter_half_depth = float(spec.partition_thickness_mm) / 2.0
     dims = {
         "housing_diameter": Dimension("housing_diameter", 103.0, source="АБШВ.301111.002", status="drawing"),
         "housing_height": Dimension("housing_height", 71.5, source="АБШВ.301111.002", status="drawing"),
-        "sector_radius": Dimension("sector_radius", 95.0, source="АБШВ.301111.002, справочный размер", status="drawing"),
-        "collimator_length": Dimension("collimator_length", float(config.collimator_length_mm), source="финишный сборочный чертёж", status="drawing"),
-        "adapter_width": Dimension("adapter_width", spec.collimator_outer_width_mm, source="27 мм на переходном участке; перенос на длинный профиль — интерпретация", status="derived"),
-        "adapter_height": Dimension("adapter_height", spec.collimator_outer_height_mm, source="63 мм на переходном участке; перенос на длинный профиль — интерпретация", status="derived"),
-        "aperture_width": Dimension("aperture_width", spec.partition_aperture_width_mm, source="финишный сборочный чертёж", status="drawing"),
-        "aperture_height": Dimension("aperture_height", spec.partition_aperture_height_mm, source="финишный сборочный чертёж", status="drawing"),
-        "duct_wall": Dimension("duct_wall", spec.collimator_wall_thickness_mm, source="не проставлен; визуальная оценка", status="assumption"),
-        "bore_diameter": Dimension("bore_diameter", float(config.collimator_bore_diameter_mm), source="финишный сборочный чертёж", status="drawing"),
-        "counterbore_diameter": Dimension("counterbore_diameter", float(config.collimator_outer_diameter_mm), source="финишный сборочный чертёж", status="drawing"),
-        "counterbore_length": Dimension("counterbore_length", spec.collimator_counterbore_length_mm, source="не проставлен; визуальная оценка 5 мм", status="assumption"),
+        "sector_radius": Dimension("sector_radius", 95.0, source="АБШВ.301111.002, справочный размер R95*", status="drawing"),
+        "port_plane_x": Dimension("port_plane_x", float(spec.screen_outer_radius_mm), source="Радиальная привязка R95* на финишном чертеже", status="drawing"),
+        "adapter_width": Dimension("adapter_width", spec.collimator_outer_width_mm, source="Габарит короткого переходного адаптера на финишном чертеже", status="drawing"),
+        "adapter_height": Dimension("adapter_height", spec.collimator_outer_height_mm, source="Габарит короткого переходного адаптера на финишном чертеже", status="drawing"),
+        "aperture_width": Dimension("aperture_width", spec.partition_aperture_width_mm, source="Световой проём 10 мм на финишном чертеже", status="drawing"),
+        "aperture_height": Dimension("aperture_height", spec.partition_aperture_height_mm, source="Полная высота капсульного проёма 27 мм на финишном чертеже", status="drawing"),
+        "adapter_depth": Dimension("adapter_depth", float(spec.partition_thickness_mm), source="Не размерен отдельной линией; принята рабочая реконструкция 2 мм", status="assumption"),
+        "adapter_half_depth": Dimension("adapter_half_depth", adapter_half_depth, source="Половина принятой глубины адаптера; задаёт заднюю плоскость", status="assumption"),
+        "tube_start_x": Dimension("tube_start_x", tube_start_x, source="R95 + половина принятой глубины адаптера", status="derived"),
+        "tube_length": Dimension("tube_length", tube_length, tolerance_plus_mm=3.0, tolerance_minus_mm=3.0,
+                                 source="Масштабная реконструкция по финишному чертежу; ориентировочно ±3 мм; размер 180 мм имеет другую базу", status="derived"),
+        "tube_end_x": Dimension("tube_end_x", tube_end_x, tolerance_plus_mm=3.0, tolerance_minus_mm=3.0,
+                               source="Сумма X начала трубы и восстановленной длины", status="derived"),
+        "tube_outer_diameter": Dimension("tube_outer_diameter", float(config.collimator_outer_diameter_mm), source="Наружный диаметр трубы Ø24 на финишном чертеже", status="drawing"),
+        "tube_bore_diameter": Dimension("tube_bore_diameter", float(config.collimator_bore_diameter_mm), source="Световой диаметр круглого канала Ø18 на финишном чертеже", status="drawing"),
     }
     components = []
     for part in parts:
@@ -313,10 +322,13 @@ def build_parametric_assembly(config, crystal_vertices: np.ndarray, reconstructi
             component_dims = {"housing_diameter": dims["housing_diameter"], "housing_height": dims["housing_height"]}
         elif name.startswith("Сегментная"):
             component_dims = {"sector_radius": dims["sector_radius"]}
-        elif name.startswith("Перегородка"):
-            component_dims = {k: dims[k] for k in ("adapter_width", "adapter_height", "aperture_width", "aperture_height")}
+        elif name.startswith("Переходный адаптер"):
+            component_dims = {k: dims[k] for k in (
+                "port_plane_x", "adapter_width", "adapter_height", "aperture_width",
+                "aperture_height", "adapter_depth", "adapter_half_depth")}
         elif name.startswith("Коллиматор"):
-            component_dims = {k: dims[k] for k in ("collimator_length", "duct_wall", "bore_diameter", "counterbore_diameter", "counterbore_length", "adapter_width", "adapter_height")}
+            component_dims = {k: dims[k] for k in (
+                "tube_start_x", "tube_length", "tube_end_x", "tube_outer_diameter", "tube_bore_diameter")}
         material = "gold_anodized_or_brass" if "Корпус" in name or "Сегментная" in name else "steel_or_unknown"
         components.append(AssemblyComponent(name, part, rigid_transform(), component_dims, material))
     names = {c.name for c in components}
@@ -327,8 +339,9 @@ def build_parametric_assembly(config, crystal_vertices: np.ndarray, reconstructi
         joints.append(Joint(f"{root} ↔ {component.name}", root, component.name, "fixed"))
     chains = (
         DimensionChain("Габарит по высоте корпуса", (ChainTerm("housing_height"),), "Высота корпуса"),
-        DimensionChain("Длина коллиматора", (ChainTerm("collimator_length"),), "От переходной плоскости до торца"),
-        DimensionChain("Высота окна переходника", (ChainTerm("aperture_height"),), "Высота сквозного отверстия"),
+        DimensionChain("Начало круглой трубы от оси корпуса", (ChainTerm("port_plane_x"), ChainTerm("adapter_half_depth")), "R95 + половина принятой глубины адаптера"),
+        DimensionChain("Дальний торец круглой трубы от оси корпуса", (ChainTerm("port_plane_x"), ChainTerm("adapter_half_depth"), ChainTerm("tube_length")), "Положение торца по масштабной реконструкции; длина трубы ±3 мм"),
+        DimensionChain("Высота окна переходного адаптера", (ChainTerm("aperture_height"),), "Полная высота капсульного отверстия"),
     )
     return ParametricAssembly(tuple(components), tuple(joints), chains)
 

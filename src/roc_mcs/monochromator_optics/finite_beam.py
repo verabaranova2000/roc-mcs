@@ -21,6 +21,7 @@ import numpy as np
 
 from roc_mcs.diffraction_geometry.beam_profiles import profile_quantile
 from roc_mcs.theory.crystals import get_crystal_model
+from .apertures import capsule_mask
 
 _EPS = 1.0e-12
 _CLASSICAL_ELECTRON_RADIUS_ANGSTROM = 2.8179403262e-5
@@ -211,10 +212,10 @@ def _slit_and_bore(
     slit_points[forward] = crystal_points[forward] + scale[forward, None] * exit_directions[forward]
     yoff = slit_points[:, 1] - config.slit_center_y_mm
     zoff = slit_points[:, 2] - config.slit_center_z_mm
-    passes_slit = forward & (
-        np.abs(yoff) <= config.slit_opening_y_mm / 2.0 + _EPS
-    ) & (
-        np.abs(zoff) <= config.slit_opening_z_mm / 2.0 + _EPS
+    passes_slit = forward & capsule_mask(
+        yoff, zoff,
+        config.slit_opening_y_mm, config.slit_opening_z_mm,
+        tolerance_mm=_EPS,
     )
 
     tube_start = float(config.collimator_start_x_mm)

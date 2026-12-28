@@ -28,6 +28,7 @@ from roc_mcs.diffraction_geometry.xray_tube_source import (
     tube_profile_summary,
 )
 from .finite_beam import FiniteBeamResult, calculate_finite_beam
+from .apertures import capsule_mask
 
 _EPS = 1.0e-12
 
@@ -76,20 +77,19 @@ class MonochromatorOpticsConfig:
     housing_outer_diameter_mm: float = 103.0
     housing_height_mm: float = 71.5
     housing_cover_width_mm: float = 62.0
-    collimator_start_x_mm: float = 51.5
-    collimator_length_mm: float = 180.0
+    collimator_start_x_mm: float = 96.0
+    collimator_length_mm: float = 255.0
     collimator_bore_diameter_mm: float = 18.0
     collimator_outer_diameter_mm: float = 24.0
 
-    # Collimator identity and Ø24/Ø18 are confirmed on the finish drawing.
-    # The effective ray-tracing cylinder's start and length are independent
-    # model datums; 146 and 180 mm on the drawing are not a full clear-bore chain.
-
-    # Assembly drawing identifies an "Экран", but does not dimension a slit.
-    # The opening and its location are therefore explicit editable assumptions.
-    slit_position_x_mm: float = 30.0
-    slit_opening_y_mm: float = 0.50
-    slit_opening_z_mm: float = 0.50
+    # The drawing dimensions 95* and the transition-port location set X=95 mm.
+    # A 2 mm adapter depth is a visible/assembly reconstruction assumption;
+    # hence the straight circular tube starts at its rear face, X=96 mm.
+    # Its ~255 mm length is recovered from the drawing scale (not dimensioned
+    # as a single size) and must remain tagged as an estimate.
+    slit_position_x_mm: float = 95.0
+    slit_opening_y_mm: float = 10.0
+    slit_opening_z_mm: float = 27.0
     slit_center_y_mm: float = 0.0
     slit_center_z_mm: float = 0.0
 
@@ -224,11 +224,13 @@ class MonochromatorOpticsConfig:
         if not 2.0 < self.darwin_span <= 100.0:
             raise ValueError("darwin_span должен быть в диапазоне (2, 100]")
         if self.collimator_outer_diameter_mm <= self.collimator_bore_diameter_mm:
-            raise ValueError("Наружный диаметр коллиматора должен быть больше диаметра отверстия")
+            raise ValueError("Наружный диаметр трубы должен быть больше диаметра прохода")
+        if self.slit_opening_y_mm > self.slit_opening_z_mm:
+            raise ValueError("Для вертикального капсульного окна высота должна быть не меньше ширины")
         tube_start = self.collimator_start_x_mm
         tube_end = tube_start + self.collimator_length_mm
-        if not (0.0 < self.slit_position_x_mm <= tube_end):
-            raise ValueError("Положение щели должно лежать по ходу луча между началом координат и выходом")
+        if not (0.0 < self.slit_position_x_mm < tube_start < tube_end):
+            raise ValueError("Плоскость переходного окна должна находиться перед прямой трубой и её выходом")
         if not 0.0 < self.takeoff_angle_deg < 90.0:
             raise ValueError("Угол выхода трубки должен лежать между 0° и 90°")
         if self.wavelength_source not in {"oxford_xcalibur", "xraylib"}:
@@ -282,7 +284,7 @@ class MonochromatorOpticsResult:
     focal_spot_long_mm: float
     source_description: str
     finite_beam: FiniteBeamResult | None = None
-    slit_is_drawing_defined: bool = False
+    slit_is_drawing_defined: bool = True
     crystal_datum_is_drawing_defined: bool = False
     collimator_start_is_drawing_defined: bool = False
     collimator_length_is_drawing_defined: bool = False
@@ -341,7 +343,7 @@ def _tube_clearance(
 
 
 def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsResult:
-    """Calculate Mo Kα₁/Kα₂ central rays and their transmission through the slit.
+    """Calculate Mo Kα₁/Kα₂ central rays and their transmission through the transition port.
 
     The outgoing Kα₁ line is defined as +X. ``crystal_to_reference_mm`` sets
     the downstream reference plane used by the existing ray tracer; by choosing
@@ -397,10 +399,11 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         p_slit = _intersect_x_plane(p_crystal, d, slit_x)
         y_offset = float(p_slit[1] - slit_centre_y)
         z_offset = float(p_slit[2] - slit_centre_z)
-        passes_slit = (
-            abs(y_offset) <= config.slit_opening_y_mm / 2.0 + _EPS
-            and abs(z_offset) <= config.slit_opening_z_mm / 2.0 + _EPS
-        )
+        passes_slit = bool(capsule_mask(
+            y_offset, z_offset,
+            config.slit_opening_y_mm, config.slit_opening_z_mm,
+            tolerance_mm=_EPS,
+        ))
         clearance = _tube_clearance(p_crystal, d, config)
         p_ref = np.asarray(reference_point, dtype=float) + source_shift
         rays.append(OpticalRay(
@@ -434,7 +437,7 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         focal_spot_long_mm=float(spot_long),
         source_description=tube_profile_summary(),
         finite_beam=finite_beam,
-        slit_is_drawing_defined=False,
+        slit_is_drawing_defined=True,
         crystal_datum_is_drawing_defined=False,
         collimator_start_is_drawing_defined=False,
         collimator_length_is_drawing_defined=False,
