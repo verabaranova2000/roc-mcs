@@ -10,6 +10,7 @@ from roc_mcs.monochromator_optics.mechanical_geometry import (
     MechanicalReconstruction,
     build_mechanical_assembly,
     cylindrical_cup_mesh,
+    sector_screen_mesh,
 )
 from roc_mcs.monochromator_optics.model import MonochromatorOpticsConfig, calculate_optics
 
@@ -132,6 +133,82 @@ def test_mechanical_assembly_matches_photo_led_topology():
             axis=1,
         )
         assert np.all(twice_areas > 1.0e-10), part.name
+
+
+
+def test_sector_capsule_cutout_uses_a_smooth_analytic_boundary():
+    angular_segments = 540
+    radial_segments = 12
+    outer_radius = 95.0
+    aperture_width = 10.0
+    aperture_height = 27.0
+    z_bottom = -31.75
+    z_top = 35.75
+    wall_thickness = 2.5
+    segment = sector_screen_mesh(
+        "Тестовая сегментная камера",
+        50.7,
+        outer_radius,
+        45.0,
+        z_bottom,
+        z_top,
+        wall_thickness,
+        angular_segments=angular_segments,
+        radial_segments=radial_segments,
+        aperture_width_mm=aperture_width,
+        aperture_height_mm=aperture_height,
+    )
+
+    # The first conforming boundary ring follows the analytic capsule exactly.
+    # The preceding vertices belong to the two floor skins; each boundary
+    # sample then contributes an outer-skin and inner-skin vertex.
+    z_count = max(
+        32,
+        int(np.ceil((z_top - z_bottom + wall_thickness) / 1.0)) + 1,
+    )
+    boundary_count = 2 * angular_segments + 2 * z_count - 2
+    floor_vertex_count = 2 * (radial_segments + 1) * (angular_segments + 1)
+    outer_boundary = segment.vertices[
+        floor_vertex_count:floor_vertex_count + 2 * boundary_count:2
+    ]
+    s = outer_radius * np.arctan2(outer_boundary[:, 1], outer_boundary[:, 0])
+    z = outer_boundary[:, 2]
+
+    straight_half = (aperture_height - aperture_width) / 2.0
+    nearest_segment_z = np.clip(z, -straight_half, straight_half)
+    distance_to_capsule_axis = np.hypot(s, z - nearest_segment_z)
+    assert np.allclose(
+        distance_to_capsule_axis,
+        aperture_width / 2.0,
+        rtol=0.0,
+        atol=1e-8,
+    )
+    assert np.max(s) == pytest.approx(aperture_width / 2.0)
+    assert np.min(s) == pytest.approx(-aperture_width / 2.0)
+    assert np.max(z) == pytest.approx(aperture_height / 2.0)
+    assert np.min(z) == pytest.approx(-aperture_height / 2.0)
+    # Both semicircular caps must have dense boundary sampling, not 1 mm steps.
+    assert np.count_nonzero(z > straight_half + 1e-8) >= 100
+    assert np.count_nonzero(z < -straight_half - 1e-8) >= 100
+
+    triangles = segment.vertices[segment.triangles]
+    twice_areas = np.linalg.norm(
+        np.cross(
+            triangles[:, 1] - triangles[:, 0],
+            triangles[:, 2] - triangles[:, 0],
+        ),
+        axis=1,
+    )
+    assert np.all(twice_areas > 1e-10)
+
+    edges = np.concatenate((
+        segment.triangles[:, [0, 1]],
+        segment.triangles[:, [1, 2]],
+        segment.triangles[:, [2, 0]],
+    ), axis=0)
+    edges = np.sort(edges, axis=1)
+    _, edge_use_count = np.unique(edges, axis=0, return_counts=True)
+    assert not np.any(edge_use_count > 2)
 
 
 def test_reconstruction_rejects_nonphysical_sector_geometry():

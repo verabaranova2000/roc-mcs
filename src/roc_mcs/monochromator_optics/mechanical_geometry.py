@@ -512,12 +512,20 @@ def sector_screen_mesh(name: str, inner_radius: float, outer_radius: float,
     The inner radial edge is intentionally open to the cylindrical chamber.
     The outer curved wall is perforated by a vertical obround window whose
     width is measured along the circumferential arc and whose height is the
-    full end-to-end Z dimension.
+    full end-to-end Z dimension.  The wall mesh conforms to the analytic
+    capsule boundary; no cell-centre raster mask is used for the cut-out.
     """
     if not (outer_radius > inner_radius > 0 and z_top > z_bottom and
             0 < wall_thickness < outer_radius-inner_radius and
-            0 < half_angle_deg < 89 and aperture_width_mm > 0 and aperture_height_mm > 0):
+            0 < half_angle_deg < 89 and
+            0 < aperture_width_mm <= aperture_height_mm):
         raise ValueError("sector_screen_mesh: геометрические ограничения не выполнены")
+    if int(angular_segments) < 24 or int(radial_segments) < 2:
+        raise ValueError("sector_screen_mesh: требуется angular_segments >= 24 и radial_segments >= 2")
+    if (outer_radius * np.deg2rad(half_angle_deg) <= aperture_width_mm / 2.0 or
+            z_bottom - wall_thickness >= -aperture_height_mm / 2.0 or
+            z_top <= aperture_height_mm / 2.0):
+        raise ValueError("sector_screen_mesh: капсульное окно не помещается в сегментную стенку")
     angles=np.linspace(-np.deg2rad(half_angle_deg),np.deg2rad(half_angle_deg),angular_segments+1)
     radii=np.linspace(inner_radius,outer_radius,radial_segments+1)
     vertices=[]; faces=[]
@@ -534,61 +542,122 @@ def sector_screen_mesh(name: str, inner_radius: float, outer_radius: float,
         for ia in range(angular_segments):
             faces.append((floor_top[ir,ia],floor_top[ir+1,ia],floor_top[ir+1,ia+1],floor_top[ir,ia+1]))
             faces.append((floor_bot[ir,ia],floor_bot[ir,ia+1],floor_bot[ir+1,ia+1],floor_bot[ir+1,ia]))
-    # Curved wall has z subdivisions so a true aperture can be omitted.
-    zvals=np.linspace(z_bottom-wall_thickness,z_top,max(32,int((z_top-z_bottom)/1.0)+1))
-    wall=np.empty((2,angular_segments+1,len(zvals)),int)
-    for ir,r in enumerate((outer_radius,outer_radius-wall_thickness)):
-        for ia,t in enumerate(angles):
-            for iz,z in enumerate(zvals):
-                wall[ir,ia,iz]=len(vertices); vertices.append((r*np.cos(t),r*np.sin(t),z))
-    removed = np.zeros((len(zvals)-1, angular_segments), dtype=bool)
-    # The drawing width is taken on the visible outside cylindrical face.
-    mean_radius = outer_radius
+    # Build the curved wall as a conforming annular mesh around the aperture.
+    # The former implementation removed rectangular grid cells according to
+    # their midpoints.  That rasterized the capsule boundary and produced
+    # visible 1 mm stair steps at the rounded ends.  Here the wall boundary is
+    # parameterized by the exact capsule and a rectangular outer contour; the
+    # two contours are joined by radial strips on both cylindrical skins.
+    z_wall_bottom = float(z_bottom) - float(wall_thickness)
+    z_wall_top = float(z_top)
+    zvals = np.linspace(
+        z_wall_bottom, z_wall_top,
+        max(32, int(np.ceil((z_top - z_bottom + wall_thickness) / 1.0)) + 1),
+    )
+    half_s = outer_radius * np.deg2rad(half_angle_deg)
+
+    # Counter-clockwise outer rectangle in the unwrapped (s, z) plane.
+    # Its bottom/top samples use exactly the same angular grid as the floor;
+    # its side samples use the same z grid as the radial side returns.
+    outer_boundary: list[tuple[float, float]] = [
+        (outer_radius * float(angle), z_wall_bottom) for angle in angles
+    ]
+    outer_boundary.extend((half_s, float(z)) for z in zvals[1:])
+    outer_boundary.extend(
+        (outer_radius * float(angle), z_wall_top) for angle in angles[-2::-1]
+    )
+    outer_boundary.extend((-half_s, float(z)) for z in zvals[-2:0:-1])
+    outer_param = np.asarray(outer_boundary, dtype=float)
+    outer_norm = np.linalg.norm(outer_param, axis=1)
+    if np.any(outer_norm <= _EPS):
+        raise ValueError("sector_screen_mesh: внешний контур пересекает центр капсульной апертуры")
+
+    # Exact ray/capsule intersection.  The capsule has radius w/2 and the
+    # straight portions have half-length (h-w)/2.  For every ray from the
+    # aperture centre to the outer rectangle, find the corresponding point on
+    # the analytic capsule boundary.  This makes the polygonal mesh conform to
+    # the true rounded contour instead of approximating it by grid cells.
     capsule_radius = aperture_width_mm / 2.0
     capsule_straight_half = (aperture_height_mm - aperture_width_mm) / 2.0
-    for ia in range(angular_segments):
-        amid = 0.5 * (angles[ia] + angles[ia+1])
-        arc_mid = mean_radius * amid
-        for iz in range(len(zvals)-1):
-            zmid = 0.5 * (zvals[iz] + zvals[iz+1])
-            z_distance = max(abs(zmid) - capsule_straight_half, 0.0)
-            removed[iz, ia] = arc_mid*arc_mid + z_distance*z_distance <= capsule_radius*capsule_radius
-            if not removed[iz, ia]:
-                # Outer and inner wall skins.
-                faces.append((wall[0,ia,iz],wall[0,ia+1,iz],wall[0,ia+1,iz+1],wall[0,ia,iz+1]))
-                faces.append((wall[1,ia,iz],wall[1,ia,iz+1],wall[1,ia+1,iz+1],wall[1,ia+1,iz]))
-    # Reveal faces through the actual wall thickness close the capsule's cut
-    # perimeter. Boundary detection is performed on the same cell mask used to
-    # remove the inner and outer wall skins.
-    n_z_cells = len(zvals)-1
-    for iz in range(n_z_cells):
-        for ia in range(angular_segments):
-            if not removed[iz, ia]:
-                continue
-            ja = ia + 1
-            if iz == 0 or not removed[iz-1, ia]:
-                faces.append((wall[0,ia,iz], wall[0,ja,iz], wall[1,ja,iz], wall[1,ia,iz]))
-            if iz == n_z_cells-1 or not removed[iz+1, ia]:
-                faces.append((wall[0,ja,iz+1], wall[0,ia,iz+1], wall[1,ia,iz+1], wall[1,ja,iz+1]))
-            prev_ia = (ia-1) % angular_segments
-            next_ia = (ia+1) % angular_segments
-            if not removed[iz, prev_ia]:
-                faces.append((wall[0,ia,iz+1], wall[0,ia,iz], wall[1,ia,iz], wall[1,ia,iz+1]))
-            if not removed[iz, next_ia]:
-                faces.append((wall[0,ja,iz], wall[0,ja,iz+1], wall[1,ja,iz+1], wall[1,ja,iz]))
-    # Top and bottom sheet edges of the curved wall.
-    for ia in range(angular_segments):
-        faces.append((wall[0,ia,-1],wall[0,ia+1,-1],wall[1,ia+1,-1],wall[1,ia,-1]))
-        faces.append((wall[0,ia,0],wall[1,ia,0],wall[1,ia+1,0],wall[0,ia+1,0]))
-    # Radial side returns. These close the segment's two ends, not its inner
-    # interface to the cylindrical chamber.
-    for ia in (0,angular_segments):
-        for iz in range(len(zvals)-1):
-            faces.append((wall[0,ia,iz],wall[1,ia,iz],wall[1,ia,iz+1],wall[0,ia,iz+1]))
-        faces.append((floor_top[0,ia],floor_top[-1,ia],floor_bot[-1,ia],floor_bot[0,ia]))
+    direction = outer_param / outer_norm[:, None]
+    ct, st = direction[:, 0], direction[:, 1]
+    abs_c, abs_s = np.abs(ct), np.abs(st)
+    side_hit = capsule_radius * abs_s <= capsule_straight_half * abs_c + 1.0e-12
+    r_side = np.divide(
+        capsule_radius, abs_c, out=np.full_like(abs_c, np.inf), where=abs_c > 1.0e-14
+    )
+    disc = np.maximum(
+        capsule_radius * capsule_radius
+        - capsule_straight_half * capsule_straight_half * ct * ct,
+        0.0,
+    )
+    r_cap = capsule_straight_half * abs_s + np.sqrt(disc)
+    r_inner = np.where(side_hit, r_side, r_cap)
+    inner_param = direction * r_inner[:, None]
+    if np.any(r_inner >= outer_norm - 1.0e-9):
+        raise ValueError("sector_screen_mesh: капсульное окно пересекает внешний контур")
+
+    # Radial interpolation in the unwrapped plane.  Every generated point is
+    # projected to the matching outer/inner cylindrical radius at the same
+    # circumferential angle, so the aperture stays coaxial through the wall.
+    n_boundary = len(outer_param)
+    radial_fractions = np.linspace(0.0, 1.0, int(radial_segments) + 1)
+    outer_wall = np.empty((len(radial_fractions), n_boundary), dtype=np.int64)
+    inner_wall = np.empty_like(outer_wall)
+    for ir, fraction in enumerate(radial_fractions):
+        param_ring = inner_param + fraction * (outer_param - inner_param)
+        theta_ring = param_ring[:, 0] / outer_radius
+        z_ring = param_ring[:, 1]
+        for ib, (theta, z) in enumerate(zip(theta_ring, z_ring)):
+            outer_wall[ir, ib] = len(vertices)
+            vertices.append((
+                outer_radius * np.cos(theta), outer_radius * np.sin(theta), float(z)
+            ))
+            inner_wall[ir, ib] = len(vertices)
+            vertices.append((
+                inner_radius * np.cos(theta), inner_radius * np.sin(theta), float(z)
+            ))
+
+    # Outer and inner cylindrical skins, plus the smooth capsule reveal.
+    for ir in range(len(radial_fractions) - 1):
+        for ib in range(n_boundary):
+            jb = (ib + 1) % n_boundary
+            faces.append((
+                int(outer_wall[ir, ib]), int(outer_wall[ir, jb]),
+                int(outer_wall[ir + 1, jb]), int(outer_wall[ir + 1, ib]),
+            ))
+            faces.append((
+                int(inner_wall[ir, ib]), int(inner_wall[ir + 1, ib]),
+                int(inner_wall[ir + 1, jb]), int(inner_wall[ir, jb]),
+            ))
+    for ib in range(n_boundary):
+        jb = (ib + 1) % n_boundary
+        faces.append((
+            int(outer_wall[0, ib]), int(outer_wall[0, jb]),
+            int(inner_wall[0, jb]), int(inner_wall[0, ib]),
+        ))
+
+    # The bottom boundary is closed by the existing floor-bottom surface.
+    # The two radial ends are closed by the established side-return parts below.
+    # Close only the upper lip here, using the same angular samples as the wall.
+    n_bottom = len(angles)
+    right_end = n_bottom + len(zvals) - 2
+    top_start = right_end + 1
+    n_top_points = n_bottom - 1
+    top_pairs = [(right_end, top_start)] + [
+        (top_start + j, top_start + j + 1) for j in range(n_top_points - 1)
+    ]
+    for ia, ib in top_pairs:
+        faces.append((
+            int(outer_wall[-1, ia]), int(outer_wall[-1, ib]),
+            int(inner_wall[-1, ib]), int(inner_wall[-1, ia]),
+        ))
     # Наружная дуга соединяется с днищем; верх остаётся открытым.
     for ia in range(angular_segments):
-        faces.append((floor_top[-1,ia],floor_top[-1,ia+1],wall[0,ia,0],wall[0,ia+1,0]))
+        faces.append((
+            floor_top[-1, ia], floor_top[-1, ia + 1],
+            outer_wall[-1, ia], outer_wall[-1, ia + 1],
+        ))
 
     # Полноценные радиальные боковые стенки на обоих торцах сектора.
     # У них есть внутренняя/наружная поверхности и замкнутые торцы по толщине.
