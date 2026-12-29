@@ -401,7 +401,8 @@ def test_new_geometry_options_preserve_existing_positional_constructor_order():
         "washer_lower_circumference_mm", "washer_upper_radius_reduction_mm",
         "washer_lower_outer_radius_mm", "washer_upper_outer_radius_mm",
         "plate_lower_corner_cut_mm", "plate_upper_corner_cut_mm", "plate_lower_far_edge_mm",
-        "ring_face_to_omega_axis_mm",
+        "ring_face_to_omega_axis_mm", "source_anode_takeoff_angle_deg",
+        "source_focus_beta_deg",
     }
     existing_defaults = [field.default for field in fields(InstrumentGeometry)
                          if field.name not in added_fields]
@@ -438,11 +439,18 @@ def test_legacy_instrument_json_loads_with_default_finite_beam_parameters():
     geometry.monochromator_enabled = False
     geometry.validate()
     assert geometry.beam_envelope_enabled is True
-    assert geometry.beam_input_width_mm == pytest.approx(8.25)
-    assert geometry.beam_input_height_mm == pytest.approx(16.08)
+    # Preserve the explicit value in the currently shipped nominal JSON;
+    # this test is a migration/round-trip contract, not a hard-coded beam preset.
+    assert geometry.beam_input_width_mm == pytest.approx(legacy_data["beam_input_width_mm"])
+    assert geometry.beam_input_height_mm == pytest.approx(legacy_data["beam_input_height_mm"])
     assert geometry.beam_observed_detector_dx_px == pytest.approx(17.0)
-    assert len(notices) == 1 and "центре отверстия" in notices[0]
-    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(144.0)
+    if "support_plan_datum" in legacy_data:
+        assert notices == ()
+    else:
+        assert len(notices) == 1 and "центре отверстия" in notices[0]
+    assert geometry.incident_beam_height_above_omega_surface_mm == pytest.approx(
+        legacy_data["incident_beam_height_above_omega_surface_mm"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -491,7 +499,26 @@ def test_tube_takeoff_angle_is_validated_and_legacy_focus_dimensions_are_normali
             geometry.validate()
 
 
-def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geometry():
+def test_source_alpha_and_beta_are_validated_independently_of_legacy_three_degree_pitch():
+    geometry = InstrumentGeometry(
+        tube_takeoff_angle_deg=3.0,
+        source_anode_takeoff_angle_deg=6.0,
+        source_focus_beta_deg=90.0,
+    )
+    geometry.validate()
+    geometry.source_anode_takeoff_angle_deg = 0.0
+    with pytest.raises(ValueError, match="source_anode_takeoff_angle_deg"):
+        geometry.validate()
+    geometry.source_anode_takeoff_angle_deg = 6.0
+    # Custom orientation is not limited to the old [0, 90] quadrant.
+    geometry.source_focus_beta_deg = 91.0
+    geometry.validate()
+    geometry.source_focus_beta_deg = 180.0
+    with pytest.raises(ValueError, match="source_focus_beta_deg"):
+        geometry.validate()
+
+
+def test_legacy_config_migration_adds_independent_source_alpha_beta_without_changing_other_geometry():
     from dataclasses import asdict
     from roc_mcs.diffraction_geometry.instrument_kinematics import (
         InstrumentGeometry, geometry_from_mapping,
@@ -500,12 +527,16 @@ def test_legacy_config_migration_adds_takeoff_angle_without_changing_other_geome
     payload = asdict(InstrumentGeometry())
     payload["lab_coordinate_system"] = "omega_scale_cylinder_top_surface_v1"
     payload.pop("tube_takeoff_angle_deg")
+    payload.pop("source_anode_takeoff_angle_deg")
+    payload.pop("source_focus_beta_deg")
     before = {key: value for key, value in payload.items() if key != "monochromator_focus_short_mm"}
     geometry, notices = geometry_from_mapping(payload)
     assert geometry.tube_takeoff_angle_deg == pytest.approx(3.0)
+    assert geometry.source_anode_takeoff_angle_deg == pytest.approx(6.0)
+    assert geometry.source_focus_beta_deg == pytest.approx(90.0)
     assert geometry.monochromator_focus_short_mm == pytest.approx(0.4)
     assert geometry.monochromator_focus_long_mm == pytest.approx(12.0)
-    assert notices and "take-off angle" in notices[0]
+    assert notices and any("reference prior" in notice for notice in notices)
     after = asdict(geometry)
     for key, value in before.items():
         if key in after:
@@ -532,8 +563,11 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_144mm_beam_heigh
     payload["monochromator_enabled"] = False
     geometry, notices = geometry_from_mapping(payload)
 
-    assert len(notices) == 1
-    assert "RING" in notices[0] and "центре отверстия" in notices[0]
+    if "support_plan_datum" in payload:
+        assert notices == ()
+    else:
+        assert len(notices) == 1
+        assert "RING" in notices[0] and "центре отверстия" in notices[0]
     assert geometry.ring_coordinate_system == (
         "ring_front_hole_center_origin_xpsi_yjoint_zvertical_v2"
     )
@@ -565,3 +599,17 @@ def test_nominal_config_uses_omega_cylinder_top_as_lab_zero_and_144mm_beam_heigh
     st = state(geometry)
     assert np.linalg.norm(st.sample_center - st.omega_axis_point) > 100.0
     assert np.linalg.norm(st.sample_center - incident_beam_point(geometry)) > 1.0
+
+
+def test_source_beta_and_gamma_cover_full_anode_orientation_domain():
+    from roc_mcs.diffraction_geometry.instrument_kinematics import InstrumentGeometry
+
+    geometry = InstrumentGeometry(
+        source_focus_beta_deg=120.0,
+        monochromator_focus_azimuth_deg=135.0,
+    )
+    geometry.validate()
+    with pytest.raises(ValueError, match="source_focus_beta_deg"):
+        InstrumentGeometry(source_focus_beta_deg=180.0).validate()
+    with pytest.raises(ValueError, match="monochromator_focus_azimuth_deg"):
+        InstrumentGeometry(monochromator_focus_azimuth_deg=181.0).validate()

@@ -100,6 +100,8 @@
   "monochromator_focus_short_mm": 0.4,
   "monochromator_focus_long_mm": 12.0,
   "monochromator_focus_azimuth_deg": 0.0,
+  "source_anode_takeoff_angle_deg": 6.0,
+  "source_focus_beta_deg": 90.0,
   "beam_observed_detector_dx_enabled": false,
   "monochromator_asymmetry_mode": "b",
   "tube_takeoff_angle_deg": 3.0,

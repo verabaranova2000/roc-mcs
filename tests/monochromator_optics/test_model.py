@@ -12,6 +12,7 @@ from roc_mcs.monochromator_optics.model import (
     _tube_clearance,
     calculate_optics,
     config_from_mapping,
+    config_from_installation_mappings,
     config_to_mapping,
 )
 
@@ -63,6 +64,54 @@ def test_config_rejects_invalid_dimensions_and_unknown_keys():
         MonochromatorOpticsConfig(slit_opening_y_mm=20.0, slit_opening_z_mm=10.0)
     with pytest.raises(ValueError, match="Неизвестные параметры"):
         config_from_mapping({"hkl": "440", "typo_parameter": 1})
+
+
+
+def test_fixed_installation_geometry_is_authoritative_for_source_takeoff_and_mount():
+    optics = config_to_mapping(MonochromatorOpticsConfig(
+        takeoff_angle_deg=3.0,
+        source_focus_azimuth_deg=0.0,
+    ))
+    installation = {
+        "tube_takeoff_angle_deg": 3.0,  # legacy pitch must not become alpha
+        "source_anode_takeoff_angle_deg": 4.5,
+        "source_focus_beta_deg": 35.0,
+        "monochromator_focus_azimuth_deg": 12.0,
+    }
+    config = config_from_installation_mappings(optics, installation)
+    assert config.takeoff_angle_deg == pytest.approx(4.5)
+    assert config.source_focus_view == "custom"
+    assert config.source_view_azimuth_deg == pytest.approx(35.0)
+    assert config.source_focus_azimuth_deg == pytest.approx(12.0)
+
+
+def test_source_geometry_merge_uses_documented_reference_priors_not_legacy_three_degrees():
+    optics = config_to_mapping(MonochromatorOpticsConfig(
+        takeoff_angle_deg=3.0,
+        source_focus_azimuth_deg=17.0,
+    ))
+    config = config_from_installation_mappings(
+        optics, {"tube_takeoff_angle_deg": 3.0}
+    )
+    assert config.takeoff_angle_deg == pytest.approx(6.0)
+    assert config.source_focus_view == "line"
+    assert config.source_view_azimuth_deg == pytest.approx(90.0)
+    assert config.source_focus_azimuth_deg == pytest.approx(17.0)
+
+
+def test_beta_is_a_180_degree_unoriented_axis_and_is_canonicalized_on_load():
+    optics = config_to_mapping(MonochromatorOpticsConfig())
+    config = config_from_installation_mappings(
+        optics,
+        {
+            "source_anode_takeoff_angle_deg": 6.0,
+            "source_focus_beta_deg": 180.0,
+            "monochromator_focus_azimuth_deg": 135.0,
+        },
+    )
+    assert config.source_focus_view == "point"
+    assert config.source_view_azimuth_deg == pytest.approx(0.0)
+    assert config.source_focus_azimuth_deg == pytest.approx(135.0)
 
 
 def test_default_central_rays_preserve_reference_direction_and_dispersion_plane():

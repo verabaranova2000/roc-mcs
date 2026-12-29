@@ -22,18 +22,22 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 from roc_mcs.monochromator_optics.model import (  # noqa: E402
     MonochromatorOpticsConfig,
     calculate_optics,
-    config_from_mapping,
+    config_from_installation_mappings,
 )
 from roc_mcs.monochromator_optics.plotting import export_optics_png  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "config" / "monochromator_optics_nominal.json"
+INSTALLATION_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
 
 
 def load_config(path: Path) -> MonochromatorOpticsConfig:
     data = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError("Файл конфигурации должен содержать JSON-объект")
-    return config_from_mapping(data)
+    installation_data = json.loads(INSTALLATION_CONFIG.read_text(encoding="utf-8-sig"))
+    if not isinstance(installation_data, dict):
+        raise ValueError("Файл фиксированной геометрии должен содержать JSON-объект")
+    return config_from_installation_mappings(data, installation_data)
 
 
 def self_test(config: MonochromatorOpticsConfig) -> None:

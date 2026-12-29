@@ -665,25 +665,38 @@ def test_tube_focus_geometric_cone_uses_takeoff_projection_and_orientation_swaps
 
     geometry = InstrumentGeometry(
         monochromator_source_distance_mm=80.0,
-        tube_takeoff_angle_deg=3.0,
-        monochromator_focus_short_mm=0.4,
-        monochromator_focus_long_mm=12.0,
+        tube_takeoff_angle_deg=3.0,  # legacy project pitch, deliberately ignored
+        source_anode_takeoff_angle_deg=6.0,
+        source_focus_beta_deg=90.0,
         monochromator_focus_azimuth_deg=0.0,
     )
     meridional, sagittal = tube_focus_geometric_half_divergences_mrad(geometry)
-    expected_short = 0.4 * math.sin(math.radians(3.0))
+    expected_short = 0.4 * math.sin(math.radians(6.0))
     assert meridional == pytest.approx(math.atan2(expected_short / 2.0, 80.0) * 1000.0)
     assert sagittal == pytest.approx(math.atan2(6.0, 80.0) * 1000.0)
 
-    # Changing φ changes only the projected source size and its geometric cone.
-    six_degree = tube_focus_geometric_half_divergences_mrad(
-        replace(geometry, tube_takeoff_angle_deg=6.0)
+    # Changing the physical alpha changes the short projected edge, while the
+    # old 3-degree project-pitch field is not read by this source model.
+    eight_degree = tube_focus_geometric_half_divergences_mrad(
+        replace(geometry, source_anode_takeoff_angle_deg=8.0)
     )
-    assert six_degree[0] > meridional
-    assert six_degree[1] == pytest.approx(sagittal, abs=1e-12)
+    assert eight_degree[0] > meridional
+    assert eight_degree[1] == pytest.approx(sagittal, abs=1e-12)
+    legacy_changed = tube_focus_geometric_half_divergences_mrad(
+        replace(geometry, tube_takeoff_angle_deg=4.0)
+    )
+    assert legacy_changed == pytest.approx((meridional, sagittal))
 
-    # The hidden fixed mounting azimuth swaps which source dimension contributes
-    # to the meridional and sagittal geometric supports.
+    # Point-focus β=0 moves the short physical edge to the sagittal axis and
+    # projects the long edge by sin(alpha) onto the meridional axis.
+    point = tube_focus_geometric_half_divergences_mrad(
+        replace(geometry, source_focus_beta_deg=0.0)
+    )
+    expected_point_m = 12.0 * math.sin(math.radians(6.0))
+    assert point[0] == pytest.approx(math.atan2(expected_point_m / 2.0, 80.0) * 1000.0)
+    assert point[1] == pytest.approx(math.atan2(0.2, 80.0) * 1000.0)
+
+    # The mounting azimuth rotates the projected parallelogram by 90 degrees.
     swapped = tube_focus_geometric_half_divergences_mrad(
         replace(geometry, monochromator_focus_azimuth_deg=90.0)
     )

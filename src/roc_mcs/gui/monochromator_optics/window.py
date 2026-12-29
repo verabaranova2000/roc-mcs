@@ -10,7 +10,7 @@ from typing import Any
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
@@ -20,6 +20,7 @@ from roc_mcs.monochromator_optics.model import (
     MonochromatorOpticsResult,
     calculate_optics,
     config_from_mapping,
+    config_from_installation_mappings,
     config_to_mapping,
 )
 from roc_mcs.monochromator_optics.plotting import make_panel_figure
@@ -32,6 +33,18 @@ from roc_mcs.monochromator_optics.detector_plotting import make_detector_figure
 
 ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_CONFIG = ROOT / "config" / "monochromator_optics_nominal.json"
+INSTALLATION_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
+
+
+def load_consistent_config(path: Path) -> MonochromatorOpticsConfig:
+    """Load an optics JSON with fixed source geometry from installation settings."""
+    optics_values = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
+    if not isinstance(optics_values, dict):
+        raise ValueError("Файл конфигурации монохроматора должен содержать JSON-объект")
+    installation_values = json.loads(INSTALLATION_CONFIG.read_text(encoding="utf-8-sig"))
+    if not isinstance(installation_values, dict):
+        raise ValueError("Файл фиксированной геометрии должен содержать JSON-объект")
+    return config_from_installation_mappings(optics_values, installation_values)
 
 
 class _PlotPanel(QWidget):
@@ -410,7 +423,7 @@ class MonochromatorOpticsWindow(QMainWindow):
 
         self.setWindowTitle("ROC-MCS · Монохроматор, щель и выходной коллиматор")
         self.setMinimumSize(1180, 760)
-        self._config = initial_config or MonochromatorOpticsConfig()
+        self._config = initial_config or load_consistent_config(DEFAULT_CONFIG)
         self._result: MonochromatorOpticsResult | None = None
         self._mdi = InstrumentMdiArea(self, settings_scope="monochromator_optics")
         self._panels: dict[str, QWidget] = {}
@@ -503,14 +516,38 @@ class MonochromatorOpticsWindow(QMainWindow):
             ("cell_source", "Параметр решётки Si", "choice",
              "nist_codata_2018", (("NIST CODATA 2018", "nist_codata_2018"), ("xraylib database", "xraylib_database"))),
         ))
-        self._add_group(layout, "Источник рентгеновского излучения", (
-            ("takeoff_angle_deg", "Угол выхода φ", "float", 3.0, "°"),
+        self._add_group(layout, "Источник рентгеновского излучения · анод и ориентация", (
+            ("takeoff_angle_deg", "Угол выхода α к поверхности анода", "readonly_float", 6.0, "°",
+             "Физический α считывается из config/instrument_kinematics_nominal.json. 6° — опубликованный аналог PW2275/20, ещё не подтверждённый для вашей трубки."),
+            ("source_focus_view", "Ориентация пятна", "readonly_choice", "line",
+             (("Line focus · β=90°", "line"), ("Point focus · β=0°", "point"),
+              ("Custom β", "custom")),
+             "β считывается из фиксированной геометрии: 0° point, 90° line, промежуточное значение custom."),
+            ("source_view_azimuth_deg", "Угол β в плоскости анода", "readonly_float", 90.0, "°",
+             "Физическая ориентация пятна в плоскости анода. Это не угол α и не монтажный азимут γ."),
+            ("source_focus_azimuth_deg", "Монтажный азимут γ вокруг луча", "readonly_float", 0.0, "°",
+             "γ считывается из настроек фиксированной геометрии установки. Не путать с β."),
         ))
-        self._add_group(layout, "Конечный фокус и Darwin-приближение", (
+        self._add_group(layout, "Плотность источника · пространственный и угловой закон", (
+            ("source_long_profile_kind", "Профиль длинной оси", "choice", "uniform",
+             (("Равномерный", "uniform"), ("Gaussian", "gaussian"), ("Super-Gaussian", "super_gaussian"))),
+            ("source_short_profile_kind", "Профиль короткой оси", "choice", "uniform",
+             (("Равномерный", "uniform"), ("Gaussian", "gaussian"), ("Super-Gaussian", "super_gaussian"))),
+            ("source_long_profile_fwhm_mm", "FWHM длинной оси", "float", 0.0, "мм",
+             "Ширина на половине максимума интенсивности в координате НА РЕАЛЬНОЙ поверхности анода. Для Gaussian/Super-Gaussian обязательна; должна быть >0 и не обязана равняться полной ширине анода."),
+            ("source_short_profile_fwhm_mm", "FWHM короткой оси", "float", 0.0, "мм",
+             "FWHM в физических координатах анода, а не в проекции. Для Gaussian/Super-Gaussian обязательна; должна быть >0."),
+            ("source_long_profile_exponent", "Показатель super-Gaussian · long", "float", 4.0, None),
+            ("source_short_profile_exponent", "Показатель super-Gaussian · short", "float", 4.0, None),
+            ("source_angular_law", "Угловой закон", "choice", "isotropic_per_sr",
+             (("Изотропно на стерадиан", "isotropic_per_sr"), ("cosⁿ(θ) на полусфере", "cosine_power")),
+             "Модель относительной яркости в телесном угле. Изотропный закон — базовая гипотеза, не измеренная характеристика этой трубки."),
+            ("source_angular_power", "Показатель n углового закона", "float", 1.0, None),
+            ("source_self_absorption_tau", "Параметр самопоглощения τ", "float", 0.0, None,
+             "Безразмерный параметр в законе cosθ/(cosθ+τ). τ=0 отключает самопоглощение. Для физической калибровки нужен μ(E) и средняя глубина генерации в мишени."),
+        ))
+        self._add_group(layout, "Конечный пучок и идеальное Darwin-приближение", (
             ("finite_beam_enabled", "Рассчитывать конечный фокус", "bool", True, None),
-            ("source_spot_profile", "Профиль пятна (гипотеза)", "choice", "uniform",
-             (("Равномерный", "uniform"), ("Гауссовский · FWHM", "gaussian"))),
-            ("source_focus_azimuth_deg", "Азимут пятна", "float", 0.0, "°"),
             ("phase_space_power", "Sobol: степень 2^m", "int", 14, None),
             ("phase_space_replicates", "Независимые повторы", "int", 16, None),
             ("phase_space_seed", "Seed (воспроизводимость)", "int", 20261223, None),
@@ -588,8 +625,11 @@ class MonochromatorOpticsWindow(QMainWindow):
             "ступени не заданы чертежом и требуют проверки на реальном узле.\n"
             "3D-сцена строит круглую полую трубу, соединённую с коротким прямоугольным "
             "переходным адаптером. Неуказанные толщины и посадки остаются оценочными.\n"
-            "Фокус 0,4×12 мм и проекция по take-off 3° взяты из существующего профиля "
-            "трубки OD 2275/20. Тип распределения (равномерный/гауссовский) не задан паспортом "
+            "Фокус 0,4×12 мм взят из номинального профиля Long Fine Focus OD 2275/20. "
+            "Физическая проекция вычисляется из трёхмерной геометрии анода по α и β; "
+            "угол α=6° — опубликованный аналог, не подтверждённый на этой трубке. "
+            "Legacy 3° не участвует в физической проекции. Режим Line focus сохранён из текущего профиля, "
+            "но окно также требует проверки. Тип распределения (равномерный/гауссовский) не задан паспортом "
             "и выбирается как модельное допущение. Darwin-расчёт — идеальный толстый "
             "совершенный кристалл без поглощения/рефракционного сдвига.", body,
         )
@@ -631,7 +671,9 @@ class MonochromatorOpticsWindow(QMainWindow):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(4)
-        for name, label, kind, default, unit in rows:
+        for row_spec in rows:
+            name, label, kind, default, unit = row_spec[:5]
+            tooltip = row_spec[5] if len(row_spec) > 5 else ""
             if kind == "text":
                 widget = QLineEdit(str(default), group)
             elif kind == "bool":
@@ -650,11 +692,13 @@ class MonochromatorOpticsWindow(QMainWindow):
                 else:
                     widget.setRange(1, 31)
                 widget.setValue(int(default))
-            elif kind == "choice":
+            elif kind in {"choice", "readonly_choice"}:
                 widget = QComboBox(group)
                 for display, value in unit:
                     widget.addItem(display, value)
                 widget.setCurrentIndex(max(0, widget.findData(default)))
+                if kind == "readonly_choice":
+                    widget.setEnabled(False)
             else:
                 widget = QDoubleSpinBox(group)
                 widget.setDecimals(6 if unit == "°" else 4)
@@ -662,10 +706,14 @@ class MonochromatorOpticsWindow(QMainWindow):
                 widget.setSingleStep(0.1 if unit == "°" else 0.5)
                 widget.setValue(float(default))
                 widget.setKeyboardTracking(False)
+                if kind == "readonly_float":
+                    widget.setReadOnly(True)
+                    widget.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
                 if unit:
                     widget.setSuffix(f" {unit}")
             widget.setObjectName(f"monoOptics_{name}")
-            self._fields[name] = widget
+            if tooltip:
+                widget.setToolTip(str(tooltip))
             if kind == "bool":
                 form.addRow(widget)
             else:
@@ -740,7 +788,7 @@ class MonochromatorOpticsWindow(QMainWindow):
         self._config = config
 
     def _reset_controls(self):
-        self._set_controls(MonochromatorOpticsConfig())
+        self._set_controls(load_consistent_config(DEFAULT_CONFIG))
         self._recalculate()
 
     def _recalculate(self, *, show_message: bool = True):
@@ -778,7 +826,23 @@ class MonochromatorOpticsWindow(QMainWindow):
             f"Δугла Kα₂−Kα₁ = {result.angular_separation_arcsec:.3f}″",
             f"ΔY, ΔZ на опорной плоскости = {result.sample_plane_separation_mm[1]:.5f}; "
             f"{result.sample_plane_separation_mm[2]:.5f} мм",
-            f"Фокус (проекция) = {result.focal_spot_short_mm:.4f} × {result.focal_spot_long_mm:.3f} мм",
+            (
+                "Пятно на аноде: "
+                f"{result.config.source_model_config().focal_short_mm:.3f} × "
+                f"{result.config.source_model_config().focal_long_mm:.3f} мм "
+                "(физические размеры активной области; маркировку/версию проверить)"
+            ),
+            f"Проекция граней пятна на плоскость ⟂ лучу: {result.focal_spot_short_mm:.5f} × {result.focal_spot_long_mm:.3f} мм",
+            f"Ориентация фокуса: {result.config.source_focus_view}; "
+            f"α={result.config.takeoff_angle_deg:.3f}°; "
+            f"β={result.config.source_view_azimuth_deg:.3f}°; "
+            f"γ={result.config.source_focus_azimuth_deg:+.3f}°.",
+            f"Профили анода: long={result.config.source_long_profile_kind} "
+            f"(FWHM={result.config.source_long_profile_fwhm_mm:.4g} мм), "
+            f"short={result.config.source_short_profile_kind} "
+            f"(FWHM={result.config.source_short_profile_fwhm_mm:.4g} мм).",
+            f"Угловой закон: {result.config.source_angular_law}; n={result.config.source_angular_power:.3g}; "
+            f"самопоглощение τ={result.config.source_self_absorption_tau:.4g}.",
             "",
         ]
         for ray in result.rays:
@@ -792,7 +856,9 @@ class MonochromatorOpticsWindow(QMainWindow):
             fb = result.finite_beam
             lines.extend((
                 "",
-                f"Конечный фокус: {fb.source_profile}; азимут={fb.source_focus_azimuth_deg:.3f}°; "
+                f"Конечный источник: {fb.source_profile}; координаты="
+                f"{'на аноде' if fb.source_coordinates_are_anode_physical else 'legacy-проекция'}; "
+                f"азимут={fb.source_focus_azimuth_deg:.3f}°; "
                 f"Sobol: 2^{fb.phase_space_power} × {fb.phase_space_replicates} повт. "
                 f"({fb.phase_space_sample_count_per_replicate * fb.phase_space_replicates:,} точек/линию).",
                 f"Поляризация: {fb.polarization}; угловое окно: мерид. ±{fb.meridional_window_halfwidth_arcsec:.2f}″, "
@@ -838,16 +904,14 @@ class MonochromatorOpticsWindow(QMainWindow):
         if not path:
             return
         try:
-            raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-            config = config_from_mapping(raw)
+            config = load_consistent_config(Path(path))
             self._set_controls(config)
             self._recalculate()
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка конфигурации", f"{type(exc).__name__}: {exc}")
 
     def load_config_path(self, path: Path):
-        raw = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
-        config = config_from_mapping(raw)
+        config = load_consistent_config(path)
         self._set_controls(config)
 
     def closeEvent(self, event):  # noqa: N802

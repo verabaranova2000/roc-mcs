@@ -307,14 +307,15 @@ class InstrumentGeometry:
     # acceptance model is required before they can define the accepted exit fan.
     beam_divergence_reference: str = "before_si"
     # Legacy serialized source-focus fields.  They are normalized to the
-    # installed tube's fixed anode focal-spot dimensions for old JSON/API
-    # compatibility; projected dimensions are derived from tube_takeoff_angle_deg.
+    # installed tube's fixed nominal anode focal-spot dimensions for old
+    # JSON/API compatibility. The physical projected patch is now calculated
+    # from the real anode frame, alpha and beta in diffraction_geometry.source_model.
     monochromator_focus_short_mm: float = 0.4
     monochromator_focus_long_mm: float = 12.0
-    # Fixed mounting convention: azimuth of the projected short axis relative
-    # to the meridional plane. 0° => short axis meridional, long focal line
-    # sagittal. Kept in the model/config for reproducibility, not exposed as an
-    # operator control until the actual tube mounting azimuth is measured.
+    # Mounting azimuth γ of the projected short axis relative to the meridional
+    # plane. 0° => short axis meridional, long focal line sagittal. Exposed in
+    # fixed-geometry settings as a calibration parameter; default 0° is a
+    # provisional mounting convention until verified on the actual tube.
     monochromator_focus_azimuth_deg: float = 0.0
     # Observed Kα line separation is optional validation data, never a fit input.
     beam_observed_detector_dx_enabled: bool = False
@@ -322,9 +323,9 @@ class InstrumentGeometry:
     # α remains the canonical serialized physical parameter; b₁ is derived from
     # α and current Kα₁ Bragg angle. Default keeps legacy configs unchanged.
     monochromator_asymmetry_mode: str = "alpha"
-    # Take-off angle between the primary X-ray beam and the anode surface.
-    # Appended last to preserve every earlier positional constructor slot.
-    # The installed tube is fixed to Line focus; the effective spot is derived.
+    # Legacy 3-degree parameter used by the earlier projected-focus envelope.
+    # j_lab explicitly identifies it as a project pitch, not a verified anode
+    # take-off angle. Retained for old JSON/API compatibility only.
     tube_takeoff_angle_deg: float = 3.0
 
     # Canonical mechanical plan datum and dimensions.  The plan origin is the
@@ -388,6 +389,13 @@ class InstrumentGeometry:
     # Canonical LAB datum: Z=0 is the upper face of the graduated omega
     # cylinder. The incident beam height is measured directly above that face.
     incident_beam_height_above_omega_surface_mm: float = 145.0
+
+    # Physical source geometry from the j_lab model. The 6-degree value is a
+    # published PW2275/20 analogue, not metrology of the installed tube. The
+    # line-focus beta=90 default preserves the existing ROC-MCS hardware preset;
+    # the actual output window must still be confirmed on the tube.
+    source_anode_takeoff_angle_deg: float = 6.0
+    source_focus_beta_deg: float = 90.0
 
     def sync_mechanical_datums(self) -> None:
         """Rebuild dependent geometry from the measured LAB and ring datums.
@@ -480,7 +488,8 @@ class InstrumentGeometry:
         to that supported model. The two legacy focus-size fields are also
         retained only for JSON/API compatibility and normalized to the
         installed tube's physical anode spot (0.4 x 12 mm). The effective
-        source projection is always derived from ``tube_takeoff_angle_deg``.
+        physical source projection is derived from ``source_anode_takeoff_angle_deg`` and
+        ``source_focus_beta_deg``; the legacy pitch is not part of the source model.
         """
         # Convert legacy direct-constructor calls before normalizing the new
         # derived clearance. In the previous convention the cylinder top was
@@ -703,11 +712,22 @@ class InstrumentGeometry:
             value = float(getattr(self, name))
             if value <= 0.0:
                 raise ValueError(f"{name}: размер физического фокуса должен быть положительным")
-        takeoff = float(self.tube_takeoff_angle_deg)
-        if not 0.0 < takeoff < 90.0:
-            raise ValueError("tube_takeoff_angle_deg должен лежать строго между 0° и 90°")
-        if abs(float(self.monochromator_focus_azimuth_deg)) > 90.0:
-            raise ValueError("monochromator_focus_azimuth_deg должен лежать в диапазоне ±90°")
+        legacy_pitch = float(self.tube_takeoff_angle_deg)
+        if not 0.0 < legacy_pitch < 90.0:
+            raise ValueError("tube_takeoff_angle_deg (legacy) должен лежать строго между 0° и 90°")
+        anode_takeoff = float(self.source_anode_takeoff_angle_deg)
+        if not math.isfinite(anode_takeoff) or not 0.0 < anode_takeoff < 90.0:
+            raise ValueError("source_anode_takeoff_angle_deg должен лежать строго между 0° и 90°")
+        focus_beta = float(self.source_focus_beta_deg)
+        # beta orients the two unoriented focal-spot axes in the anode plane.
+        # The physical orientation is periodic over 180°, not restricted to
+        # the point/line-focus quadrant. 180° is canonicalized to 0° by the
+        # installation-config adapter, so the stored range is [0, 180).
+        if not math.isfinite(focus_beta) or not 0.0 <= focus_beta < 180.0:
+            raise ValueError("source_focus_beta_deg должен лежать в диапазоне [0°, 180°)")
+        gamma = float(self.monochromator_focus_azimuth_deg)
+        if not math.isfinite(gamma) or not -180.0 <= gamma <= 180.0:
+            raise ValueError("monochromator_focus_azimuth_deg должен лежать в диапазоне ±180°")
         if abs(float(self.beam_profile_azimuth_deg)) > 90.0:
             raise ValueError("beam_profile_azimuth_deg должен лежать в диапазоне ±90°")
         from .instrument_support_geometry import minimum_omega_stage_top_clearance_mm
@@ -820,9 +840,20 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
     if "tube_takeoff_angle_deg" not in payload:
         payload["tube_takeoff_angle_deg"] = 3.0
         notices.append(
-            "Для установленной трубки OD 2275/20 добавлен take-off angle φ=3.0° "
-            "(текущее рабочее значение; уточните по паспорту трубки). "
-            "Размер фокуса на аноде нормализован к Long Fine Focus 0.4×12 мм."
+            "Сохранён legacy-параметр прежней огибающей 3.0°. По методике j_lab он не является "
+            "подтверждённым углом выхода относительно анода и не используется новой физической моделью источника."
+        )
+    if "source_anode_takeoff_angle_deg" not in payload:
+        payload["source_anode_takeoff_angle_deg"] = 6.0
+        notices.append(
+            "Добавлен физический угол выхода α=6.0° из опубликованного аналога PW2275/20; "
+            "это reference prior, а не измерение установленной трубки."
+        )
+    if "source_focus_beta_deg" not in payload:
+        payload["source_focus_beta_deg"] = 90.0
+        notices.append(
+            "Добавлена ориентация фокуса β=90° (Line focus) из текущего профиля ROC-MCS; "
+            "выбранное окно следует подтвердить по фактической трубке."
         )
     # Before the explicit Laue/Bragg selector existed, the diffraction-path
     # check was hard-wired to same-side Bragg reflection.  Preserve that

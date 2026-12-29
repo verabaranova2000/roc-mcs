@@ -32,6 +32,28 @@ def test_all_three_orthographic_panels_build():
         figure.clear()
 
 
+
+def test_source_patch_is_present_in_true_scale_orthographic_views():
+    result = calculate_optics(MonochromatorOpticsConfig())
+    for key in ("a", "c"):
+        figure = make_panel_figure(result, key)
+        labels = [patch.get_label() for patch in figure.axes[0].patches]
+        assert "Физическое пятно на аноде" in labels
+        assert figure.texts and "Пунктир" in figure.texts[0].get_text()
+        assert figure.axes[0].get_legend() is not None
+        figure.clear()
+
+
+def test_source_diagnostic_has_separately_labelled_anode_schematic():
+    result = calculate_optics(MonochromatorOpticsConfig(
+        phase_space_power=9, phase_space_replicates=4,
+    ))
+    figure = make_panel_figure(result, "e")
+    source_axis = figure.axes[0]
+    assert source_axis.child_axes
+    assert "схематично" in source_axis.child_axes[0].get_title().lower()
+    figure.clear()
+
 def test_unknown_panel_is_rejected():
     result = calculate_optics(MonochromatorOpticsConfig())
     with pytest.raises(ValueError, match="Неизвестная проекция"):
@@ -94,7 +116,7 @@ def test_finite_focus_diagnostics_panel_has_source_darwin_and_slit_axes():
     ))
     figure = make_panel_figure(result, "e")
     assert len(figure.axes) == 3
-    assert "фокального" in figure.axes[0].get_title().lower()
+    assert "источника" in figure.axes[0].get_title().lower()
     assert "darwin" in figure.axes[1].get_title().lower()
     assert "щели" in figure.axes[2].get_title().lower()
     figure.clear()

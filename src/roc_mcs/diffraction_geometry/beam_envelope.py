@@ -16,7 +16,7 @@ import numpy as np
 
 from .detector_assembly import detector_assembly_geometry
 from .instrument_kinematics import InstrumentGeometry, state
-from .xray_tube_source import effective_focal_spot_dimensions_mm
+from .xray_tube_source import INSTALLED_XRAY_TUBE
 
 _EPS = 1.0e-10
 _TPX3_PIXELS = 256
@@ -364,28 +364,41 @@ class BeamPhaseSpaceRays:
 
 
 def tube_focus_geometric_half_divergences_mrad(g: InstrumentGeometry) -> tuple[float, float]:
-    """Return the unfiltered geometric source cone at Si in meridional/sagittal axes.
+    """Return the exact rectangular-source cone in meridional/sagittal axes.
 
-    This is only the cone subtended by the rectangular tube focal spot. It is
-    deliberately NOT applied to the outgoing beam: the Si rocking-curve
-    acceptance (dynamical diffraction) must clip the source phase space first.
-    The projected focus dimensions are full sizes. They are calculated from
-    the installed OD 2275/20 Long Fine Focus preset and take-off angle φ.
-    Azimuth zero places the projected short axis in the meridional plane (the
-    long focal line is sagittal); 90 degrees swaps those roles. This cone is
-    diagnostic only and is not the accepted post-Si divergence.
+    The physical source has independent angles alpha (beam to anode plane),
+    beta (focus orientation in the anode plane), and gamma (mount azimuth about
+    the central ray).  The projected long/short edge vectors are resolved into
+    the instrument meridional/sagittal basis; their absolute half-span sum is
+    the exact axis-aligned support of the projected parallelogram.
+
+    This is the unfiltered geometric cone subtended by the source at Si. It is
+    deliberately NOT applied to the outgoing beam: dynamical diffraction must
+    clip the source phase space first. The legacy 3-degree project-pitch field
+    is not used by this physical calculation.
     """
     distance = float(g.monochromator_source_distance_mm)
-    # The legacy focus_short/long fields describe the anode focal spot and are
-    # no longer used as effective source dimensions.  The installed tube preset
-    # and take-off angle determine the line-focus projection.
-    short, long = effective_focal_spot_dimensions_mm(g.tube_takeoff_angle_deg)
-    angle = math.radians(float(g.monochromator_focus_azimuth_deg))
-    if not all(math.isfinite(value) and value > 0.0 for value in (distance, short, long)):
-        raise ValueError("Расстояние и размеры фокального пятна должны быть положительными")
-    cp, sp = abs(math.cos(angle)), abs(math.sin(angle))
-    half_m = 0.5 * (cp * short + sp * long)
-    half_s = 0.5 * (sp * short + cp * long)
+    long_size = float(INSTALLED_XRAY_TUBE.physical_focus_long_mm)
+    short_size = float(INSTALLED_XRAY_TUBE.physical_focus_short_mm)
+    alpha = math.radians(float(g.source_anode_takeoff_angle_deg))
+    beta = math.radians(float(g.source_focus_beta_deg))
+    gamma = math.radians(float(g.monochromator_focus_azimuth_deg))
+    if not all(math.isfinite(value) and value > 0.0 for value in (distance, short_size, long_size)):
+        raise ValueError("Расстояние и физические размеры фокального пятна должны быть положительными")
+
+    # In the transverse plane: p is rotated by gamma from meridional towards
+    # sagittal; r = p x k gives the orthogonal in-plane transverse direction.
+    p_m, p_s = math.cos(gamma), math.sin(gamma)
+    r_m, r_s = math.sin(gamma), -math.cos(gamma)
+    sin_alpha = math.sin(alpha)
+    cos_beta, sin_beta = math.cos(beta), math.sin(beta)
+
+    long_m = -sin_alpha * cos_beta * p_m - sin_beta * r_m
+    long_s = -sin_alpha * cos_beta * p_s - sin_beta * r_s
+    short_m = -sin_alpha * sin_beta * p_m + cos_beta * r_m
+    short_s = -sin_alpha * sin_beta * p_s + cos_beta * r_s
+    half_m = 0.5 * (long_size * abs(long_m) + short_size * abs(short_m))
+    half_s = 0.5 * (long_size * abs(long_s) + short_size * abs(short_s))
     return (
         math.atan2(half_m, distance) * 1000.0,
         math.atan2(half_s, distance) * 1000.0,

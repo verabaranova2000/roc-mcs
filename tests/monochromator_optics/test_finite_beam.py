@@ -147,13 +147,22 @@ def test_sobol_sampling_is_reproducible_and_reports_replicate_error():
         assert lb.output_fraction_standard_error >= 0.0
 
 
-def test_spatial_source_samples_follow_declared_finite_support_for_uniform_profile():
+def test_spatial_source_samples_follow_physical_anode_support_and_project_exactly():
     result = calculate_optics(MonochromatorOpticsConfig(
-        source_spot_profile="uniform", phase_space_power=9, phase_space_replicates=2,
+        source_long_profile_kind="uniform", source_short_profile_kind="uniform",
+        phase_space_power=9, phase_space_replicates=2,
     ))
     finite = result.finite_beam
-    assert np.max(np.abs(finite.source_short_samples_mm)) <= result.focal_spot_short_mm / 2.0
-    assert np.max(np.abs(finite.source_long_samples_mm)) <= result.focal_spot_long_mm / 2.0
+    assert finite.source_coordinates_are_anode_physical
+    assert np.max(np.abs(finite.source_short_samples_mm)) <= 0.4 / 2.0
+    assert np.max(np.abs(finite.source_long_samples_mm)) <= 12.0 / 2.0
+    # Current installed-profile preset is Line focus (beta=90°): the short
+    # anode edge is foreshortened by sin(alpha), long edge remains 12 mm.
+    projected = finite.source_screen_samples_mm
+    assert np.max(np.abs(projected[:, 0])) <= result.focal_spot_short_mm / 2.0 + 1e-12
+    assert np.max(np.abs(projected[:, 1])) <= result.focal_spot_long_mm / 2.0 + 1e-12
+    assert result.focal_spot_short_mm == pytest.approx(0.4 * np.sin(np.deg2rad(6.0)))
+    assert result.focal_spot_long_mm == pytest.approx(12.0)
 
 
 def test_tangent_plane_solid_angle_jacobian_is_exact_and_normalized_at_origin():
@@ -167,6 +176,28 @@ def test_tangent_plane_solid_angle_jacobian_is_exact_and_normalized_at_origin():
     assert actual[0] == pytest.approx(1.0)
     assert actual[1] == pytest.approx((1.01) ** -1.5)
     assert actual[2] == pytest.approx((1.04) ** -1.5)
+
+
+def test_angular_sampling_is_uniform_in_tangent_slopes_used_by_solid_angle_jacobian():
+    from roc_mcs.monochromator_optics.finite_beam import _sample_angular_directions
+
+    q = np.array(((0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)))
+    central = np.array((1.0, 0.0, 0.0))
+    meridional = np.array((0.0, 1.0, 0.0))
+    sagittal = np.array((0.0, 0.0, 1.0))
+    half_m, half_s = 0.1, 0.2
+    directions, jacobian, u, v = _sample_angular_directions(
+        q, central, meridional, sagittal, half_m, half_s,
+    )
+
+    expected_u = (2.0 * q[:, 0] - 1.0) * np.tan(half_m)
+    expected_v = (2.0 * q[:, 1] - 1.0) * np.tan(half_s)
+    assert u == pytest.approx(expected_u)
+    assert v == pytest.approx(expected_v)
+    assert directions[:, 1] / directions[:, 0] == pytest.approx(u)
+    assert directions[:, 2] / directions[:, 0] == pytest.approx(v)
+    assert jacobian == pytest.approx((1.0 + u * u + v * v) ** -1.5)
+    assert np.linalg.norm(directions, axis=1) == pytest.approx(np.ones(len(q)))
 
 
 def test_tangent_plane_jacobian_rejects_nonfinite_or_mismatched_arrays():
@@ -203,3 +234,20 @@ def test_installed_line_focus_is_projected_from_existing_tube_profile():
     ))
     assert result.focal_spot_short_mm == pytest.approx(0.4 * math.sin(math.radians(3.0)))
     assert result.focal_spot_long_mm == pytest.approx(12.0)
+
+
+def test_source_angular_law_and_self_absorption_are_included_in_finite_beam_weights():
+    baseline = calculate_optics(MonochromatorOpticsConfig(
+        phase_space_power=8, phase_space_replicates=2,
+    )).finite_beam
+    cosine = calculate_optics(MonochromatorOpticsConfig(
+        source_angular_law="cosine_power", source_angular_power=4.0,
+        source_self_absorption_tau=0.25,
+        phase_space_power=8, phase_space_replicates=2,
+    )).finite_beam
+    for a, b in zip(baseline.bundles, cosine.bundles):
+        assert np.all(np.isfinite(b.weights))
+        assert np.all(b.weights >= 0.0)
+        assert np.sum(b.weights) == pytest.approx(1.0)
+        assert np.sum(a.weights) == pytest.approx(1.0)
+        assert not np.allclose(a.weights, b.weights)

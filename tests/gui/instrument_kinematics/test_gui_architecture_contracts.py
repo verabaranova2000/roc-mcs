@@ -426,6 +426,7 @@ def test_autocenter_button_stays_disabled_until_transactional_render_finishes():
 
 def test_installed_mo_tube_parameters_are_in_the_dedicated_settings_page():
     source_model = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "xray_tube_source.py").read_text(encoding="utf-8")
+    source_physics = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "source_model.py").read_text(encoding="utf-8")
     domain = DOMAIN.read_text(encoding="utf-8")
     window = (GUI / "window.py").read_text(encoding="utf-8")
     beam = (ROOT / "src" / "roc_mcs" / "diffraction_geometry" / "beam_envelope.py").read_text(encoding="utf-8")
@@ -435,19 +436,36 @@ def test_installed_mo_tube_parameters_are_in_the_dedicated_settings_page():
     assert "physical_focus_long_mm=12.0" in source_model
     assert 'installed_projection="line"' in source_model
     assert "tube_takeoff_angle_deg: float = 3.0" in domain
+    assert "source_anode_takeoff_angle_deg: float = 6.0" in domain
+    assert "source_focus_beta_deg: float = 90.0" in domain
     assert 'key="xray_tube"' in window
-    assert '"tube_takeoff_angle_deg", "Take-off angle φ"' in window
+    assert '"source_anode_takeoff_angle_deg", "Угол выхода α к поверхности анода"' in window
+    assert '"source_focus_beta_deg", "Ориентация фокуса β в плоскости анода"' in window
+    assert '"monochromator_focus_azimuth_deg", "Монтажный азимут γ вокруг луча"' in window
+    settings_page = window.split('key="xray_tube"', 1)[1].split('key="detector_hardware"', 1)[0]
+    beta_field = settings_page.split('"source_focus_beta_deg"', 1)[1].split('SettingField(', 1)[0]
+    gamma_field = settings_page.split('"monochromator_focus_azimuth_deg"', 1)[1].split('SettingField(', 1)[0]
+    assert "0.0, 179.99" in beta_field
+    assert "-180.0, 180.0" in gamma_field
+    assert '"tube_takeoff_angle_deg", "Legacy-угол прежней огибающей (не α)"' in window
     assert "РЕНТГЕНОВСКАЯ ТРУБКА · Mo" not in window
     assert "instrumentParameter_tube_takeoff_angle_deg" not in window
     assert "_update_tube_projection_display" not in window
-    assert "effective_focal_spot_dimensions_mm" in window
+    assert "effective_focal_spot_dimensions_mm" not in window
+    assert "projector = np.eye(3) - np.outer(f.beam_axis, f.beam_axis)" in source_physics
+    assert "projected_spot" in source_physics
     settings_page = window.split('key="xray_tube"', 1)[1].split('key="detector_hardware"', 1)[0]
-    assert "Физическое пятно не меняется с φ" in settings_page
-    assert "β=0°" in settings_page
+    assert '"monochromator_focus_short_mm"' in settings_page
+    assert '"monochromator_focus_long_mm"' in settings_page
+    assert '"monochromator_focus_azimuth_deg"' in settings_page
+    assert "Физическое пятно" in settings_page
+    assert "реальное выходное окно необходимо сверить" in settings_page
     # Tube geometry is maintained in the common domain model and diagnostics,
     # not reintroduced as a sidebar-specific editor or a fake Line/Point switch.
     assert "ProjectionModeCombo" not in window
-    assert "tube_takeoff_angle_deg" in beam
+    assert "source_anode_takeoff_angle_deg" in beam
+    assert "source_focus_beta_deg" in beam
+    assert "tube_takeoff_angle_deg" not in beam
 
 def test_mo_spectrum_selector_names_oxford_table_and_xraylib_separately():
     source = (GUI / "window.py").read_text(encoding="utf-8")

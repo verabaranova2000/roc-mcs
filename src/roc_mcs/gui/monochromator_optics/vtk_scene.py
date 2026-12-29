@@ -209,6 +209,41 @@ class MonochromatorVTKScene:
         self._add_actor(actor)
         return actor
 
+    def _source_patch(self, corners_world_mm: np.ndarray, center_world_mm: np.ndarray):
+        """Draw the finite rectangular anode patch in its physical world pose."""
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper, vtkActor
+
+        corners = np.asarray(corners_world_mm, dtype=float)
+        center = np.asarray(center_world_mm, dtype=float)
+        if corners.shape != (4, 3) or center.shape != (3,) or not np.isfinite(corners).all():
+            raise ValueError("Геометрия анодного пятна должна иметь форму 4×3 и конечные координаты")
+        points = vtkPoints()
+        for point in corners:
+            points.InsertNextPoint(*map(float, point))
+        polygons = vtkCellArray()
+        polygons.InsertNextCell(4)
+        for index in (0, 1, 3, 2):
+            polygons.InsertCellPoint(index)
+        poly = vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetPolys(polygons)
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        self._property(actor, (0.82, 0.40, 0.16), 0.72, ambient=0.45, diffuse=0.55)
+        actor.GetProperty().SetEdgeVisibility(True)
+        actor.GetProperty().SetEdgeColor(0.25, 0.13, 0.07)
+        actor.GetProperty().SetLineWidth(2.0)
+        self._add_actor(actor)
+        # The marker is deliberately sub-mm: the patch outline, not an enlarged
+        # bead, carries the physical focal-spot dimensions.
+        self._sphere(center, 0.18, (0.18, 0.16, 0.14), 1.0)
+        for first, second in ((0, 1), (1, 3), (3, 2), (2, 0)):
+            self._line(corners[first], corners[second], (0.24, 0.12, 0.05), 1.5, 0.95)
+
     def _crystal(self, vertices: np.ndarray):
         from vtkmodules.vtkCommonCore import vtkPoints
         from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
@@ -353,7 +388,32 @@ class MonochromatorVTKScene:
 
         crystal_center = np.mean(crystal_vertices, axis=0)
         self._crystal(crystal_vertices)
-        self._sphere(result.bragg_trace.source_point + optical_shift, 2.0, (0.22, 0.28, 0.34), 1.0)
+        if result.source_patch_corners_world_mm is not None and result.source_frame is not None:
+            self._source_patch(
+                result.source_patch_corners_world_mm,
+                result.source_frame.center_mm,
+            )
+            # Keep the physical emission axis and anode normal explicit. The
+            # central Bragg ray is a distinct actor; the two are not silently
+            # conflated if a future installation pose model adds misalignment.
+            frame = result.source_frame
+            self._line(frame.center_mm, frame.center_mm + 22.0 * frame.beam_axis,
+                       (0.86, 0.34, 0.08), 2.0, 0.92)
+            self._line(frame.center_mm, frame.center_mm + 15.0 * frame.target_normal,
+                       (0.18, 0.58, 0.72), 1.5, 0.88)
+            self._sphere(frame.center_mm, 0.18, (0.18, 0.16, 0.14), 1.0)
+            source_cfg = result.config.source_model_config()
+            self._text(
+                result.source_frame.center_mm + result.source_frame.target_normal * 2.0,
+                (
+                    "Анод · физическое пятно "
+                    f"{source_cfg.focal_short_mm:.3f}×{source_cfg.focal_long_mm:.3f} мм"
+                ),
+                (0.32, 0.17, 0.08),
+            )
+        else:
+            self._sphere(result.bragg_trace.source_point + optical_shift, 0.25,
+                         (0.22, 0.28, 0.34), 1.0)
         for ray in result.rays:
             self._ray(ray, result)
         if result.finite_beam is not None:

@@ -20,6 +20,9 @@ import math
 import numpy as np
 
 from roc_mcs.diffraction_geometry.beam_profiles import profile_quantile
+from roc_mcs.diffraction_geometry.source_model import (
+    SourceConfig, SourceFrame, angular_weight, projected_spot, sample_source_points,
+)
 from roc_mcs.theory.crystals import get_crystal_model
 from .apertures import capsule_mask
 
@@ -161,6 +164,46 @@ def _solid_angle_jacobian(tan_meridional: np.ndarray, tan_sagittal: np.ndarray) 
     if u.shape != v.shape or not np.isfinite(u).all() or not np.isfinite(v).all():
         raise ValueError("Тангенциальные угловые координаты должны быть конечными массивами одинаковой формы")
     return np.power(1.0 + u * u + v * v, -1.5)
+
+
+def _sample_angular_directions(
+    probabilities: np.ndarray,
+    central: np.ndarray,
+    meridional: np.ndarray,
+    sagittal: np.ndarray,
+    meridional_halfwidth_rad: float,
+    sagittal_halfwidth_rad: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map unit-square Sobol points to a rectangular tangent-slope window.
+
+    The Sobol coordinates are uniform in ``u=tan(delta_m)`` and
+    ``v=tan(delta_s)``, not in the angles themselves. Therefore the exact
+    solid-angle Jacobian returned here is precisely
+    ``dΩ/(du dv)=(1+u²+v²)^(-3/2)`` with no missing secant factors.
+    """
+    q = np.asarray(probabilities, dtype=float)
+    if q.ndim != 2 or q.shape[1] != 2 or not np.isfinite(q).all():
+        raise ValueError("Угловые вероятности должны иметь конечную форму N×2")
+    if np.any((q < 0.0) | (q > 1.0)):
+        raise ValueError("Угловые вероятности должны лежать в [0, 1]")
+    half_m = float(meridional_halfwidth_rad)
+    half_s = float(sagittal_halfwidth_rad)
+    if (not math.isfinite(half_m) or not math.isfinite(half_s)
+            or half_m < 0.0 or half_s < 0.0
+            or half_m >= 0.5 * math.pi or half_s >= 0.5 * math.pi):
+        raise ValueError("Полуширины углового окна должны лежать в [0, π/2)")
+    k = _unit(np.asarray(central, dtype=float), name="центрального луча")
+    m = _unit(np.asarray(meridional, dtype=float), name="меридиональной оси")
+    s = _unit(np.asarray(sagittal, dtype=float), name="сагиттальной оси")
+    if max(abs(float(np.dot(k, m))), abs(float(np.dot(k, s))),
+           abs(float(np.dot(m, s)))) > 2.0e-8:
+        raise ValueError("Центральный луч и поперечные оси должны быть ортонормированы")
+    u = (2.0 * q[:, 0] - 1.0) * math.tan(half_m)
+    v = (2.0 * q[:, 1] - 1.0) * math.tan(half_s)
+    raw = k[None, :] + u[:, None] * m[None, :] + v[:, None] * s[None, :]
+    directions = raw / np.linalg.norm(raw, axis=1, keepdims=True)
+    jacobian = _solid_angle_jacobian(u, v)
+    return directions, jacobian, u, v
 
 
 def _replicate_standard_error(values: np.ndarray) -> float:
@@ -352,12 +395,24 @@ class WavelengthRayBundle:
 
 @dataclass(frozen=True)
 class FiniteBeamResult:
+    # The axes and coordinates below refer to the real rectangular anode patch,
+    # except for the explicitly tagged legacy-Gaussian migration path.
     source_short_axis: np.ndarray
     source_long_axis: np.ndarray
     source_short_samples_mm: np.ndarray
     source_long_samples_mm: np.ndarray
     source_profile: str
     source_focus_azimuth_deg: float
+    source_coordinates_are_anode_physical: bool
+    source_screen_samples_mm: np.ndarray
+    source_patch_corners_world_mm: np.ndarray
+    source_projected_corners_uv_mm: np.ndarray
+    source_center_mm: np.ndarray
+    source_target_normal: np.ndarray
+    source_angular_law: str
+    source_angular_power: float
+    source_self_absorption_tau: float
+    source_focus_view: str
     phase_space_power: int
     phase_space_replicates: int
     phase_space_seed: int
@@ -375,6 +430,7 @@ def calculate_finite_beam(
     config,
     focal_spot_short_mm: float,
     focal_spot_long_mm: float,
+    source_frame: SourceFrame | None = None,
 ) -> FiniteBeamResult | None:
     """Integrate finite focal spot, finite crystal and Darwin acceptance.
 
@@ -391,7 +447,16 @@ def calculate_finite_beam(
     if not config.finite_beam_enabled:
         return None
 
-    profile = str(config.source_spot_profile).lower()
+    source_config: SourceConfig = config.source_model_config()
+    legacy_gaussian = (
+        str(config.source_spot_profile).lower() == "gaussian"
+        and float(config.source_long_profile_fwhm_mm) == 0.0
+        and float(config.source_short_profile_fwhm_mm) == 0.0
+    )
+    profile = (
+        "gaussian" if legacy_gaussian else
+        f"long={source_config.long_profile.kind}, short={source_config.short_profile.kind}"
+    )
     power = int(config.phase_space_power)
     replicates = int(config.phase_space_replicates)
     seed = int(config.phase_space_seed)
@@ -438,15 +503,28 @@ def calculate_finite_beam(
         name="меридиональной оси источника",
     )
     sagittal_source = _unit(np.cross(incident_k1, meridional_source), name="сагиттальной оси источника")
-    azimuth = math.radians(float(config.source_focus_azimuth_deg))
-    short_axis = math.cos(azimuth) * meridional_source + math.sin(azimuth) * sagittal_source
-    long_axis = -math.sin(azimuth) * meridional_source + math.cos(azimuth) * sagittal_source
-    short_axis = _unit(short_axis, name="короткой оси фокального пятна")
-    long_axis = _unit(long_axis, name="длинной оси фокального пятна")
-
     source_center = np.asarray(trace.source_point, dtype=float) + np.array((
         config.crystal_offset_x_mm, config.crystal_offset_y_mm, config.crystal_offset_z_mm,
     ), dtype=float)
+    if source_frame is None:
+        source_frame = source_config.build_frame_aligned(
+            incident_k1, meridional_source, sagittal_source,
+            center_world_mm=source_center,
+            focus_azimuth_deg=float(config.source_focus_azimuth_deg),
+        )
+    source_projection = projected_spot(source_config, source_frame)
+    if legacy_gaussian:
+        # Migration-only compatibility: old JSON files sampled an unbounded
+        # Gaussian in the already projected plane. New calculations must use
+        # finite anode coordinates and independent, finite-support profiles.
+        azimuth = math.radians(float(config.source_focus_azimuth_deg))
+        short_axis = math.cos(azimuth) * meridional_source + math.sin(azimuth) * sagittal_source
+        long_axis = -math.sin(azimuth) * meridional_source + math.cos(azimuth) * sagittal_source
+        short_axis = _unit(short_axis, name="короткой оси legacy-профиля")
+        long_axis = _unit(long_axis, name="длинной оси legacy-профиля")
+    else:
+        short_axis = source_frame.e_short
+        long_axis = source_frame.e_long
     surface_center = np.asarray(trace.surface_center, dtype=float) + np.array((
         config.crystal_offset_x_mm, config.crystal_offset_y_mm, config.crystal_offset_z_mm,
     ), dtype=float)
@@ -464,13 +542,34 @@ def calculate_finite_beam(
 
     source_short_by_rep: list[np.ndarray] = []
     source_long_by_rep: list[np.ndarray] = []
+    source_points_by_rep: list[np.ndarray] = []
+    source_screen_by_rep: list[np.ndarray] = []
     for points in samples_by_replicate:
-        source_short_by_rep.append(profile_quantile(
-            points[:, 0], float(focal_spot_short_mm), profile,
+        if legacy_gaussian:
+            short_coordinates = profile_quantile(
+                points[:, 0], float(focal_spot_short_mm), "gaussian",
+            )
+            long_coordinates = profile_quantile(
+                points[:, 1], float(focal_spot_long_mm), "gaussian",
+            )
+            source_points = (
+                source_center[None, :]
+                + short_coordinates[:, None] * short_axis[None, :]
+                + long_coordinates[:, None] * long_axis[None, :]
+            )
+        else:
+            source_points, long_coordinates, short_coordinates = sample_source_points(
+                source_config, source_frame, points[:, 1], points[:, 0],
+            )
+        delta = source_points - source_center[None, :]
+        screen_samples = np.column_stack((
+            delta @ source_frame.screen_u,
+            delta @ source_frame.screen_v,
         ))
-        source_long_by_rep.append(profile_quantile(
-            points[:, 1], float(focal_spot_long_mm), profile,
-        ))
+        source_short_by_rep.append(np.asarray(short_coordinates, dtype=float))
+        source_long_by_rep.append(np.asarray(long_coordinates, dtype=float))
+        source_points_by_rep.append(np.asarray(source_points, dtype=float))
+        source_screen_by_rep.append(np.asarray(screen_samples, dtype=float))
     slit_x = float(config.slit_position_x_mm)
     output: list[WavelengthRayBundle] = []
 
@@ -492,22 +591,23 @@ def calculate_finite_beam(
         for replicate, samples in enumerate(samples_by_replicate):
             source_short = source_short_by_rep[replicate]
             source_long = source_long_by_rep[replicate]
-            sources = (
-                source_center[None, :]
-                + source_short[:, None] * short_axis[None, :]
-                + source_long[:, None] * long_axis[None, :]
+            sources = source_points_by_rep[replicate]
+            angular_dirs, jacobian, tan_m, tan_s = _sample_angular_directions(
+                samples[:, 2:4], central_incident, meridional, sagittal,
+                meridional_half, sagittal_half,
             )
-            delta_m = (2.0 * samples[:, 2] - 1.0) * meridional_half
-            delta_s = (2.0 * samples[:, 3] - 1.0) * sagittal_half
-            tan_m, tan_s = np.tan(delta_m), np.tan(delta_s)
-            raw_dirs = (
-                central_incident[None, :]
-                + tan_m[:, None] * meridional[None, :]
-                + tan_s[:, None] * sagittal[None, :]
-            )
-            angular_dirs = raw_dirs / np.linalg.norm(raw_dirs, axis=1, keepdims=True)
-            jacobian = _solid_angle_jacobian(tan_m, tan_s)
-            local_weights = jacobian / float(np.sum(jacobian)) / replicates
+            if legacy_gaussian:
+                source_radiance = np.ones_like(jacobian)
+            else:
+                source_radiance = angular_weight(source_config, source_frame, angular_dirs)
+            unnormalized_weights = jacobian * source_radiance
+            weight_sum = float(np.sum(unnormalized_weights))
+            if not math.isfinite(weight_sum) or weight_sum <= 0.0:
+                raise ValueError(
+                    f"Все лучи {name} лежат вне допустимой полусферы источника; "
+                    "проверьте take-off angle, профиль и ориентацию источника."
+                )
+            local_weights = unnormalized_weights / weight_sum / replicates
 
             crystal_points, hit = _intersect_finite_crystal(
                 sources, angular_dirs, surface_center, surface_normal,
@@ -588,6 +688,16 @@ def calculate_finite_beam(
         source_long_samples_mm=source_long_by_rep[0],
         source_profile=profile,
         source_focus_azimuth_deg=float(config.source_focus_azimuth_deg),
+        source_coordinates_are_anode_physical=not legacy_gaussian,
+        source_screen_samples_mm=source_screen_by_rep[0],
+        source_patch_corners_world_mm=source_projection.corners_world_mm,
+        source_projected_corners_uv_mm=source_projection.corners_uv_mm,
+        source_center_mm=source_frame.center_mm.copy(),
+        source_target_normal=source_frame.target_normal.copy(),
+        source_angular_law=source_config.angular_law,
+        source_angular_power=float(source_config.angular_power),
+        source_self_absorption_tau=float(source_config.self_absorption_tau),
+        source_focus_view=source_config.focus_view,
         phase_space_power=power,
         phase_space_replicates=replicates,
         phase_space_seed=seed,

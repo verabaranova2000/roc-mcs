@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 from matplotlib.figure import Figure
-from matplotlib.patches import Circle, FancyBboxPatch, Rectangle
+from matplotlib.patches import Circle, FancyBboxPatch, Polygon, Rectangle
 
 from .model import MonochromatorOpticsResult, OpticalRay
 from .finite_beam import darwin_reflectivity
@@ -40,8 +40,11 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         return _make_finite_diagnostics_figure(result)
 
     cfg = result.config
-    fig = Figure(figsize=(7.4, 5.2), dpi=100, constrained_layout=True)
-    ax = fig.add_subplot(111)
+    # The long instrument axis makes the true-scale side/top views naturally
+    # shallow. Reserve a right-hand legend column and a separate footer instead
+    # of distorting the geometry or laying annotations over the drawing.
+    fig = Figure(figsize=(11.0, 6.0), dpi=100, constrained_layout=False)
+    ax = fig.add_axes((0.08, 0.20, 0.64, 0.70))
     tube_outlet = cfg.collimator_start_x_mm + cfg.collimator_length_mm
     x_right = max(tube_outlet + 80.0, cfg.crystal_to_reference_mm,
                   *(float(ray.crystal_point[0]) + 80.0 for ray in result.rays))
@@ -82,6 +85,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         slit_z = cfg.slit_center_z_mm
         ax.plot((slit_x, slit_x), (slit_z - 7, slit_z + 7), color="#202020", linewidth=1.0,
                 linestyle=":", label="Плоскость щели")
+        _draw_source_patch_projection(result, ax, "a")
         for ray in result.rays:
             style = RAY_STYLES[ray.name]
             source = ray.source_point
@@ -97,7 +101,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         _draw_bundle_projection(result, "a", ax, x_right)
         ax.set_xlim(x_right, -housing_r - 12.0)
         ax.set_ylim(-z_half, z_half)
-        ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.0), borderaxespad=0.0, fontsize=8, framealpha=0.94)
 
     elif panel_key == "b":
         # Cross-section normal to +X at the user-defined aperture plane.
@@ -146,7 +150,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                                 float(np.max(np.abs(finite_points[:, 2]))) * 1.15)
         ax.set_xlim(-reach, reach)
         ax.set_ylim(-reach, reach)
-        ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.0), borderaxespad=0.0, fontsize=8, framealpha=0.94)
 
     else:
         # Top view shows the separation of Kα1/Kα2 for the inherited 90° roll.
@@ -165,6 +169,7 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
                                facecolor="#ffffff", edgecolor="#607d8b", alpha=0.75,
                                linewidth=0.8, linestyle="--", label="Проход Ø18"))
         ax.axvline(slit_x, color="#7f6000", linewidth=0.9, linestyle=":", label="Плоскость щели")
+        _draw_source_patch_projection(result, ax, "c")
         for ray in result.rays:
             style = RAY_STYLES[ray.name]
             source = ray.source_point
@@ -181,13 +186,14 @@ def make_panel_figure(result: MonochromatorOpticsResult, panel_key: str) -> Figu
         _draw_bundle_projection(result, "c", ax, x_right)
         ax.set_xlim(x_right, -housing_r - 12.0)
         ax.set_ylim(-y_span, y_span)
-        ax.legend(loc="upper right", fontsize=7, framealpha=0.9)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.015, 1.0), borderaxespad=0.0, fontsize=8, framealpha=0.94)
 
-    ax.text(0.01, 0.01,
-            "Пунктир = рассчитанная центральная траектория, не прошедшая апертуру. "
-            "Размер щели и положение кристалла внутри корпуса пока условные.",
-            transform=ax.transAxes, ha="left", va="bottom", fontsize=7,
-            bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "alpha": 0.8, "edgecolor": "#999999"})
+    fig.text(
+        0.08, 0.055,
+        "Пунктир — центральная траектория, не прошедшая апертуру. "
+        "Размер щели и положение кристалла внутри корпуса пока условные.",
+        ha="left", va="bottom", fontsize=8, color="#444444",
+    )
     return fig
 
 
@@ -211,6 +217,28 @@ def _representative_bundle_indices(bundle, maximum: int = 48) -> np.ndarray:
         positions = np.linspace(0, candidates.size - 1, maximum).round().astype(int)
         candidates = candidates[positions]
     return candidates
+
+
+def _draw_source_patch_projection(result: MonochromatorOpticsResult, ax, plane: str) -> None:
+    """Draw the actual 3-D anode rectangle in an orthographic LAB projection."""
+    corners = result.source_patch_corners_world_mm
+    if corners is None:
+        return
+    corners = np.asarray(corners, dtype=float)
+    if corners.shape != (4, 3) or not np.isfinite(corners).all():
+        return
+    if plane == "a":
+        coordinates = corners[:, (0, 2)]
+    elif plane == "c":
+        coordinates = corners[:, (0, 1)]
+    else:
+        return
+    ax.add_patch(Polygon(
+        coordinates, closed=True, fill=True,
+        facecolor="#d18b2c", edgecolor="#8c5518",
+        linewidth=1.2, alpha=0.28, zorder=5,
+        label="Физическое пятно на аноде",
+    ))
 
 
 def _draw_bundle_projection(result: MonochromatorOpticsResult, plane: str, ax, x_right: float) -> None:
@@ -271,26 +299,58 @@ def _make_finite_diagnostics_figure(result: MonochromatorOpticsResult) -> Figure
     finite = result.finite_beam
     axes = fig.subplots(1, 3)
     source_ax, rocking_ax, slit_ax = axes
-    # Plot one independent Sobol scramble; source points are direct samples
-    # from the configured spatial intensity profile.
-    source_ax.scatter(
-        finite.source_long_samples_mm, finite.source_short_samples_mm,
-        s=5, alpha=0.45, color="#264653",
-    )
-    source_ax.add_patch(Rectangle(
-        (-result.focal_spot_long_mm / 2.0, -result.focal_spot_short_mm / 2.0),
-        result.focal_spot_long_mm, result.focal_spot_short_mm,
-        fill=False, edgecolor="#264653", linewidth=1.0,
-    ))
-    source_ax.set_title("Источник · проекция фокального пятна")
-    source_ax.set_xlabel("Длинная ось, мм")
-    source_ax.set_ylabel("Короткая ось, мм")
+    # Show the true anode patch projected onto the plane normal to the central
+    # source ray. The screen axes are the source-frame meridional/sagittal axes;
+    # for custom β the outline is a parallelogram, not an assumed rectangle.
+    if finite.source_coordinates_are_anode_physical:
+        screen = finite.source_screen_samples_mm
+        source_ax.scatter(screen[:, 1], screen[:, 0], s=5, alpha=0.42, color="#264653")
+        corners = finite.source_projected_corners_uv_mm[[0, 1, 3, 2]]
+        source_ax.add_patch(Polygon(
+            np.column_stack((corners[:, 1], corners[:, 0])),
+            closed=True, fill=False, edgecolor="#264653", linewidth=1.2,
+        ))
+        coordinate_note = "координаты на аноде → геометрическая проекция"
+    else:
+        # Explicit migration view for old saved Gaussian configurations.
+        source_ax.scatter(
+            finite.source_long_samples_mm, finite.source_short_samples_mm,
+            s=5, alpha=0.42, color="#264653",
+        )
+        source_ax.add_patch(Rectangle(
+            (-result.focal_spot_long_mm / 2.0, -result.focal_spot_short_mm / 2.0),
+            result.focal_spot_long_mm, result.focal_spot_short_mm,
+            fill=False, edgecolor="#264653", linewidth=1.0,
+        ))
+        coordinate_note = "legacy Gaussian: старые координаты в плоскости проекции"
+    source_ax.set_title("Проекция пятна источника", fontsize=10)
+    source_ax.set_xlabel("Экранная координата v · сагиттальная, мм")
+    source_ax.set_ylabel("Экранная координата u · меридиональная, мм")
     source_ax.grid(True, alpha=0.25)
     source_ax.set_aspect("equal", adjustable="datalim")
+    # The projected footprint above remains at a single true physical scale.
+    # A separate, explicitly labelled schematic makes a very slender line-focus
+    # anode patch legible without distorting the projection itself.
+    cfg = result.config.source_model_config()
+    anode_ax = source_ax.inset_axes([0.63, 0.59, 0.32, 0.31])
+    anode_ax.add_patch(Rectangle(
+        (-0.5 * cfg.focal_long_mm, -0.5 * cfg.focal_short_mm),
+        cfg.focal_long_mm, cfg.focal_short_mm,
+        facecolor="#d18b2c", edgecolor="#8c5518", linewidth=1.0, alpha=0.55,
+    ))
+    anode_ax.set_xlim(-0.55 * cfg.focal_long_mm, 0.55 * cfg.focal_long_mm)
+    anode_ax.set_ylim(-0.70 * cfg.focal_short_mm, 0.70 * cfg.focal_short_mm)
+    anode_ax.set_aspect("auto")
+    anode_ax.set_title("Пятно на аноде · схематично", fontsize=7, pad=2)
+    anode_ax.tick_params(labelsize=6, length=2)
+    anode_ax.grid(False)
+    anode_ax.set_facecolor((1.0, 1.0, 1.0, 0.88))
+    for spine in anode_ax.spines.values():
+        spine.set_linewidth(0.6)
     source_ax.text(
         0.02, 0.02,
-        f"{result.focal_spot_short_mm:.5f} × {result.focal_spot_long_mm:.3f} мм\n"
-        f"профиль: {finite.source_profile}; азимут: {finite.source_focus_azimuth_deg:.2f}°",
+        f"Проекции граней: {result.focal_spot_short_mm:.5f} × {result.focal_spot_long_mm:.3f} мм\n"
+        f"{coordinate_note}; γ={finite.source_focus_azimuth_deg:.2f}°",
         transform=source_ax.transAxes, fontsize=8, va="bottom",
     )
 
@@ -316,7 +376,7 @@ def _make_finite_diagnostics_figure(result: MonochromatorOpticsResult) -> Figure
                            linestyle="--", linewidth=0.6, alpha=0.35)
         rocking_ax.axvline(-bundle.darwin_pi_halfwidth_arcsec, color=style["color"],
                            linestyle="--", linewidth=0.6, alpha=0.35)
-    rocking_ax.set_title("Идеальная Darwin / rocking curve")
+    rocking_ax.set_title("Darwin / rocking curve", fontsize=10)
     rocking_ax.set_xlabel("Отклонение от Брэгга, arcsec")
     rocking_ax.set_ylabel("Относительная отражательная способность R")
     rocking_ax.set_ylim(-0.02, 1.04)
@@ -349,7 +409,7 @@ def _make_finite_diagnostics_figure(result: MonochromatorOpticsResult) -> Figure
         style = RAY_STYLES[ray.name]
         slit_ax.scatter(ray.slit_point[1], ray.slit_point[2], color=style["color"],
                         marker="x", s=48, linewidths=1.4, label=f"{style['label']} · центральный")
-    slit_ax.set_title("Фокальное распределение в плоскости щели")
+    slit_ax.set_title("Фокус в плоскости щели", fontsize=10)
     slit_ax.set_xlabel("Y, мм")
     slit_ax.set_ylabel("Z, мм")
     slit_ax.grid(True, alpha=0.25)

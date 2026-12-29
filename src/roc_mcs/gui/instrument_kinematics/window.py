@@ -35,7 +35,7 @@ from roc_mcs.diffraction_geometry.beam_envelope import (
     build_beam_envelope, tube_focus_geometric_half_divergences_mrad,
 )
 from roc_mcs.diffraction_geometry.xray_tube_source import (
-    INSTALLED_XRAY_TUBE, effective_focal_spot_dimensions_mm, tube_profile_summary,
+    INSTALLED_XRAY_TUBE, tube_profile_summary,
 )
 from roc_mcs.diffraction_geometry.sample_alignment import auto_center_transverse_offset
 from roc_mcs.diffraction_geometry.instrument_diffraction import (
@@ -233,9 +233,13 @@ _SETTINGS_PAGE_DESCRIPTIONS = {
     "table": "Вид сверху в отдельном плане (u,v): u=0 — линия стыка plate_lower с лицевой поверхностью кольца; +u направлена от кольца к образцу, +v поперёк пластин. Это плановая система, не локальная система RING. Центр plate_upper и шайб лежит на оси ω при нулевой позе; дальние кромки пластин совмещены. Вертикальная цепочка отсчитывается от нижней грани plate_lower.",
     "omega_stage": "Габарит корпуса вертикальной ступени ω. Его верхняя плоскость является LAB Z=0; ось ω проходит через центр цилиндра.",
     "xray_tube": (
-        "Установленный источник Mo Oxford Diffraction OD 2275/20, Long Fine Focus. "
-        "Здесь задаётся только угол выхода φ; физический размер фокуса и тип фокусировки "
-        "зафиксированы паспортным профилем установленной трубки."
+        "Физическая геометрия источника Mo: размеры 0.4×12 мм берутся из профиля OD 2275/20 Long Fine Focus. "
+        "α — угол центрального луча к плоскости анода; β — ориентация фокуса в плоскости анода "
+        "(0° point focus, 90° line focus); γ — монтажный азимут вокруг центрального луча. "
+        "Важное разделение: старые 3° (tube_takeoff_angle_deg) — legacy-параметр прежней огибающей, "
+        "а не подтверждённый α; новый источник использует отдельное α=6° из опубликованного аналога "
+        "PW2275/20. Аналог и выбранное окно не подтверждены на вашей трубке; все эти значения требуют проверки. "
+        "Проекция выводится из полного 3D-прямоугольника, а не из независимой пары экранных размеров."
     ),
     "detector_hardware": (
         "Конструктивные размеры узла AdvaPIX TPX3 и крепления. Угол, радиальное плечо "
@@ -287,25 +291,69 @@ def _build_instrument_settings_pages() -> tuple[SettingPage, ...]:
         SettingPage(
             key="xray_tube",
             title="Рентгеновская трубка",
-            fields=(SettingField(
-                "tube_takeoff_angle_deg", "Take-off angle φ",
-                0.01, 89.99, 0.1, 2, "°",
-                tooltip=(
-                    "Угол между центральным направлением выходящего рентгеновского пучка "
-                    "и поверхностью анода. Для установленного Line focus короткая "
-                    "эффективная ось равна 0.4·sin(φ), длинная остаётся 12 мм. "
-                    "Текущее значение 3° требует сверки с паспортом/юстировкой именно "
-                    "этого экземпляра."
+            fields=(
+                SettingField(
+                    "monochromator_focus_short_mm", "Физический размер short на аноде",
+                    0.001, 100.0, 0.01, 3, "мм", read_only=True,
+                    tooltip="Зафиксированный размер установленного аппаратного профиля OD 2275/20. Не является размером проекции; редактирование не допускается без паспорта/измерения.",
                 ),
-            ),),
+                SettingField(
+                    "monochromator_focus_long_mm", "Физический размер long на аноде",
+                    0.001, 100.0, 0.01, 3, "мм", read_only=True,
+                    tooltip="Зафиксированный размер установленного аппаратного профиля OD 2275/20. Не является размером проекции.",
+                ),
+                SettingField(
+                    "source_anode_takeoff_angle_deg", "Угол выхода α к поверхности анода",
+                    0.01, 89.99, 0.1, 2, "°",
+                    tooltip=(
+                        "Физический угол между центральным направлением излучения и плоскостью анода. "
+                        "6° взяты из опубликованного аналога Philips/PANalytical PW2275/20; "
+                        "значение не подтверждено измерением именно вашей трубки. Не подменять legacy 3°."
+                    ),
+                ),
+                SettingField(
+                    "source_focus_beta_deg", "Ориентация фокуса β в плоскости анода",
+                    0.0, 179.99, 0.5, 2, "°",
+                    tooltip=(
+                        "β задаёт ориентацию прямоугольного фокуса в плоскости анода, период 180°: "
+                        "β=0° — point-focus, β=90° — line-focus, промежуточные углы — Custom. "
+                        "Текущие 90° сохранены из профиля ROC-MCS; j_lab reference использует 0° "
+                        "для опубликованного point-focus аналога. Фактическое окно трубки нужно сверить."
+                    ),
+                ),
+                SettingField(
+                    "monochromator_focus_azimuth_deg", "Монтажный азимут γ вокруг луча",
+                    -180.0, 180.0, 0.1, 2, "°",
+                    tooltip=(
+                        "Поворот плоскости анода вокруг центрального луча относительно меридиональной/"
+                        "сагиттальной системы; полный азимутальный диапазон ±180°. Не меняет α и β. "
+                        "Текущая 0° — монтажная конвенция, пока не подтверждённая чертежом или измерением."
+                    ),
+                ),
+                SettingField(
+                    "tube_takeoff_angle_deg", "Legacy-угол прежней огибающей (не α)",
+                    0.01, 89.99, 0.1, 2, "°", read_only=True,
+                    tooltip=(
+                        "Историческое поле 3° из старой модели геометрической огибающей. Методика j_lab "
+                        "явно указывает, что это не подтверждённый угол между лучом и анодом. Поле оставлено "
+                        "только для совместимости старых конфигураций; новая физическая модель его не использует."
+                    ),
+                ),
+            ),
             description=(
                 f"Установленный источник: {tube_profile_summary()}. "
-                f"Паспортный размер физического фокуса на аноде: "
+                f"Физическое пятно анода (зафиксированный размер): "
                 f"{INSTALLED_XRAY_TUBE.physical_focus_short_mm:.3f} × "
-                f"{INSTALLED_XRAY_TUBE.physical_focus_long_mm:.3f} мм. "
-                "Физическое пятно не меняется с φ; меняется только его проекция Line focus. "
-                "В модели принято β=0°: короткая ось меридионально, длинная — сагиттально. "
-                "Это монтажная конвенция, которую следует подтвердить по документации или измерению."
+                f"{INSTALLED_XRAY_TUBE.physical_focus_long_mm:.3f} мм; режим — Line focus. "
+                "Здесь задаются независимые физические углы источника: α — угол центрального луча "
+                "к плоскости анода; β — ориентация фокального прямоугольника в плоскости анода "
+                "(0° point focus, 90° line focus); γ — монтажный азимут вокруг центрального луча. "
+                "Текущий профиль ROC-MCS соответствует line focus (β=90°), тогда как reference-модель "
+                "j_lab использует point focus (β=0°); реальное выходное окно необходимо сверить по "
+                "маркировке и документации установленной трубки. α=6° взят из опубликованного аналога, "
+                "а не из измерения именно этой трубки. Старое поле 3° сохранено только для совместимости "
+                "и не является α. Профили интенсивности, угловой закон и параметр самопоглощения "
+                "настраиваются отдельно в модуле оптики монохроматора."
             ),
             icon_name=_SETTINGS_PAGE_ICONS["xray_tube"],
         ),
@@ -2423,8 +2471,15 @@ class InstrumentKinematicsWindow(QMainWindow):
             )
             delta_y, delta_z = mono.sample_plane_separation_mm[1:3]
             focus_m, focus_s = tube_focus_geometric_half_divergences_mrad(self.geometry_model)
-            focus_eff_short, focus_eff_long = effective_focal_spot_dimensions_mm(
-                self.geometry_model.tube_takeoff_angle_deg
+            alpha = math.radians(self.geometry_model.source_anode_takeoff_angle_deg)
+            beta = math.radians(self.geometry_model.source_focus_beta_deg)
+            source_short = INSTALLED_XRAY_TUBE.physical_focus_short_mm
+            source_long = INSTALLED_XRAY_TUBE.physical_focus_long_mm
+            focus_eff_long = source_long * math.sqrt(
+                max(0.0, 1.0 - (math.cos(beta) * math.cos(alpha)) ** 2)
+            )
+            focus_eff_short = source_short * math.sqrt(
+                max(0.0, 1.0 - (math.sin(beta) * math.cos(alpha)) ** 2)
             )
             spectral_source_label = (
                 "Oxford Xcalibur" if mono.spectral_source == "oxford_xcalibur" else "xraylib/NIST"
@@ -2443,9 +2498,11 @@ class InstrumentKinematicsWindow(QMainWindow):
                 f"Трубка {INSTALLED_XRAY_TUBE.model_code} · Line focus; "
                 f"фокус на аноде={INSTALLED_XRAY_TUBE.physical_focus_short_mm:.3f}×"
                 f"{INSTALLED_XRAY_TUBE.physical_focus_long_mm:.3f} мм; "
-                f"φ={self.geometry_model.tube_takeoff_angle_deg:.2f}°; "
-                f"эффективная проекция={focus_eff_short:.5f}×{focus_eff_long:.3f} мм; "
-                f"β={self.geometry_model.monochromator_focus_azimuth_deg:+.1f}°; "
+                f"α={self.geometry_model.source_anode_takeoff_angle_deg:.2f}°; "
+                f"проекция граней={focus_eff_short:.5f}×{focus_eff_long:.3f} мм; "
+                f"β={self.geometry_model.source_focus_beta_deg:.1f}°; "
+                f"γ={self.geometry_model.monochromator_focus_azimuth_deg:+.1f}°; "
+                f"legacy θproj={self.geometry_model.tube_takeoff_angle_deg:.1f}° (не α); "
                 f"нефильтрованный геометрический входной конус на Si: "
                 f"±{focus_m:.2f}/±{focus_s:.2f} мрад (meridional/sagittal). "
                 f"Это НЕ расходимость после Si: угловая acceptance кристалла отдельно не моделируется.\n"

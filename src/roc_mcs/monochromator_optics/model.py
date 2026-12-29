@@ -23,12 +23,11 @@ from roc_mcs.diffraction_geometry.silicon_monochromator import (
     parse_silicon_hkl,
     trace_silicon_bragg_monochromator,
 )
-from roc_mcs.diffraction_geometry.xray_tube_source import (
-    effective_focal_spot_dimensions_mm,
-    tube_profile_summary,
-)
+from roc_mcs.diffraction_geometry.xray_tube_source import INSTALLED_XRAY_TUBE, tube_profile_summary
+from roc_mcs.diffraction_geometry.source_model import ProjectedSpot, SourceFrame, projected_spot
 from .finite_beam import FiniteBeamResult, calculate_finite_beam
 from .apertures import capsule_mask
+from roc_mcs.diffraction_geometry.source_model import Profile1D, SourceConfig
 
 _EPS = 1.0e-12
 
@@ -52,8 +51,10 @@ class MonochromatorOpticsConfig:
     wavelength_source: str = "oxford_xcalibur"
     cell_source: str = "nist_codata_2018"
 
-    # Source preset from the existing ROC-MCS xray_tube_source module.
-    takeoff_angle_deg: float = 3.0
+    # Physical anode take-off alpha. 6° is a published reference analogue;
+    # it is not asserted as metrology of the installed tube. The old 3°
+    # project-pitch field lives separately in InstrumentGeometry.
+    takeoff_angle_deg: float = 6.0
 
     # Finite-focus and ideal dynamical Darwin model. The source dimensions are
     # inherited from the project tube preset; the transverse intensity shape
@@ -61,6 +62,22 @@ class MonochromatorOpticsConfig:
     finite_beam_enabled: bool = True
     source_spot_profile: str = "uniform"
     source_focus_azimuth_deg: float = 0.0
+    # J-Lab finite-anode source model. Physical dimensions are inherited from
+    # the OD 2275/20 hardware profile; alpha, beta and gamma are loaded from
+    # fixed installation geometry. Profile supports are the real anode dimensions,
+    # while FWHM values are independent measured/statistical parameters and are
+    # required for non-uniform profiles. The selected output window is unverified.
+    source_focus_view: str = "line"
+    source_view_azimuth_deg: float | None = 90.0
+    source_long_profile_kind: str | None = None
+    source_short_profile_kind: str | None = None
+    source_long_profile_fwhm_mm: float = 0.0
+    source_short_profile_fwhm_mm: float = 0.0
+    source_long_profile_exponent: float = 4.0
+    source_short_profile_exponent: float = 4.0
+    source_angular_law: str = "isotropic_per_sr"
+    source_angular_power: float = 1.0
+    source_self_absorption_tau: float = 0.0
     # Deprecated tensor-grid settings retained only to load earlier JSON files.
     # The finite-source engine now uses randomized Sobol phase-space integration.
     source_quadrature_order: int = 5
@@ -172,6 +189,12 @@ class MonochromatorOpticsConfig:
             "crystal_offset_y_mm": self.crystal_offset_y_mm,
             "crystal_offset_z_mm": self.crystal_offset_z_mm,
             "source_focus_azimuth_deg": self.source_focus_azimuth_deg,
+            "source_long_profile_fwhm_mm": self.source_long_profile_fwhm_mm,
+            "source_short_profile_fwhm_mm": self.source_short_profile_fwhm_mm,
+            "source_long_profile_exponent": self.source_long_profile_exponent,
+            "source_short_profile_exponent": self.source_short_profile_exponent,
+            "source_angular_power": self.source_angular_power,
+            "source_self_absorption_tau": self.source_self_absorption_tau,
             "detector_roll_deg": self.detector_roll_deg,
         }
         for name, value in finite.items():
@@ -217,8 +240,57 @@ class MonochromatorOpticsConfig:
         object.__setattr__(self, "detector_column_sign", detector_sign)
         if not isinstance(self.detector_apply_collimator, bool):
             raise ValueError("detector_apply_collimator должен быть bool")
+        # ``source_spot_profile`` is the legacy shared profile selector. New
+        # configs use independent long/short profiles; when those keys are
+        # absent, preserve the old selector as an alias for both axes.
         if self.source_spot_profile not in {"uniform", "gaussian"}:
             raise ValueError("source_spot_profile должен быть uniform или gaussian")
+        long_kind = self.source_long_profile_kind
+        short_kind = self.source_short_profile_kind
+        if long_kind is None:
+            long_kind = self.source_spot_profile
+            object.__setattr__(self, "source_long_profile_kind", long_kind)
+        if short_kind is None:
+            short_kind = self.source_spot_profile
+            object.__setattr__(self, "source_short_profile_kind", short_kind)
+        allowed_profiles = {"uniform", "gaussian", "super_gaussian"}
+        if long_kind not in allowed_profiles or short_kind not in allowed_profiles:
+            raise ValueError("Профили длинной/короткой осей должны быть uniform, gaussian или super_gaussian")
+        if long_kind != "uniform" and float(self.source_long_profile_fwhm_mm) <= 0.0:
+            # Backward-compatibility for older saved files that selected a
+            # shared Gaussian profile. Their historical FWHM was the full
+            # projected source width, so retain that interpretation only for
+            # the legacy shared selector. New per-axis profile controls must
+            # provide independent FWHM values explicitly.
+            if self.source_long_profile_kind == self.source_spot_profile and self.source_spot_profile == "gaussian":
+                object.__setattr__(self, "source_long_profile_fwhm_mm", 0.0)
+            else:
+                raise ValueError("Для профиля длинной оси задайте положительный измеренный FWHM")
+        if short_kind != "uniform" and float(self.source_short_profile_fwhm_mm) <= 0.0:
+            if self.source_short_profile_kind == self.source_spot_profile and self.source_spot_profile == "gaussian":
+                object.__setattr__(self, "source_short_profile_fwhm_mm", 0.0)
+            else:
+                raise ValueError("Для профиля короткой оси задайте положительный измеренный FWHM")
+        for name in ("source_long_profile_exponent", "source_short_profile_exponent"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or not 2.0 <= value <= 16.0:
+                raise ValueError(f"{name} должен лежать в диапазоне [2, 16]")
+        if self.source_focus_view not in {"point", "line", "custom"}:
+            raise ValueError("source_focus_view должен быть point, line или custom")
+        if self.source_focus_view == "custom" and self.source_view_azimuth_deg is None:
+            raise ValueError("Для custom source_focus_view задайте source_view_azimuth_deg")
+        if self.source_view_azimuth_deg is not None and not math.isfinite(float(self.source_view_azimuth_deg)):
+            raise ValueError("source_view_azimuth_deg должен быть конечным числом")
+        if self.source_angular_law not in {"isotropic_per_sr", "cosine_power"}:
+            raise ValueError("source_angular_law должен быть isotropic_per_sr или cosine_power")
+        if float(self.source_angular_power) < 0.0 or float(self.source_self_absorption_tau) < 0.0:
+            raise ValueError("Параметры углового закона источника и самопоглощения не могут быть отрицательными")
+        if not all(math.isfinite(float(v)) for v in (
+            self.source_angular_power, self.source_self_absorption_tau,
+            self.source_long_profile_fwhm_mm, self.source_short_profile_fwhm_mm,
+            self.source_long_profile_exponent, self.source_short_profile_exponent,
+        )):
+            raise ValueError("Параметры профиля/излучения источника должны быть конечными")
         if self.polarization not in {"unpolarized", "sigma", "pi"}:
             raise ValueError("polarization должен быть unpolarized, sigma или pi")
         if not 2.0 < self.darwin_span <= 100.0:
@@ -238,6 +310,58 @@ class MonochromatorOpticsConfig:
         if self.cell_source not in {"nist_codata_2018", "xraylib_database"}:
             raise ValueError("Источник параметра решётки должен быть nist_codata_2018 или xraylib_database")
 
+    def source_model_config(self) -> SourceConfig:
+        """Return the validated finite-anode source submodel for this setup."""
+        long_kind = str(self.source_long_profile_kind)
+        short_kind = str(self.source_short_profile_kind)
+        legacy_gaussian = (
+            self.source_spot_profile == "gaussian"
+            and self.source_long_profile_fwhm_mm == 0.0
+            and self.source_short_profile_fwhm_mm == 0.0
+        )
+        if legacy_gaussian:
+            # Historical compatibility: the old code used an unbounded
+            # Gaussian in the already projected plane. Keep that branch only
+            # for old configurations. The migrated profile remains clearly
+            # identified in the calculation summary.
+            long_profile = Profile1D("uniform")
+            short_profile = Profile1D("uniform")
+        else:
+            long_profile = Profile1D(
+                long_kind,
+                None if long_kind == "uniform" else float(self.source_long_profile_fwhm_mm),
+                float(self.source_long_profile_exponent),
+            )
+            short_profile = Profile1D(
+                short_kind,
+                None if short_kind == "uniform" else float(self.source_short_profile_fwhm_mm),
+                float(self.source_short_profile_exponent),
+            )
+        tube = INSTALLED_XRAY_TUBE
+        return SourceConfig(
+            tube_label=(f"{tube.manufacturer} {tube.model_code} · установленный профиль; "
+                        "сверить маркировку"),
+            target_material=tube.anode_material,
+            focal_long_mm=float(tube.physical_focus_long_mm),
+            focal_short_mm=float(tube.physical_focus_short_mm),
+            takeoff_angle_deg=float(self.takeoff_angle_deg),
+            focus_view=self.source_focus_view,
+            view_azimuth_deg=(
+                float(self.source_view_azimuth_deg)
+                if self.source_focus_view == "custom" else None
+            ),
+            # The central Bragg ray is already fixed by the crystal ray tracer.
+            # A free 3-angle source pose would over-parameterize the remaining
+            # orientation about that ray; the one identifiable mount DOF is
+            # source_focus_azimuth_deg, passed to build_frame_aligned below.
+            world_rotation_deg=(0.0, 0.0, 0.0),
+            long_profile=long_profile,
+            short_profile=short_profile,
+            angular_law=self.source_angular_law,
+            angular_power=float(self.source_angular_power),
+            self_absorption_tau=float(self.source_self_absorption_tau),
+        )
+
     @classmethod
     def from_mapping(cls, values: Mapping[str, Any]) -> "MonochromatorOpticsConfig":
         if not isinstance(values, Mapping):
@@ -247,6 +371,15 @@ class MonochromatorOpticsConfig:
         if unknown:
             raise ValueError("Неизвестные параметры конфигурации: " + ", ".join(sorted(map(str, unknown))))
         selected = {key: values[key] for key in allowed if key in values}
+        # Old versions had one shared, unbounded Gaussian selected by
+        # ``source_spot_profile``. Preserve that legacy branch on load; new
+        # configs select finite-support profiles independently per anode axis.
+        if "source_long_profile_kind" not in values and "source_short_profile_kind" not in values:
+            if values.get("source_spot_profile", "uniform") == "gaussian":
+                selected["source_long_profile_kind"] = "gaussian"
+                selected["source_short_profile_kind"] = "gaussian"
+                selected["source_long_profile_fwhm_mm"] = 0.0
+                selected["source_short_profile_fwhm_mm"] = 0.0
         return cls(**selected)
 
 
@@ -283,6 +416,10 @@ class MonochromatorOpticsResult:
     focal_spot_short_mm: float
     focal_spot_long_mm: float
     source_description: str
+    source_frame: SourceFrame | None = None
+    source_patch_corners_world_mm: np.ndarray | None = None
+    source_projected_corners_uv_mm: np.ndarray | None = None
+    source_projected_spot: ProjectedSpot | None = None
     finite_beam: FiniteBeamResult | None = None
     slit_is_drawing_defined: bool = True
     crystal_datum_is_drawing_defined: bool = False
@@ -382,7 +519,26 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
     slit_centre_y = config.slit_center_y_mm
     slit_centre_z = config.slit_center_z_mm
 
-    spot_short, spot_long = effective_focal_spot_dimensions_mm(config.takeoff_angle_deg)
+    source_model = config.source_model_config()
+    incident_k1 = np.asarray(trace.incident_direction_kalpha1, dtype=float)
+    incident_k1 /= np.linalg.norm(incident_k1)
+    lattice_normal = np.asarray(trace.incident_direction_kalpha1, dtype=float) - np.asarray(
+        trace.exit_direction_kalpha1, dtype=float,
+    )
+    lattice_normal /= np.linalg.norm(lattice_normal)
+    meridional = lattice_normal - float(np.dot(lattice_normal, incident_k1)) * incident_k1
+    meridional /= np.linalg.norm(meridional)
+    sagittal = np.cross(incident_k1, meridional)
+    sagittal /= np.linalg.norm(sagittal)
+    source_center = np.asarray(trace.source_point, dtype=float) + source_shift
+    source_frame = source_model.build_frame_aligned(
+        incident_k1, meridional, sagittal,
+        center_world_mm=source_center,
+        focus_azimuth_deg=float(config.source_focus_azimuth_deg),
+    )
+    source_projection = projected_spot(source_model, source_frame)
+    spot_short = source_projection.short_edge_length_mm
+    spot_long = source_projection.long_edge_length_mm
     rays: list[OpticalRay] = []
     definitions = (
         ("Kα₁", trace.wavelength_kalpha1_angstrom, trace.energy_kalpha1_kev,
@@ -427,6 +583,7 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         config=config,
         focal_spot_short_mm=float(spot_short),
         focal_spot_long_mm=float(spot_long),
+        source_frame=source_frame,
     )
 
     return MonochromatorOpticsResult(
@@ -435,7 +592,14 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         rays=tuple(rays),
         focal_spot_short_mm=float(spot_short),
         focal_spot_long_mm=float(spot_long),
-        source_description=tube_profile_summary(),
+        source_description=(
+            tube_profile_summary()
+            + " · физическая геометрия анодного пятна; профиль и закон излучения заданы в настройках"
+        ),
+        source_frame=source_frame,
+        source_patch_corners_world_mm=source_projection.corners_world_mm.copy(),
+        source_projected_corners_uv_mm=source_projection.corners_uv_mm.copy(),
+        source_projected_spot=source_projection,
         finite_beam=finite_beam,
         slit_is_drawing_defined=True,
         crystal_datum_is_drawing_defined=False,
@@ -447,6 +611,45 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
 
 def config_from_mapping(values: Mapping[str, Any]) -> MonochromatorOpticsConfig:
     return MonochromatorOpticsConfig.from_mapping(values)
+
+
+def config_from_installation_mappings(
+    optics_values: Mapping[str, Any],
+    instrument_geometry_values: Mapping[str, Any],
+) -> MonochromatorOpticsConfig:
+    """Load optics parameters while taking physical source geometry from the installation.
+
+    ``instrument_kinematics_nominal.json`` is authoritative for the installed
+    tube's take-off angle and mounting azimuth.  The optics JSON still stores
+    mirrored values for portability/backwards compatibility, but those values
+    must not silently diverge from the fixed-geometry settings.
+    """
+    if not isinstance(optics_values, Mapping) or not isinstance(instrument_geometry_values, Mapping):
+        raise TypeError("Обе конфигурации должны быть отображениями JSON-параметров")
+    merged = dict(optics_values)
+    # Never map the historical 3° project pitch to the physical anode alpha.
+    # Older installation JSON files without the new keys receive the same
+    # explicitly unverified reference priors as the migrated geometry model.
+    alpha = instrument_geometry_values.get("source_anode_takeoff_angle_deg", 6.0)
+    beta = instrument_geometry_values.get("source_focus_beta_deg", 90.0)
+    gamma = instrument_geometry_values.get("monochromator_focus_azimuth_deg",
+                                            merged.get("source_focus_azimuth_deg", 0.0))
+    beta = float(beta)
+    if not math.isfinite(beta) or not 0.0 <= beta <= 180.0:
+        raise ValueError("source_focus_beta_deg должен лежать в диапазоне 0…180°")
+    # The spot axes are unoriented lines. beta=180° is exactly the same
+    # physical rectangle/profile orientation as beta=0°. Canonicalize it.
+    beta = beta % 180.0
+    merged["takeoff_angle_deg"] = alpha
+    merged["source_view_azimuth_deg"] = beta
+    if math.isclose(beta, 0.0, rel_tol=0.0, abs_tol=1.0e-12):
+        merged["source_focus_view"] = "point"
+    elif math.isclose(beta, 90.0, rel_tol=0.0, abs_tol=1.0e-12):
+        merged["source_focus_view"] = "line"
+    else:
+        merged["source_focus_view"] = "custom"
+    merged["source_focus_azimuth_deg"] = gamma
+    return config_from_mapping(merged)
 
 
 def config_to_mapping(config: MonochromatorOpticsConfig) -> dict[str, Any]:

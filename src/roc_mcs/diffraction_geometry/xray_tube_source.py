@@ -1,13 +1,18 @@
 """Installed X-ray tube preset and line-focus projection geometry.
 
-The installed source is an Oxford Diffraction OD 2275/20 Mo tube marked
-LONG FINE FOCUS.  The Long Fine Focus nominal focal spot is represented by
-its dimensions on the anode (0.4 x 12 mm).  The confirmed installed output
-orientation is line focus; the effective projected source is calculated from
-the take-off angle, not entered as a second independent pair of dimensions.
+The ROC-MCS hardware preset identifies an Oxford Diffraction OD 2275/20 Mo
+source as LONG FINE FOCUS, with nominal anode dimensions 0.4 x 12 mm. The
+current product preset preserves the pre-existing line-focus orientation, but
+the exact tube variant and installed output window have not been verified by
+metrology. The literature PW2275/20 point-focus reference in j_lab is a
+different orientation and must not silently overwrite this installation
+preset.
 
-This module contains source hardware data and pure geometry only.  It does
-not model tube spectrum, intensity, heel effect, or dynamical diffraction.
+This module retains the older projected-size helper for compatibility and
+simple diagnostics. The physical source calculation now lives in
+``diffraction_geometry.source_model`` and uses the complete 3-D anode frame.
+This module does not model tube spectrum, absolute photon yield, heel effect,
+or dynamical diffraction.
 """
 from __future__ import annotations
 
@@ -41,8 +46,9 @@ class XRayTubeProfile:
             raise ValueError("Размеры физического фокуса должны быть положительными")
 
 
-# Installed hardware identity. 0.4 x 12 mm is the nominal Long Fine Focus
-# anode spot; the line-focus output direction is fixed by the installed window.
+# Installed hardware identity used by the current ROC-MCS preset. The
+# nominal dimensions are Long Fine Focus; installed_projection is a retained
+# software assumption until the actual tube label/window is checked.
 INSTALLED_XRAY_TUBE = XRayTubeProfile(
     profile_id="oxford_diffraction_od_2275_20_mo_long_fine_focus_line",
     manufacturer="Oxford Diffraction",
@@ -68,9 +74,10 @@ def effective_focal_spot_dimensions_mm(
     For spot/point focus the projection is viewed 90 degrees around the tube:
         (A_short, A_long * sin(phi))
 
-    The application uses ``profile.installed_projection`` (currently line),
-    not a user-selectable display mode.  The optional keyword exists to keep
-    the two textbook projections explicit and independently testable.
+    The helper uses ``profile.installed_projection`` (currently the ROC-MCS
+    line-focus preset). This is not evidence that the actual tube window has
+    been measured. The physical source calculation must use source_model.py;
+    this helper exists for compatibility and elementary projection checks.
     """
     phi = float(takeoff_angle_deg)
     if not math.isfinite(phi) or not 0.0 < phi < 90.0:
