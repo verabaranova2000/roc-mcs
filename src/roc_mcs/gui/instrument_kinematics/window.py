@@ -53,6 +53,7 @@ from roc_mcs.gui.components.paste_aware_spinbox import (
 )
 from roc_mcs.gui.instrument_kinematics.workspace import InstrumentWorkspaceWidget
 from roc_mcs.gui.instrument_kinematics.support_plan_preview import SupportPlanPreview
+from roc_mcs.gui.instrument_kinematics.collimator_chain_preview import CollimatorChainPreview
 from roc_mcs.gui.instrument_kinematics.ring_profile_preview import RingProfilePreview
 from roc_mcs.gui.instrument_kinematics.scan_session import (
     ScanCaptureError, ScanSession, capture_detector_snapshot,
@@ -222,6 +223,8 @@ _SETTINGS_PAGE_ICONS = {
     "table": "settings_table.svg",
     "omega_stage": "settings_omega.svg",
     "xray_tube": "settings_xray_tube.svg",
+    "collimator": "settings_collimator.svg",
+    "monochromator_model": "settings_beam.svg",
     "detector_hardware": "settings_detector.svg",
 }
 
@@ -240,6 +243,24 @@ _SETTINGS_PAGE_DESCRIPTIONS = {
         "а не подтверждённый α; новый источник использует отдельное α=6° из опубликованного аналога "
         "PW2275/20. Аналог и выбранное окно не подтверждены на вашей трубке; все эти значения требуют проверки. "
         "Проекция выводится из полного 3D-прямоугольника, а не из независимой пары экранных размеров."
+    ),
+    "collimator": (
+        "Размерная цепь от оптического датума отражения Si до оси ω проходит через начало "
+        "коллиматора, его длину и расстояние от выходного отверстия до оси ω. Последний размер "
+        "задаётся оператором; зазор от выходного отверстия до ближней кромки цилиндра вычисляется "
+        "как это расстояние минус радиус цилиндра ω. Для текущей сборки зазор измерен как 80 мм, "
+        "радиус цилиндра — 130 мм, поэтому выход→ось ω = 210 мм. Длина прямой трубы 255 мм пока "
+        "восстановлена по масштабу чертежа и остаётся оценочной (ориентировочно ±3 мм). "
+        "Расстояние Si→плоскость образца выводится автоматически и не является независимым регулятором."
+    ),
+    "monochromator_model": (
+        "Настройки численной модели конечного источника и кристалла: окно локального углового "
+        "интегрирования Darwin, поляризация и параметры рандомизированной Sobol-квадратуры. "
+        "Число samples и replicate-погрешность относятся к численной сходимости, а не к полной "
+        "физической неопределённости. Для отзывчивости главная 3D-сцена визуализирует ограниченную "
+        "репрезентативную выборку (не более 2^8 точек × 2 реплики на линию); отдельная оптическая "
+        "модель рассчитывает полную настройку. Текущая модель — идеализированная Darwin-аппроксимация, "
+        "а не полный решатель уравнений Takagi–Taupin."
     ),
     "detector_hardware": (
         "Конструктивные размеры узла AdvaPIX TPX3 и крепления. Угол, радиальное плечо "
@@ -288,6 +309,111 @@ def _build_instrument_settings_pages() -> tuple[SettingPage, ...]:
             ),
         ))
     pages.extend((
+        SettingPage(
+            key="collimator",
+            title="Коллиматор и расстояние до ω",
+            fields=(
+                SettingField(
+                    "collimator_start_x_mm", "Начало прямой трубы от Si-датума",
+                    1.0, 1000.0, 1.0, 1, " мм",
+                    tooltip="Координата заднего торца прямой трубы относительно оптической точки отражения Si. Текущие 96 мм следуют из реконструкции переходного адаптера и должны быть подтверждены сборочным чертежом.",
+                ),
+                SettingField(
+                    "collimator_length_mm", "Длина прямой трубы коллиматора",
+                    10.0, 1000.0, 1.0, 1, " мм",
+                    tooltip="255 мм восстановлены по масштабу чертежа, а не даны единой размерной линией; в геометрии сборки это оценка ±3 мм. Заменить после получения чертежа/измерения.",
+                ),
+                SettingField(
+                    "collimator_bore_diameter_mm", "Световой диаметр круглого канала",
+                    1.0, 100.0, 0.1, 1, " мм",
+                    tooltip="Внутренний диаметр прямой трубы коллиматора. Номинально Ø18 по сборочному чертежу.",
+                ),
+                SettingField(
+                    "collimator_outer_diameter_mm", "Наружный диаметр прямой трубы",
+                    1.0, 150.0, 0.1, 1, " мм",
+                    tooltip="Внешний диаметр круглой трубы коллиматора. Номинально Ø24 по сборочному чертежу.",
+                ),
+                SettingField(
+                    "collimator_slit_position_x_mm", "Положение плоскости щели",
+                    0.1, 1000.0, 0.5, 1, " мм",
+                    tooltip="Координата капсульной щели относительно оптического датума отражения Si; текущая привязка X=95 мм.",
+                ),
+                SettingField(
+                    "collimator_slit_opening_y_mm", "Ширина капсульного окна",
+                    0.1, 100.0, 0.1, 1, " мм",
+                    tooltip="Малая ширина капсульного окна 10 мм по чертежу.",
+                ),
+                SettingField(
+                    "collimator_slit_opening_z_mm", "Полная высота капсульного окна",
+                    0.1, 150.0, 0.1, 1, " мм",
+                    tooltip="Полная высота капсульного окна 27 мм по чертежу; должна быть не меньше ширины.",
+                ),
+                SettingField(
+                    "collimator_slit_center_y_mm", "Смещение центра щели по Y",
+                    -100.0, 100.0, 0.1, 2, " мм",
+                    tooltip="Поперечное положение центра капсульного окна относительно оси круглой трубы.",
+                ),
+                SettingField(
+                    "collimator_slit_center_z_mm", "Смещение центра щели по Z",
+                    -100.0, 100.0, 0.1, 2, " мм",
+                    tooltip="Вертикальное положение центра капсульного окна относительно оси круглой трубы.",
+                ),
+                SettingField(
+                    "collimator_exit_to_omega_axis_mm", "Выходное отверстие → ось ω",
+                    1.0, 3000.0, 1.0, 1, " мм",
+                    tooltip="Задаваемый пользователем осевой размер от плоскости выходного отверстия коллиматора до вертикальной оси ω. Для текущего измерения: 80 мм от выходного отверстия до ближней кромки цилиндра + радиус цилиндра 130 мм = 210 мм.",
+                ),
+                SettingField(
+                    "collimator_exit_to_omega_clearance_mm", "Выход → ближняя кромка цилиндра · расчёт",
+                    0.1, 2000.0, 0.5, 1, " мм", read_only=True,
+                    tooltip="Вычисляется как расстояние выход→ось ω минус omega_stage_radius_mm. Сейчас 210−130=80 мм — ваш измеренный зазор.",
+                ),
+                SettingField(
+                    "monochromator_to_sample_mm", "Оптический датум Si → плоскость образца · расчёт",
+                    1.0, 5000.0, 1.0, 1, " мм", read_only=True,
+                    tooltip="Производная сумма: collimator_start_x_mm + collimator_length_mm + collimator_exit_to_omega_axis_mm. Текущее значение 96+255+210=561 мм. Плоскость образца X=0 проходит через ось ω.",
+                ),
+                SettingField(
+                    "monochromator_housing_outer_diameter_mm", "Наружный диаметр корпуса",
+                    1.0, 300.0, 0.5, 1, " мм",
+                    tooltip="Номинально Ø103 по сборочному чертежу корпуса.",
+                ),
+                SettingField(
+                    "monochromator_housing_height_mm", "Высота корпуса",
+                    1.0, 300.0, 0.5, 1, " мм",
+                    tooltip="Номинально 71,5 мм по сборочному чертежу корпуса.",
+                ),
+                SettingField(
+                    "monochromator_housing_cover_width_mm", "Ширина крышки/площадки корпуса",
+                    1.0, 200.0, 0.5, 1, " мм",
+                    tooltip="Размер 62 мм из текущей реконструкции узла. Проверить по деталировочному чертежу.",
+                ),
+            ),
+            description=_SETTINGS_PAGE_DESCRIPTIONS["collimator"],
+            icon_name=_SETTINGS_PAGE_ICONS["collimator"],
+            preview_factory=CollimatorChainPreview,
+        ),
+        SettingPage(
+            key="monochromator_model",
+            title="Физическая модель монохроматора",
+            fields=(
+                SettingField("monochromator_finite_beam_enabled", "Рассчитывать конечный фокус и Darwin-отклик", kind="boolean",
+                             tooltip="Включает конечную модель фазового пространства источника, попадания на конечную пластину, Darwin-веса, щель и круглый канал коллиматора в отдельном оптическом расчёте."),
+                SettingField("monochromator_darwin_span", "Полуширина локального углового окна", 1.0, 40.0, 0.5, 1, "× Darwin",
+                             tooltip="Предел локального углового окна численного интегрирования в единицах полуширины Darwin-профиля."),
+                SettingField("monochromator_polarization", "Поляризация", kind="choice",
+                             options=(("Неполяризованная", "unpolarized"), ("σ", "sigma"), ("π", "pi")),
+                             tooltip="Выбор σ/π-отклика или среднего для неполяризованного пучка в используемой модели Darwin."),
+                SettingField("monochromator_phase_space_power", "Показатель Sobol 2ⁿ", 8.0, 15.0, 1.0, 0, "", kind="integer",
+                             tooltip="Число квазислучайных точек на реплику: N=2ⁿ. В главной 3D-сцене для отзывчивости строится визуальная выборка до 2⁸×2 реплик; отдельная оптическая модель использует полную заданную точность."),
+                SettingField("monochromator_phase_space_replicates", "Число независимых рандомизированных реплик", 2.0, 16.0, 1.0, 0, "", kind="integer",
+                             tooltip="Число scrambled Sobol реплик для оценки численной стандартной ошибки. В главной сцене визуальная выборка ограничена двумя репликами."),
+                SettingField("monochromator_phase_space_seed", "Seed генератора Sobol", 0.0, 2147483647.0, 1.0, 0, "", kind="integer",
+                             tooltip="Фиксированный seed обеспечивает воспроизводимое численное интегрирование."),
+            ),
+            description=_SETTINGS_PAGE_DESCRIPTIONS["monochromator_model"],
+            icon_name=_SETTINGS_PAGE_ICONS["monochromator_model"],
+        ),
         SettingPage(
             key="xray_tube",
             title="Рентгеновская трубка",
@@ -338,6 +464,51 @@ def _build_instrument_settings_pages() -> tuple[SettingPage, ...]:
                         "явно указывает, что это не подтверждённый угол между лучом и анодом. Поле оставлено "
                         "только для совместимости старых конфигураций; новая физическая модель его не использует."
                     ),
+                ),
+                SettingField(
+                    "monochromator_source_long_profile_kind", "Распределение интенсивности вдоль длинной оси",
+                    kind="choice", options=(("Равномерное", "uniform"), ("Гауссово", "gaussian"), ("Супергауссово", "super_gaussian")),
+                    tooltip="Форма пространственного распределения вдоль длинной оси анодного фокуса. Не выбирать Gaussian/Super-Gaussian без измеренного FWHM или обоснованного профиля.",
+                ),
+                SettingField(
+                    "monochromator_source_long_profile_fwhm_mm", "FWHM длинной оси анодного профиля",
+                    0.0, 20.0, 0.01, 3, " мм",
+                    tooltip="Измеренная полная ширина на половине максимума длинной оси. Требуется положительное значение для Gaussian/Super-Gaussian.",
+                ),
+                SettingField(
+                    "monochromator_source_long_profile_exponent", "Показатель супергауссового профиля · long",
+                    0.1, 20.0, 0.1, 2, "",
+                    tooltip="Показатель экспоненты для super_gaussian; не влияет на uniform/Gaussian.",
+                ),
+                SettingField(
+                    "monochromator_source_short_profile_kind", "Распределение интенсивности вдоль короткой оси",
+                    kind="choice", options=(("Равномерное", "uniform"), ("Гауссово", "gaussian"), ("Супергауссово", "super_gaussian")),
+                    tooltip="Форма пространственного распределения вдоль короткой оси анодного фокуса. Не выбирать Gaussian/Super-Gaussian без измеренного FWHM или обоснованного профиля.",
+                ),
+                SettingField(
+                    "monochromator_source_short_profile_fwhm_mm", "FWHM короткой оси анодного профиля",
+                    0.0, 2.0, 0.001, 3, " мм",
+                    tooltip="Измеренная полная ширина на половине максимума короткой оси. Требуется положительное значение для Gaussian/Super-Gaussian.",
+                ),
+                SettingField(
+                    "monochromator_source_short_profile_exponent", "Показатель супергауссового профиля · short",
+                    0.1, 20.0, 0.1, 2, "",
+                    tooltip="Показатель экспоненты для super_gaussian; не влияет на uniform/Gaussian.",
+                ),
+                SettingField(
+                    "monochromator_source_angular_law", "Угловой закон излучения",
+                    kind="choice", options=(("Изотропный на стерадиан", "isotropic_per_sr"), ("cosⁿ(θ)", "cosine_power")),
+                    tooltip="isotropic_per_sr — равномерная яркость на единицу телесного угла в выходной полусфере. cosine_power — альтернативный чувствительный закон cosⁿθ, не утверждаемый как измеренное свойство трубки.",
+                ),
+                SettingField(
+                    "monochromator_source_angular_power", "Степень углового закона n",
+                    0.0, 20.0, 0.1, 2, "",
+                    tooltip="Показатель n для cosine_power; при isotropic_per_sr игнорируется.",
+                ),
+                SettingField(
+                    "monochromator_source_self_absorption_tau", "Параметр самопоглощения τ",
+                    0.0, 10.0, 0.01, 3, "",
+                    tooltip="Безразмерный параметр чувствительности для фактора самопоглощения; τ=0 выключает эту поправку. Не выставлять без материала/геометрии анода.",
                 ),
             ),
             description=(
@@ -687,6 +858,7 @@ class InstrumentKinematicsWindow(QMainWindow):
         # model value after every Apply and make the field appear immutable.
         derived_keys = {
             "omega_stage_top_clearance_mm", "ring_to_sample_mm",
+            "collimator_exit_to_omega_clearance_mm", "monochromator_to_sample_mm",
             "plate_lower_far_edge_mm", "plate_lower_corner_cut_mm",
             "plate_upper_corner_cut_mm", "ring_face_to_omega_axis_mm",
             "washer_lower_outer_radius_mm", "washer_lower_outer_diameter_mm",
@@ -709,6 +881,10 @@ class InstrumentKinematicsWindow(QMainWindow):
 
         self.geometry_model = candidate
         self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        # Reflect normalized and derived values (notably the collimator-to-ω
+        # dimension chain) back into the open dialog without emitting edits.
+        if self._settings_dialog is not None:
+            self._settings_dialog.set_values(asdict(candidate))
         self._pending_auto_center_feedback = None
         self._sync_parameter_controls(candidate)
         self._mark_diffraction_result_stale("изменена фиксированная геометрия установки")
@@ -899,6 +1075,23 @@ class InstrumentKinematicsWindow(QMainWindow):
         )
         mono_layout.addWidget(self._mono_enabled_checkbox)
 
+        self._mono_assembly_checkbox = QCheckBox(
+            "Показывать корпус и коллиматор", monochromator.body
+        )
+        self._mono_assembly_checkbox.setObjectName("instrumentMonochromatorAssemblyVisible")
+        self._mono_assembly_checkbox.setChecked(self.geometry_model.monochromator_assembly_visible)
+        self._mono_assembly_checkbox.setToolTip(
+            "Показывает/скрывает только механическую сборку корпуса монохроматора, переходного "
+            "адаптера и трубы коллиматора. Кристалл Si, источник, центральные лучи и расчёты "
+            "остаются включёнными и не изменяются."
+        )
+        self._mono_assembly_checkbox.toggled.connect(
+            lambda value: self._on_monochromator_parameter_changed(
+                "monochromator_assembly_visible", bool(value)
+            )
+        )
+        mono_layout.addWidget(self._mono_assembly_checkbox)
+
         mono_form_host = QWidget(monochromator.body)
         mono_form = QFormLayout(mono_form_host)
         mono_form.setContentsMargins(2, 1, 2, 1)
@@ -1031,7 +1224,14 @@ class InstrumentKinematicsWindow(QMainWindow):
             spin.setFixedWidth(112)
             spin.setSuffix(suffix)
             spin.setValue(float(getattr(self.geometry_model, key)))
-            spin.setToolTip(tooltip)
+            if key == "monochromator_to_sample_mm":
+                spin.setReadOnly(True)
+                spin.setToolTip(
+                    "Вычисляемая размерная цепь: начало коллиматора + его длина + расстояние "
+                    "от выходного отверстия до оси ω. Изменяйте эти параметры в настройках коллиматора."
+                )
+            else:
+                spin.setToolTip(tooltip)
             spin.setObjectName(f"instrumentParameter_{key}")
             spin.valueChanged.connect(
                 lambda value, parameter=key: self._on_monochromator_parameter_changed(parameter, float(value))
@@ -2356,6 +2556,10 @@ class InstrumentKinematicsWindow(QMainWindow):
                 self._mono_enabled_checkbox.blockSignals(True)
                 self._mono_enabled_checkbox.setChecked(bool(geometry.monochromator_enabled))
                 self._mono_enabled_checkbox.blockSignals(False)
+            if hasattr(self, "_mono_assembly_checkbox"):
+                self._mono_assembly_checkbox.blockSignals(True)
+                self._mono_assembly_checkbox.setChecked(bool(geometry.monochromator_assembly_visible))
+                self._mono_assembly_checkbox.blockSignals(False)
             if hasattr(self, "_mono_hkl_combo"):
                 self._mono_hkl_combo.blockSignals(True)
                 self._mono_hkl_combo.setCurrentText(str(geometry.monochromator_hkl))

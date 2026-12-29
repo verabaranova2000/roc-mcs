@@ -14,7 +14,7 @@ from typing import Callable, Iterable, Mapping, Any
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
     QStackedWidget, QVBoxLayout, QWidget, QAbstractSpinBox, QApplication,
 )
@@ -33,8 +33,9 @@ class SettingField:
     decimals: int = 2
     suffix: str = ""
     tooltip: str = ""
-    kind: str = "number"  # number | boolean
+    kind: str = "number"  # number | integer | boolean | choice
     read_only: bool = False
+    options: tuple[tuple[str, str], ...] = ()  # (display label, stored value)
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,10 @@ class SettingsDialog(QDialog):
             self._theme = "dark"
         self._theme_palette = dict(theme_palette or _FALLBACK_PALETTES[self._theme])
         self._editors: dict[str, QWidget] = {}
+        self._integer_field_keys = {
+            field.key for page in self._pages for field in page.fields
+            if field.kind == "integer"
+        }
         self._rows: dict[str, QWidget] = {}
         self._page_previews: dict[str, QWidget] = {}
         self._page_items: list[QListWidgetItem] = []
@@ -171,7 +176,12 @@ class SettingsDialog(QDialog):
         # consumes, so a mouse-wheel edit does not serialize/read every
         # settings control or recompute unrelated previews.
         for key, editor in self._editors.items():
-            signal = editor.toggled if isinstance(editor, QCheckBox) else editor.valueChanged
+            if isinstance(editor, QCheckBox):
+                signal = editor.toggled
+            elif isinstance(editor, QComboBox):
+                signal = editor.currentIndexChanged
+            else:
+                signal = editor.valueChanged
             signal.connect(
                 lambda _value=None, field_key=key:
                     self._refresh_page_previews(changed_key=field_key)
@@ -273,6 +283,14 @@ class SettingsDialog(QDialog):
                 editor.setObjectName(f"setting_{field.key}")
                 editor.setTristate(False)
                 editor.setToolTip(field.tooltip)
+            elif field.kind == "choice":
+                if not field.options:
+                    raise ValueError(f"Для поля выбора {field.key} не заданы options")
+                editor = QComboBox(row)
+                editor.setObjectName(f"setting_{field.key}")
+                for option_label, option_value in field.options:
+                    editor.addItem(str(option_label), str(option_value))
+                editor.setToolTip(field.tooltip)
             else:
                 editor = QDoubleSpinBox(row)
                 editor.setObjectName(f"setting_{field.key}")
@@ -302,8 +320,14 @@ class SettingsDialog(QDialog):
         for key, editor in self._editors.items():
             if isinstance(editor, QCheckBox):
                 result[key] = editor.isChecked()
+            elif isinstance(editor, QComboBox):
+                result[key] = editor.currentData()
             else:
-                result[key] = float(editor.value())
+                numeric_value = float(editor.value())
+                result[key] = (
+                    int(round(numeric_value))
+                    if key in self._integer_field_keys else numeric_value
+                )
         return result
 
     def set_values(self, values: Mapping[str, Any]) -> None:
@@ -313,6 +337,9 @@ class SettingsDialog(QDialog):
             editor.blockSignals(True)
             if isinstance(editor, QCheckBox):
                 editor.setChecked(bool(values[key]))
+            elif isinstance(editor, QComboBox):
+                index = editor.findData(str(values[key]))
+                editor.setCurrentIndex(max(index, 0))
             else:
                 editor.setValue(float(values[key]))
             editor.blockSignals(False)
@@ -339,10 +366,12 @@ class SettingsDialog(QDialog):
                     editor = self._editors.get(key)
                     if editor is None:
                         continue
-                    values[key] = (
-                        editor.isChecked() if isinstance(editor, QCheckBox)
-                        else float(editor.value())
-                    )
+                    if isinstance(editor, QCheckBox):
+                        values[key] = editor.isChecked()
+                    elif isinstance(editor, QComboBox):
+                        values[key] = editor.currentData()
+                    else:
+                        values[key] = float(editor.value())
             setter = getattr(preview, "set_parameters", None)
             if callable(setter):
                 setter(values)

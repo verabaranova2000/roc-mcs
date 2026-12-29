@@ -19,25 +19,49 @@ os.environ.setdefault("QT_API", "pyqt6")
 os.environ.setdefault("PYTHONUTF8", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
+from roc_mcs.diffraction_geometry.instrument_kinematics import geometry_from_mapping  # noqa: E402
+from roc_mcs.monochromator_optics.instrument_adapter import (  # noqa: E402
+    optics_config_from_instrument,
+)
 from roc_mcs.monochromator_optics.model import (  # noqa: E402
     MonochromatorOpticsConfig,
     calculate_optics,
-    config_from_installation_mappings,
 )
 from roc_mcs.monochromator_optics.plotting import export_optics_png  # noqa: E402
 
-DEFAULT_CONFIG = ROOT / "config" / "monochromator_optics_nominal.json"
 INSTALLATION_CONFIG = ROOT / "config" / "instrument_kinematics_nominal.json"
+DEFAULT_CONFIG = INSTALLATION_CONFIG
 
 
 def load_config(path: Path) -> MonochromatorOpticsConfig:
-    data = json.loads(path.expanduser().read_text(encoding="utf-8-sig"))
+    """Load optics only through the canonical instrument geometry.
+
+    This entry point intentionally no longer merges a second monochromator
+    JSON with a tube JSON. Both workbenches now consume the same installation
+    configuration and the same adapter mapping.
+    """
+    config_path = path.expanduser().resolve()
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        raise ValueError(f"Не удалось прочитать конфигурацию установки {config_path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError("Файл конфигурации должен содержать JSON-объект")
-    installation_data = json.loads(INSTALLATION_CONFIG.read_text(encoding="utf-8-sig"))
-    if not isinstance(installation_data, dict):
-        raise ValueError("Файл фиксированной геометрии должен содержать JSON-объект")
-    return config_from_installation_mappings(data, installation_data)
+        raise ValueError("Файл конфигурации установки должен содержать JSON-объект")
+    required_keys = {"monochromator_hkl", "omega_stage_radius_mm"}
+    if not required_keys.issubset(data):
+        raise ValueError(
+            "Для отдельного окна оптики теперь используется единая конфигурация "
+            "instrument_kinematics_nominal.json. Старый monochromator_optics_nominal.json "
+            "содержит независимые/устаревшие параметры и больше не является источником истины. "
+            "Передайте --config config/instrument_kinematics_nominal.json или файл той же схемы."
+        )
+    geometry, _migration_notices = geometry_from_mapping(data)
+    if not geometry.monochromator_enabled:
+        raise ValueError(
+            "В конфигурации установки monochromator_enabled=false; включите монохроматор "
+            "в главной модели, чтобы открыть его отдельную визуализацию."
+        )
+    return optics_config_from_instrument(geometry)
 
 
 def self_test(config: MonochromatorOpticsConfig) -> None:
@@ -88,6 +112,10 @@ def self_test(config: MonochromatorOpticsConfig) -> None:
                   f"± {bundle.fraction_of_reflected_after_system_standard_error:.3%}.")
     print("NOTE: throughput is relative to the configured local angular window, not absolute tube flux.")
     print("NOTE: ± values are replicate-based randomized-QMC standard errors, not total physical uncertainty.")
+    print("MODEL SCOPE: finite-beam directions use surface-parallel wavevector matching and the "
+          "asymmetric angular factor b. The reflectivity remains the lossless thick-perfect-crystal "
+          "Darwin approximation; susceptibility refraction, absorption, strain/thermal fields and "
+          "the full Takagi–Taupin wavefield are not solved.")
 
 
 def math_is_positive(*values: float) -> bool:
@@ -96,16 +124,16 @@ def math_is_positive(*values: float) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Отдельная модель монохроматора ROC-MCS: конечный фокус, Darwin-отражение, щель и выходной коллиматор Mo Kα"
+        description="Отдельная визуализация общей модели ROC-MCS; параметры берутся из instrument_kinematics_nominal.json"
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
-                        help="JSON-конфигурация оптической и механической модели")
+                        help="Единая JSON-конфигурация установки instrument_kinematics (не legacy optics JSON)")
     parser.add_argument("--self-test", action="store_true",
                         help="Проверить численные инварианты без запуска GUI")
     parser.add_argument("--export-png", type=Path, default=None,
                         help="Сохранить три ортогональные проекции A/B/C в PNG без запуска GUI")
     parser.add_argument("--check-config", action="store_true",
-                        help="Проверить JSON/параметры без запуска GUI и расчёта xraylib")
+                        help="Проверить JSON/параметры без запуска GUI (для включённого Si требуется xraylib)")
     args = parser.parse_args(argv)
 
     try:

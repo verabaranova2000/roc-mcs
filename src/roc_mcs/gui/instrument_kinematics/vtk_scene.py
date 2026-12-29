@@ -8,8 +8,9 @@ lighting, camera state and interaction-facing commands; it does not contain a
 second kinematic model.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections import OrderedDict
+from threading import RLock
 import math
 import time
 from typing import Any
@@ -259,6 +260,112 @@ def _cylindrical_scale_labels(
     return tuple(labels)
 
 
+_MONO_ASSEMBLY_CACHE_LOCK = RLock()
+_MONO_ASSEMBLY_CACHE: OrderedDict[tuple, Any] = OrderedDict()
+_MONO_ASSEMBLY_CACHE_MAXSIZE = 8
+_MONO_OPTICS_CACHE_LOCK = RLock()
+_MONO_OPTICS_CACHE: OrderedDict[tuple, Any] = OrderedDict()
+_MONO_OPTICS_CACHE_MAXSIZE = 3
+_MONO_SCENE_MAX_PHASE_SPACE_POWER = 8
+_MONO_SCENE_MAX_REPLICATES = 2
+_MONO_SCENE_RAYS_PER_BRANCH = 12
+
+
+def _cached_monochromator_optics(config):
+    """Cache the deterministic central/preview optics calculation by exact config."""
+    key = tuple((name, getattr(config, name)) for name in config.__dataclass_fields__)
+    with _MONO_OPTICS_CACHE_LOCK:
+        cached = _MONO_OPTICS_CACHE.get(key)
+        if cached is not None:
+            _MONO_OPTICS_CACHE.move_to_end(key)
+            return cached
+    from roc_mcs.monochromator_optics.model import calculate_optics
+    result = calculate_optics(config)
+    with _MONO_OPTICS_CACHE_LOCK:
+        existing = _MONO_OPTICS_CACHE.get(key)
+        if existing is not None:
+            _MONO_OPTICS_CACHE.move_to_end(key)
+            return existing
+        _MONO_OPTICS_CACHE[key] = result
+        while len(_MONO_OPTICS_CACHE) > _MONO_OPTICS_CACHE_MAXSIZE:
+            _MONO_OPTICS_CACHE.popitem(last=False)
+    return result
+
+
+def _cached_monochromator_assembly(config, crystal_vertices: np.ndarray):
+    """Return the immutable-by-convention parametric assembly for this exact input."""
+    vertices = np.asarray(crystal_vertices, dtype=np.float64)
+    config_key = tuple(
+        (name, getattr(config, name))
+        for name in config.__dataclass_fields__
+    )
+    key = (config_key, vertices.shape, vertices.tobytes())
+    with _MONO_ASSEMBLY_CACHE_LOCK:
+        cached = _MONO_ASSEMBLY_CACHE.get(key)
+        if cached is not None:
+            _MONO_ASSEMBLY_CACHE.move_to_end(key)
+            return cached
+    from roc_mcs.monochromator_optics.parametric_assembly import build_parametric_assembly
+    assembly = build_parametric_assembly(config, vertices)
+    with _MONO_ASSEMBLY_CACHE_LOCK:
+        existing = _MONO_ASSEMBLY_CACHE.get(key)
+        if existing is not None:
+            _MONO_ASSEMBLY_CACHE.move_to_end(key)
+            return existing
+        _MONO_ASSEMBLY_CACHE[key] = assembly
+        while len(_MONO_ASSEMBLY_CACHE) > _MONO_ASSEMBLY_CACHE_MAXSIZE:
+            _MONO_ASSEMBLY_CACHE.popitem(last=False)
+    return assembly
+
+
+def _collimator_ray_terminal_point(origin, direction, config) -> tuple[np.ndarray, bool]:
+    """Clip a central ray to the straight circular-bore interval.
+
+    Return (endpoint, accepted). For a rejected ray the endpoint is the first
+    geometric contact with the entrance rim or inner bore wall, never a point
+    beyond an obstruction.
+    """
+    p = np.asarray(origin, dtype=float)
+    d = np.asarray(direction, dtype=float)
+    if p.shape != (3,) or d.shape != (3,) or not np.isfinite(p).all() or not np.isfinite(d).all():
+        raise ValueError("Центральный луч коллиматора должен иметь конечные 3D-векторы")
+    norm = float(np.linalg.norm(d))
+    if norm <= 1e-14 or float(d[0]) <= 1e-14:
+        raise ValueError("Луч не направлен вперёд через прямой коллиматор")
+    d = d / norm
+    x_start = max(float(config.collimator_start_x_mm), float(p[0]))
+    x_end = float(config.collimator_start_x_mm + config.collimator_length_mm)
+    if x_end <= x_start:
+        raise ValueError("Выходной торец коллиматора расположен до точки отражения")
+    at_start = p + ((x_start - p[0]) / d[0]) * d
+    at_end = p + ((x_end - p[0]) / d[0]) * d
+    radius = 0.5 * float(config.collimator_bore_diameter_mm)
+    radial_start = float(np.hypot(at_start[1], at_start[2]))
+    radial_end = float(np.hypot(at_end[1], at_end[2]))
+    if radial_start > radius + 1e-10:
+        return at_start, False
+    if radial_end <= radius + 1e-10:
+        return at_end, True
+
+    # Solve |r0 + s*r'|^2 = R^2 for the first positive exit from the bore.
+    slope = np.array((d[1] / d[0], d[2] / d[0]), dtype=float)
+    transverse = np.array((at_start[1], at_start[2]), dtype=float)
+    a = float(np.dot(slope, slope))
+    b = 2.0 * float(np.dot(transverse, slope))
+    c = float(np.dot(transverse, transverse) - radius * radius)
+    if a <= 1e-24:
+        return at_start, False
+    discriminant = max(b * b - 4.0 * a * c, 0.0)
+    roots = ((-b - math.sqrt(discriminant)) / (2.0 * a),
+             (-b + math.sqrt(discriminant)) / (2.0 * a))
+    positive = [value for value in roots if value >= -1e-10]
+    if not positive:
+        return at_start, False
+    delta_x = max(0.0, min(positive))
+    hit = at_start + np.array((delta_x, delta_x * slope[0], delta_x * slope[1]))
+    return hit, False
+
+
 def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSceneData:
     """Build exact render primitives from the shared, validated instrument model.
 
@@ -278,6 +385,9 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         plate_lower_outline_sample_mm, plate_upper_outline_sample_mm,
         support_assembly_dimensions,
     )
+    from roc_mcs.diffraction_geometry.xray_tube_source import INSTALLED_XRAY_TUBE
+    INSTALLED_SOURCE_FOCUS_SHORT_MM = float(INSTALLED_XRAY_TUBE.physical_focus_short_mm)
+    INSTALLED_SOURCE_FOCUS_LONG_MM = float(INSTALLED_XRAY_TUBE.physical_focus_long_mm)
     from roc_mcs.gui.instrument_kinematics.plotting import (
         BOX_FACES, _beam_envelope_extent_points,
         _detector_front_panel_frame_faces, _detector_geometry,
@@ -314,6 +424,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     translucent: dict[str, list[np.ndarray]] = {
         "beam": [], "kalpha2": [], "sensor": [], "diffraction_plane": [],
         "beam_interaction_kalpha1": [], "beam_interaction_kalpha2": [],
+        "mono_housing": [], "mono_collimator": [], "mono_mount": [], "mono_source": [],
         "diffracted_illuminated": [], "diffracted_beam": [],
         "diffracted_shadow_beam": [], "diffracted_shadow_contact": [],
         "diffracted_detector": [], "diffracted_detector_shadow": [],
@@ -323,7 +434,7 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
         "omega_scale_major": [], "detector_scale_minor": [],
         "detector_scale_major": [], "detector_zero": [], "detector_zero_pointer": [],
         "psi": [], "arm": [], "omega": [], "beam": [], "kalpha2": [],
-        "detector_metal": [], "monochromator": [], "muted": [],
+        "detector_metal": [], "monochromator": [], "mono_source": [], "muted": [],
         "support_plate_edges": [], "support_bracket_edges": [],
         "sample_carrier_edge": [], "detector_riser_edges": [],
         "transverse_slide_axis": [], "transverse_slide_offset": [],
@@ -878,29 +989,211 @@ def build_instrument_scene_data(geometry, theme: str = "light") -> InstrumentSce
     else:
         trace = monochromator_trace
         add_box("monochromator", trace.crystal_vertices)
-        mono_rays = (
-            (trace.source_point, trace.reflection_point_kalpha1, "beam"),
-            (trace.source_point, trace.reflection_point_kalpha2, "kalpha2"),
-            (trace.reflection_point_kalpha1, trace.exit_endpoint_kalpha1, "beam"),
-            (trace.reflection_point_kalpha2, trace.exit_endpoint_kalpha2, "kalpha2"),
+
+        # Reuse the same optical/source and mechanical assembly domain modules
+        # as the standalone monochromator workbench. Rendering uses the main
+        # InstrumentGeometry as the sole input; the standalone JSON is not read.
+        from roc_mcs.monochromator_optics.instrument_adapter import (
+            optics_config_from_instrument, optics_frame_from_instrument,
         )
-        for start, end, material in mono_rays:
-            add_line(material, (start, end))
-        # The source focus is common to both wavelengths; keep it visible
-        # independently of the Kα₁/Kα₂ branch toggles.
-        markers.append((trace.source_point, "monochromator", 3.8))
+
+        optics_config = optics_config_from_instrument(geometry)
+        optics_frame = optics_frame_from_instrument(geometry)
+        # The main scene draws a deterministic, low-cost representative sample
+        # of the same finite-source/Darwin/aperture model. Full configured Sobol
+        # resolution remains available to the standalone optics workbench and
+        # is not silently replaced in the persisted InstrumentGeometry.
+        optics_render_config = optics_config
+        if optics_config.finite_beam_enabled:
+            optics_render_config = replace(
+                optics_config,
+                phase_space_power=min(
+                    optics_config.phase_space_power, _MONO_SCENE_MAX_PHASE_SPACE_POWER,
+                ),
+                phase_space_replicates=min(
+                    optics_config.phase_space_replicates, _MONO_SCENE_MAX_REPLICATES,
+                ),
+            )
+        optics_result = _cached_monochromator_optics(optics_render_config)
+        local_trace = optics_result.bragg_trace
+        parity_pairs = (
+            ("источник", local_trace.source_point, trace.source_point),
+            ("отражение Kα₁", local_trace.reflection_point_kalpha1, trace.reflection_point_kalpha1),
+            ("отражение Kα₂", local_trace.reflection_point_kalpha2, trace.reflection_point_kalpha2),
+            ("выход Kα₁", local_trace.exit_endpoint_kalpha1, trace.exit_endpoint_kalpha1),
+            ("выход Kα₂", local_trace.exit_endpoint_kalpha2, trace.exit_endpoint_kalpha2),
+            ("кристалл", local_trace.crystal_vertices, trace.crystal_vertices),
+        )
+        for datum_name, local_value, main_value in parity_pairs:
+            local_lab = optics_frame.to_lab(local_value)
+            if not np.allclose(local_lab, main_value, rtol=0.0, atol=2.0e-6):
+                raise RuntimeError(
+                    f"Главная и отдельная модели монохроматора разошлись: {datum_name}. "
+                    "Сцена остановлена вместо отображения двух противоречивых геометрий."
+                )
+        for datum_name, local_value, main_value in (
+            ("направление Kα₁", local_trace.exit_direction_kalpha1, trace.exit_direction_kalpha1),
+            ("направление Kα₂", local_trace.exit_direction_kalpha2, trace.exit_direction_kalpha2),
+        ):
+            if not np.allclose(local_value, main_value, rtol=0.0, atol=2.0e-10):
+                raise RuntimeError(
+                    f"Главная и отдельная модели монохроматора разошлись: {datum_name}. "
+                    "Сцена остановлена вместо отображения двух противоречивых геометрий."
+                )
+
+        # Physical rectangular anode face and axes are transformed from the
+        # local source model into the same LAB frame as the instrument.
+        source_corners = optics_frame.to_lab(optics_result.source_patch_corners_world_mm)
+        source_center = optics_frame.to_lab(optics_result.source_frame.center_mm)
+        add_translucent("mono_source", source_corners)
+        add_line("mono_source", np.vstack((source_corners, source_corners[0])))
+        for axis_vector, half_span in (
+            (optics_result.source_frame.e_long, 0.5 * INSTALLED_SOURCE_FOCUS_LONG_MM),
+            (optics_result.source_frame.e_short, 0.5 * INSTALLED_SOURCE_FOCUS_SHORT_MM),
+        ):
+            axis_start = optics_frame.to_lab(optics_result.source_frame.center_mm - half_span * axis_vector)
+            axis_end = optics_frame.to_lab(optics_result.source_frame.center_mm + half_span * axis_vector)
+            add_line("mono_source", (axis_start, axis_end))
+        markers.append((source_center, "mono_source", 2.2))
+        labels.extend((
+            (source_center, f"Mo · анодное пятно {INSTALLED_SOURCE_FOCUS_SHORT_MM:.1f}×{INSTALLED_SOURCE_FOCUS_LONG_MM:.0f} мм", "mono_source"),
+            (trace.reflection_point_kalpha1, "Kα₁", "beam"),
+            (trace.reflection_point_kalpha2, "Kα₂", "kalpha2"),
+        ))
+
+        # Assemble the exact same parametric housing, port adapter and Ø24/Ø18
+        # collimator tube as launch_monochromator_optics. The independent toggle
+        # controls only these meshes; the Si crystal and optics remain visible.
+        if geometry.monochromator_assembly_visible:
+            assembly = _cached_monochromator_assembly(
+                optics_config, optics_result.bragg_trace.crystal_vertices,
+            )
+            for component in assembly.components:
+                lab_vertices = optics_frame.to_lab(component.world_vertices)
+                triangles = np.asarray(component.mesh.triangles, dtype=np.int64)
+                mesh_polygons = lab_vertices[triangles]
+                if component.name.startswith(("Коллиматор", "Переходный адаптер")):
+                    bucket = "mono_collimator"
+                elif component.name.startswith(("Корпус", "Сегментная")):
+                    bucket = "mono_housing"
+                else:
+                    bucket = "mono_mount"
+                translucent[bucket].extend(_polygon(face) for face in mesh_polygons)
+
+        # Draw central Kα paths through the actual transition slit and the
+        # finite circular bore. A rejected central ray terminates at the slit
+        # or first bore contact; it is not shown continuing through an obstacle.
+        for ray in optics_result.rays:
+            branch = "beam" if ray.name == "Kα₁" else "kalpha2"
+            source_lab = optics_frame.to_lab(ray.source_point)
+            crystal_lab = optics_frame.to_lab(ray.crystal_point)
+            slit_lab = optics_frame.to_lab(ray.slit_point)
+            add_line(branch, (source_lab, crystal_lab))
+            if not ray.passes_slit:
+                add_line(branch, (crystal_lab, slit_lab))
+                markers.append((slit_lab, "mono_rejected", 1.8))
+                continue
+            bore_end_local, in_bore = _collimator_ray_terminal_point(
+                ray.crystal_point, ray.direction, optics_config,
+            )
+            bore_end_lab = optics_frame.to_lab(bore_end_local)
+            add_line(branch, (crystal_lab, bore_end_lab))
+            if not (ray.passes_collimator and in_bore):
+                markers.append((bore_end_lab, "mono_rejected", 1.8))
+                continue
+            outlet_lab = optics_frame.to_lab(ray.reference_point)
+            if np.linalg.norm(outlet_lab - bore_end_lab) > 1e-9:
+                add_line(branch, (bore_end_lab, outlet_lab))
+
+        # The finite-source engine has already sampled the anode phase space,
+        # intersected the finite crystal, applied Darwin weights and mapped
+        # outgoing directions with asymmetric surface-parallel momentum
+        # matching. Render a small deterministic subset of those same rays.
+        finite_result = optics_result.finite_beam
+        if finite_result is not None:
+            outlet_x = float(
+                optics_config.collimator_start_x_mm + optics_config.collimator_length_mm
+            )
+            reference_x = float(optics_config.crystal_to_reference_mm)
+            for bundle in finite_result.bundles:
+                branch = "beam" if bundle.name == "Kα₁" else "kalpha2"
+                valid = bundle.hit_crystal & (bundle.reflectivity > 0.0)
+                accepted = np.flatnonzero(valid & bundle.passes_system)
+                slit_rejected = np.flatnonzero(valid & ~bundle.passes_slit)
+                bore_rejected = np.flatnonzero(
+                    valid & bundle.passes_slit & ~bundle.passes_collimator
+                )
+                selection: list[int] = []
+                for candidates, limit in (
+                    (accepted, _MONO_SCENE_RAYS_PER_BRANCH),
+                    (slit_rejected, 2),
+                    (bore_rejected, 2),
+                ):
+                    if len(candidates):
+                        positions = np.linspace(
+                            0, len(candidates) - 1, min(limit, len(candidates)),
+                        ).round().astype(int)
+                        selection.extend(int(candidates[index]) for index in positions)
+                for ray_index in selection:
+                    source_local = bundle.source_points[ray_index]
+                    crystal_local = bundle.crystal_points[ray_index]
+                    direction = bundle.exit_directions[ray_index]
+                    slit_local = bundle.slit_points[ray_index]
+                    source_lab = optics_frame.to_lab(source_local)
+                    crystal_lab = optics_frame.to_lab(crystal_local)
+                    add_line(branch, (source_lab, crystal_lab))
+                    if not bundle.passes_slit[ray_index]:
+                        if np.isfinite(slit_local).all():
+                            add_line(branch, (crystal_lab, optics_frame.to_lab(slit_local)))
+                        continue
+                    terminal_local, in_bore = _collimator_ray_terminal_point(
+                        crystal_local, direction, optics_config,
+                    )
+                    terminal_lab = optics_frame.to_lab(terminal_local)
+                    add_line(branch, (crystal_lab, terminal_lab))
+                    if not (bundle.passes_collimator[ray_index] and in_bore):
+                        markers.append((terminal_lab, "mono_rejected", 0.9))
+                        continue
+                    if direction[0] <= 1.0e-14:
+                        continue
+                    outlet_local = crystal_local + (
+                        (outlet_x - crystal_local[0]) / direction[0]
+                    ) * direction
+                    reference_local = crystal_local + (
+                        (reference_x - crystal_local[0]) / direction[0]
+                    ) * direction
+                    if np.linalg.norm(outlet_local - terminal_local) > 1.0e-9:
+                        add_line(branch, (
+                            terminal_lab, optics_frame.to_lab(outlet_local),
+                        ))
+                    if reference_x > outlet_x:
+                        add_line(branch, (
+                            optics_frame.to_lab(outlet_local),
+                            optics_frame.to_lab(reference_local),
+                        ))
+
+        # Source is shown independently of the Kα branch visibility switches.
         markers.extend((
             (trace.reflection_point_kalpha1, "beam", 2.2),
             (trace.reflection_point_kalpha2, "kalpha2", 2.2),
         ))
-        labels.extend((
-            (trace.source_point, "Mo · условный фокус", "monochromator"),
-            (trace.reflection_point_kalpha1, "Kα₁", "beam"),
-            (trace.reflection_point_kalpha2, "Kα₂", "kalpha2"),
+        collimator_exit_local = np.array((
+            optics_config.collimator_start_x_mm + optics_config.collimator_length_mm,
+            0.0, 0.0,
+        ), dtype=float)
+        collimator_exit_lab = optics_frame.to_lab(collimator_exit_local)
+        omega_axis_lab = np.asarray(incident_beam_point(geometry), dtype=float)
+        markers.append((collimator_exit_lab, "mono_collimator", 1.8))
+        labels.append((
+            collimator_exit_lab,
+            f"Выход коллиматора → ось ω: {geometry.collimator_exit_to_omega_axis_mm:.1f} мм",
+            "mono_collimator",
         ))
         optical_parts = [
             _monochromator_extent_points(trace),
             _beam_envelope_extent_points(beam_envelope),
+            source_corners,
+            np.vstack((collimator_exit_lab, omega_axis_lab)),
         ]
         optical_points = np.vstack([part for part in optical_parts if len(part)])
 
@@ -1579,6 +1872,10 @@ class InstrumentKinematicsVTKScene:
             "kalpha2": style["kalpha2_opacity"],
             "sensor": 0.42,
             "diffraction_plane": 0.22,
+            "mono_housing": 0.34,
+            "mono_collimator": 0.50,
+            "mono_mount": 0.62,
+            "mono_source": 0.92,
             "diffracted_illuminated": style["interaction_opacity"],
             "beam_interaction_kalpha1": style["interaction_opacity"],
             "beam_interaction_kalpha2": style["interaction_opacity"],
@@ -1621,7 +1918,7 @@ class InstrumentKinematicsVTKScene:
             "support_plate_edges": 1.05,
             "sample_carrier_edge": 0.9, "detector_riser_edges": 0.85,
             "transverse_slide_axis": 0.9, "transverse_slide_offset": 1.55,
-            "monochromator": 1.45, "muted": 1.0,
+            "monochromator": 1.45, "mono_source": 1.6, "muted": 1.0,
             "sample_outline": 1.15, "lab_x_datum": 0.8, "diffraction_plane": 1.25,
             "diffraction_plane_primary": 2.25, "diffracted_beam": 1.45,
             "diffracted_shadow": 1.35,
@@ -1634,6 +1931,7 @@ class InstrumentKinematicsVTKScene:
             "kalpha2": style["kalpha2_color"],
             "diffracted_beam": style["outgoing_color"],
             "diffracted_shadow": shadow_color,
+            "mono_source": colors.get("mono_source", colors["muted"]),
         }
         line_opacity = {
             "beam": style["kalpha1_opacity"],

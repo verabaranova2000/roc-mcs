@@ -39,6 +39,85 @@ def _unit(vector: np.ndarray, *, name: str) -> np.ndarray:
     return value / norm
 
 
+def asymmetric_bragg_exit_directions(
+    incident_directions: np.ndarray,
+    central_incident_direction: np.ndarray,
+    central_exit_direction: np.ndarray,
+    surface_normal: np.ndarray,
+    wavelength_angstrom: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    r"""Map incident directions to the outgoing external Bragg hemisphere.
+
+    This is the kinematic angular mapping at a cut crystal surface.  The bulk
+    reciprocal-lattice vector is fixed by the exact central Bragg pair,
+
+    .. math:: \mathbf H = k(\hat{\mathbf k}_{f0}-\hat{\mathbf k}_{i0}),
+
+    while the component parallel to the crystal surface obeys tangential
+    phase matching,
+
+    .. math:: \mathbf k_{f,\parallel}
+              = [k\hat{\mathbf k}_i+\mathbf H]_{\parallel}.
+
+    The normal component is then selected on the outgoing hemisphere and from
+    the elastic dispersion sphere |k_f|=k.  Unlike reflecting every ray about
+    the lattice-plane normal, this preserves surface-parallel momentum and
+    gives the correct first-order asymmetric angular magnification
+    d(delta_out)/d(delta_in) = -b, where
+    b = sin(theta_B-alpha)/sin(theta_B+alpha) for the angle convention used
+    by ``silicon_monochromator``.  The finite-crystal Darwin reflectivity is
+    still an ideal lossless thick-crystal approximation; this mapping does
+    not replace a full Takagi--Taupin wavefield solution or include refraction
+    from the real part of the crystal susceptibility.
+
+    Returns ``(directions, propagating_mask)``. Non-propagating samples are
+    assigned the central exit direction as a finite placeholder and must be
+    given zero reflectivity by the caller.
+    """
+    directions = np.asarray(incident_directions, dtype=float)
+    if directions.ndim < 2 or directions.shape[-1] != 3:
+        raise ValueError("incident_directions должен иметь форму (..., 3)")
+    if not np.isfinite(directions).all():
+        raise ValueError("incident_directions должны быть конечными")
+    incident0 = _unit(central_incident_direction, name="центрального падающего вектора")
+    exit0 = _unit(central_exit_direction, name="центрального дифрагированного вектора")
+    normal = _unit(surface_normal, name="нормали поверхности кристалла")
+    wavelength = float(wavelength_angstrom)
+    if not math.isfinite(wavelength) or wavelength <= 0.0:
+        raise ValueError("wavelength_angstrom должен быть положительным и конечным")
+
+    norms = np.linalg.norm(directions, axis=-1, keepdims=True)
+    if np.any(norms <= _EPS):
+        raise ValueError("В массиве падающих направлений присутствует нулевой вектор")
+    directions = directions / norms
+
+    outgoing_side = float(np.dot(exit0, normal))
+    if abs(outgoing_side) <= _EPS:
+        raise ValueError("Центральный выходящий луч почти параллелен поверхности кристалла")
+    wave_number = 2.0 * math.pi / wavelength
+    reciprocal_vector = wave_number * (exit0 - incident0)
+    projector = np.eye(3) - np.outer(normal, normal)
+    parallel = np.einsum(
+        "ij,...j->...i", projector,
+        wave_number * directions + reciprocal_vector,
+    )
+    normal_squared = wave_number * wave_number - np.sum(parallel * parallel, axis=-1)
+    tolerance = 2.0e-12 * wave_number * wave_number
+    propagating = normal_squared >= -tolerance
+    normal_component = math.copysign(1.0, outgoing_side) * np.sqrt(
+        np.maximum(normal_squared, 0.0)
+    )
+    mapped = (parallel + normal_component[..., None] * normal) / wave_number
+    mapped_norm = np.linalg.norm(mapped, axis=-1, keepdims=True)
+    mapped = np.divide(
+        mapped, mapped_norm,
+        out=np.broadcast_to(exit0, mapped.shape).copy(),
+        where=mapped_norm > _EPS,
+    )
+    mapped = np.where(propagating[..., None], mapped, exit0)
+    return mapped, propagating
+
+
 def darwin_halfwidth_rad(
     wavelength_angstrom: float,
     theta_bragg_rad: float,
@@ -623,8 +702,18 @@ def calculate_finite_beam(
                 reflectivity = rp
             else:
                 reflectivity = 0.5 * (rs + rp)
-            exits = angular_dirs - 2.0 * (angular_dirs @ lattice_normal)[:, None] * lattice_normal[None, :]
-            exits /= np.linalg.norm(exits, axis=1, keepdims=True)
+            exits, propagating = asymmetric_bragg_exit_directions(
+                angular_dirs,
+                central_incident,
+                _unit(np.asarray(trace.exit_direction_kalpha1 if index == 0 else trace.exit_direction_kalpha2),
+                      name=f"центрального выходящего луча {name}"),
+                surface_normal,
+                wavelength,
+            )
+            # A ray without a real outgoing solution on the selected external
+            # hemisphere cannot contribute reflected intensity or pass the
+            # downstream optical train.
+            reflectivity = np.where(propagating, reflectivity, 0.0)
             slit_points, passes_slit, passes_bore, clearance = _slit_and_bore(
                 crystal_points, exits, hit, config,
             )

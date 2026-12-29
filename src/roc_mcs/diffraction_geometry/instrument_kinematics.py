@@ -397,6 +397,46 @@ class InstrumentGeometry:
     source_anode_takeoff_angle_deg: float = 6.0
     source_focus_beta_deg: float = 90.0
 
+    # Canonical monochromator/collimator model.  These values are shared by
+    # the main instrument workbench and the standalone optics workbench; the
+    # latter must not maintain a second independent nominal configuration.
+    monochromator_assembly_visible: bool = True
+    monochromator_finite_beam_enabled: bool = True
+    monochromator_source_long_profile_kind: str = "uniform"
+    monochromator_source_short_profile_kind: str = "uniform"
+    monochromator_source_long_profile_fwhm_mm: float = 0.0
+    monochromator_source_short_profile_fwhm_mm: float = 0.0
+    monochromator_source_long_profile_exponent: float = 4.0
+    monochromator_source_short_profile_exponent: float = 4.0
+    monochromator_source_angular_law: str = "isotropic_per_sr"
+    monochromator_source_angular_power: float = 1.0
+    monochromator_source_self_absorption_tau: float = 0.0
+    monochromator_phase_space_power: int = 14
+    monochromator_phase_space_replicates: int = 16
+    monochromator_phase_space_seed: int = 20261223
+    monochromator_darwin_span: float = 12.0
+    monochromator_polarization: str = "unpolarized"
+    monochromator_housing_outer_diameter_mm: float = 103.0
+    monochromator_housing_height_mm: float = 71.5
+    monochromator_housing_cover_width_mm: float = 62.0
+    collimator_start_x_mm: float = 96.0
+    collimator_length_mm: float = 255.0
+    collimator_bore_diameter_mm: float = 18.0
+    collimator_outer_diameter_mm: float = 24.0
+    collimator_slit_position_x_mm: float = 95.0
+    collimator_slit_opening_y_mm: float = 10.0
+    collimator_slit_opening_z_mm: float = 27.0
+    collimator_slit_center_y_mm: float = 0.0
+    collimator_slit_center_z_mm: float = 0.0
+    # Measured distance from the collimator outlet plane to the vertical omega
+    # axis. Nominally 80 mm clearance + 130 mm omega-stage radius = 210 mm.
+    collimator_exit_to_omega_axis_mm: float = 210.0
+    # Derived free clearance from the outlet plane to the near rim of the omega cylinder.
+    collimator_exit_to_omega_clearance_mm: float = 80.0
+    monochromator_crystal_offset_x_mm: float = 0.0
+    monochromator_crystal_offset_y_mm: float = 0.0
+    monochromator_crystal_offset_z_mm: float = 0.0
+
     def sync_mechanical_datums(self) -> None:
         """Rebuild dependent geometry from the measured LAB and ring datums.
 
@@ -479,6 +519,18 @@ class InstrumentGeometry:
         self.support_plate_length_mm = float(self.plate_lower_attachment_edge_mm)
         self.support_plate_width_mm = float(self.plate_lower_attachment_edge_mm)
         self.support_plate_thickness_mm = float(self.plate_lower_thickness_mm)
+
+        # The mono-to-sample distance is not an independent fitted value. It
+        # closes the measured mechanical chain from the crystal optical datum
+        # through the collimator outlet to the omega axis.
+        self.collimator_exit_to_omega_clearance_mm = (
+            float(self.collimator_exit_to_omega_axis_mm) - float(self.omega_stage_radius_mm)
+        )
+        self.monochromator_to_sample_mm = (
+            float(self.collimator_start_x_mm)
+            + float(self.collimator_length_mm)
+            + float(self.collimator_exit_to_omega_axis_mm)
+        )
 
     def __post_init__(self) -> None:
         """Normalize fixed installation presets while preserving legacy config keys.
@@ -604,6 +656,32 @@ class InstrumentGeometry:
             raise ValueError("beam_observed_detector_dx_enabled должен быть логическим значением")
         if not isinstance(self.show_press_columns, bool):
             raise ValueError("show_press_columns должен быть логическим значением")
+        if not isinstance(self.monochromator_assembly_visible, bool):
+            raise ValueError("monochromator_assembly_visible должен быть логическим значением")
+        if not isinstance(self.monochromator_finite_beam_enabled, bool):
+            raise ValueError("monochromator_finite_beam_enabled должен быть логическим значением")
+        if self.monochromator_source_long_profile_kind not in {"uniform", "gaussian", "super_gaussian"}:
+            raise ValueError("Недопустимый профиль длинной оси анодного фокуса")
+        if self.monochromator_source_short_profile_kind not in {"uniform", "gaussian", "super_gaussian"}:
+            raise ValueError("Недопустимый профиль короткой оси анодного фокуса")
+        if self.monochromator_source_angular_law not in {"isotropic_per_sr", "cosine_power"}:
+            raise ValueError("Недопустимый закон углового излучения источника")
+        for kind_key, fwhm_key in (
+            ("monochromator_source_long_profile_kind", "monochromator_source_long_profile_fwhm_mm"),
+            ("monochromator_source_short_profile_kind", "monochromator_source_short_profile_fwhm_mm"),
+        ):
+            if getattr(self, kind_key) != "uniform" and float(getattr(self, fwhm_key)) <= 0.0:
+                raise ValueError(f"Для {kind_key} требуется положительный измеренный FWHM")
+        for exponent_key in (
+            "monochromator_source_long_profile_exponent",
+            "monochromator_source_short_profile_exponent",
+        ):
+            if float(getattr(self, exponent_key)) <= 0.0:
+                raise ValueError(f"{exponent_key} должен быть положительным")
+        if float(self.monochromator_darwin_span) <= 0.0:
+            raise ValueError("monochromator_darwin_span должен быть положительным")
+        if self.monochromator_polarization not in {"unpolarized", "sigma", "pi"}:
+            raise ValueError("monochromator_polarization должен быть unpolarized, sigma или pi")
         if self.monochromator_asymmetry_mode not in {"alpha", "b"}:
             raise ValueError("monochromator_asymmetry_mode должен быть 'alpha' или 'b'")
         if self.beam_profile_reference not in {"before_si", "sample_plane"}:
@@ -672,10 +750,65 @@ class InstrumentGeometry:
             "monochromator_source_distance_mm", "monochromator_to_sample_mm",
             "monochromator_crystal_length_mm", "monochromator_crystal_thickness_mm",
             "monochromator_crystal_width_mm", "beam_input_width_mm", "beam_input_height_mm",
+            "monochromator_housing_outer_diameter_mm", "monochromator_housing_height_mm",
+            "monochromator_housing_cover_width_mm", "collimator_start_x_mm",
+            "collimator_length_mm", "collimator_bore_diameter_mm",
+            "collimator_outer_diameter_mm", "collimator_slit_position_x_mm",
+            "collimator_slit_opening_y_mm", "collimator_slit_opening_z_mm",
+            "collimator_exit_to_omega_axis_mm", "collimator_exit_to_omega_clearance_mm",
         )
         for name in positive:
             if float(getattr(self, name)) <= 0.0:
                 raise ValueError(f"{name}: размер должен быть положительным")
+        if self.collimator_bore_diameter_mm >= self.collimator_outer_diameter_mm:
+            raise ValueError("Световой диаметр коллиматора должен быть меньше наружного диаметра")
+        if not (0.0 < self.collimator_slit_position_x_mm < self.collimator_start_x_mm):
+            raise ValueError("Плоскость щели должна находиться перед прямой трубой коллиматора")
+        if self.collimator_slit_opening_y_mm > self.collimator_slit_opening_z_mm:
+            raise ValueError("Высота капсульной щели должна быть не меньше её ширины")
+        if self.collimator_exit_to_omega_axis_mm <= self.omega_stage_radius_mm:
+            raise ValueError("Выход коллиматора должен находиться за ближней кромкой цилиндра омега")
+        if not math.isclose(
+            float(self.collimator_exit_to_omega_clearance_mm),
+            float(self.collimator_exit_to_omega_axis_mm) - float(self.omega_stage_radius_mm),
+            rel_tol=0.0, abs_tol=1e-10,
+        ):
+            raise ValueError("Зазор до ближней кромки цилиндра омега рассинхронизирован")
+        if self.collimator_slit_opening_y_mm >= self.collimator_outer_diameter_mm * 2.0:
+            raise ValueError("Ширина переходной щели превышает допустимую геометрию адаптера")
+        for name in (
+            "monochromator_source_long_profile_fwhm_mm",
+            "monochromator_source_short_profile_fwhm_mm",
+            "monochromator_source_long_profile_exponent",
+            "monochromator_source_short_profile_exponent",
+            "monochromator_source_angular_power",
+            "monochromator_source_self_absorption_tau",
+            "monochromator_darwin_span",
+            "collimator_slit_center_y_mm", "collimator_slit_center_z_mm",
+            "monochromator_crystal_offset_x_mm", "monochromator_crystal_offset_y_mm",
+            "monochromator_crystal_offset_z_mm",
+        ):
+            value = float(getattr(self, name))
+            if not math.isfinite(value):
+                raise ValueError(f"{name} должен быть конечным числом")
+        if self.monochromator_source_angular_power < 0.0 or self.monochromator_source_self_absorption_tau < 0.0:
+            raise ValueError("Параметры углового закона и самопоглощения не могут быть отрицательными")
+        for name in ("monochromator_phase_space_power", "monochromator_phase_space_replicates", "monochromator_phase_space_seed"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise ValueError(f"{name} должен быть целым числом")
+        if not 8 <= int(self.monochromator_phase_space_power) <= 15:
+            raise ValueError("monochromator_phase_space_power должен лежать в диапазоне 8…15")
+        if not 2 <= int(self.monochromator_phase_space_replicates) <= 16:
+            raise ValueError("monochromator_phase_space_replicates должен лежать в диапазоне 2…16")
+        if int(self.monochromator_phase_space_seed) < 0:
+            raise ValueError("monochromator_phase_space_seed не может быть отрицательным")
+        if self.monochromator_darwin_span <= 1.0 or self.monochromator_darwin_span > 100.0:
+            raise ValueError("monochromator_darwin_span должен лежать в диапазоне (1, 100]")
+        if self.monochromator_source_long_profile_kind != "uniform" and self.monochromator_source_long_profile_fwhm_mm <= 0.0:
+            raise ValueError("Для неравномерного профиля длинной оси нужен положительный FWHM")
+        if self.monochromator_source_short_profile_kind != "uniform" and self.monochromator_source_short_profile_fwhm_mm <= 0.0:
+            raise ValueError("Для неравномерного профиля короткой оси нужен положительный FWHM")
         if self.support_plan_datum != "ring_front_face_center_u_away_v_transverse_v1":
             raise ValueError("Неизвестная система планового отсчёта связки кольцо–пластины")
         if self.ring_coordinate_system != RING_COORDINATE_SYSTEM_ID:
@@ -854,6 +987,23 @@ def geometry_from_mapping(data: dict) -> tuple[InstrumentGeometry, tuple[str, ..
         notices.append(
             "Добавлена ориентация фокуса β=90° (Line focus) из текущего профиля ROC-MCS; "
             "выбранное окно следует подтвердить по фактической трубке."
+        )
+    if "collimator_exit_to_omega_axis_mm" not in payload:
+        payload["collimator_exit_to_omega_axis_mm"] = 80.0 + float(payload.get("omega_stage_radius_mm", 130.0))
+        payload.setdefault("collimator_start_x_mm", 96.0)
+        payload.setdefault("collimator_length_mm", 255.0)
+        payload["monochromator_to_sample_mm"] = (
+            float(payload["collimator_start_x_mm"])
+            + float(payload["collimator_length_mm"])
+            + float(payload["collimator_exit_to_omega_axis_mm"])
+        )
+        payload["collimator_exit_to_omega_clearance_mm"] = 80.0
+        notices.append(
+            "Геометрия монохроматора переведена на измеренную размерную цепь: "
+            "выход коллиматора → ближняя кромка цилиндра омега = 80 мм; "
+            "выход → ось омега = 80 мм + радиус цилиндра; "
+            "Si-датум → плоскость образца вычисляется из вылета коллиматора. "
+            "Длина трубы 255 мм пока остаётся масштабной реконструкцией."
         )
     # Before the explicit Laue/Bragg selector existed, the diffraction-path
     # check was hard-wired to same-side Bragg reflection.  Preserve that
