@@ -292,6 +292,61 @@ def _replicate_standard_error(values: np.ndarray) -> float:
     return float(np.std(values, ddof=1) / math.sqrt(values.size))
 
 
+@dataclass(frozen=True)
+class FiniteBeamRayChunk:
+    """One bounded, fully traced phase-space block for streaming consumers.
+
+    ``importance_weights`` are deliberately *not* normalized. The exact
+    per-replicate normalization constant is only known after the complete
+    scrambled Sobol replicate has been consumed; consumers accumulate raw
+    weighted observables and divide once in ``replicate_complete_callback``.
+    Arrays are valid only for the duration of the callback and should not be
+    retained by streaming consumers.
+    """
+
+    branch_index: int
+    branch_name: str
+    replicate_index: int
+    sample_offset: int
+    source_points: np.ndarray
+    incident_directions: np.ndarray
+    importance_weights: np.ndarray
+    ray_trace: object
+
+
+def _sobol_chunk_iterator(power: int, seed: int, replicate: int, chunk_size: int):
+    """Yield the exact sequential Sobol stream in power-of-two chunks.
+
+    Calling ``random(chunk_size)`` repeatedly is sequence-equivalent to one
+    ``random_base2(power)`` call when each block is a power of two and the total
+    count is exactly 2**power. This keeps the same digital-net points and
+    scrambling while bounding peak phase-space memory.
+    """
+    try:
+        from scipy.stats import qmc
+    except ImportError as exc:  # pragma: no cover - SciPy is a project dependency
+        raise RuntimeError("Для фазово-пространственной интеграции необходим scipy.stats.qmc") from exc
+    if isinstance(power, bool) or int(power) != power or not 8 <= int(power) <= 15:
+        raise ValueError("phase_space_power должен быть целым числом 8…15")
+    if isinstance(seed, bool) or int(seed) != seed or not 0 <= int(seed) <= 2**31 - 1:
+        raise ValueError("phase_space_seed должен быть целым числом 0…2³¹−1")
+    if isinstance(replicate, bool) or int(replicate) != replicate or int(replicate) < 0:
+        raise ValueError("replicate must be a non-negative integer")
+    if (isinstance(chunk_size, bool) or int(chunk_size) != chunk_size
+            or int(chunk_size) < 256 or int(chunk_size) & (int(chunk_size) - 1)):
+        raise ValueError("finite_beam_chunk_size должен быть степенью двойки не меньше 256")
+    sample_count = 1 << int(power)
+    size = int(chunk_size)
+    if size > sample_count:
+        raise ValueError("finite_beam_chunk_size не может превышать число лучей в Sobol-реплике")
+    engine = qmc.Sobol(
+        d=4, scramble=True,
+        seed=(int(seed) + int(replicate)) % 2**32,
+    )
+    for offset in range(0, sample_count, size):
+        yield offset, engine.random(size)
+
+
 def _intersect_finite_crystal(
     source_points: np.ndarray,
     directions: np.ndarray,
@@ -501,6 +556,7 @@ class FiniteBeamResult:
     sagittal_window_halfwidth_arcsec: float
     polarization: str
     bundles: tuple[WavelengthRayBundle, ...]
+    compute_backend: str = "numpy"
 
 
 def calculate_finite_beam(
@@ -510,6 +566,12 @@ def calculate_finite_beam(
     focal_spot_short_mm: float,
     focal_spot_long_mm: float,
     source_frame: SourceFrame | None = None,
+    compute_backend: str = "auto",
+    cancel_event=None,
+    ray_chunk_callback=None,
+    replicate_complete_callback=None,
+    finite_beam_chunk_size: int = 4096,
+    progress_callback=None,
 ) -> FiniteBeamResult | None:
     """Integrate finite focal spot, finite crystal and Darwin acceptance.
 
@@ -541,8 +603,22 @@ def calculate_finite_beam(
     seed = int(config.phase_space_seed)
     span = float(config.darwin_span)
     polarization = str(config.polarization).lower()
-    samples_by_replicate = _sobol_points(power, replicates, seed)
+    streaming = ray_chunk_callback is not None
+    if streaming != (replicate_complete_callback is not None):
+        raise ValueError("ray_chunk_callback и replicate_complete_callback должны задаваться вместе")
+    if streaming:
+        # Validate all Sobol/chunk arguments before entering either wavelength.
+        if isinstance(replicates, bool) or int(replicates) != replicates or not 2 <= int(replicates) <= 16:
+            raise ValueError("phase_space_replicates должен быть целым числом 2…16")
+        if (isinstance(finite_beam_chunk_size, bool)
+                or int(finite_beam_chunk_size) < 256
+                or int(finite_beam_chunk_size) & (int(finite_beam_chunk_size)-1)):
+            raise ValueError("finite_beam_chunk_size должен быть степенью двойки не меньше 256")
+        samples_by_replicate = None
+    else:
+        samples_by_replicate = _sobol_points(power, replicates, seed)
     samples_per_replicate = 2 ** power
+    chunk_size = min(int(finite_beam_chunk_size), samples_per_replicate) if streaming else 0
 
     hkl = tuple(int(v) for v in trace.hkl)
     branch_data = (
@@ -623,34 +699,56 @@ def calculate_finite_beam(
     source_long_by_rep: list[np.ndarray] = []
     source_points_by_rep: list[np.ndarray] = []
     source_screen_by_rep: list[np.ndarray] = []
-    for points in samples_by_replicate:
+    if not streaming:
+        for points in samples_by_replicate:
+            if legacy_gaussian:
+                short_coordinates = profile_quantile(
+                    points[:, 0], float(focal_spot_short_mm), "gaussian",
+                )
+                long_coordinates = profile_quantile(
+                    points[:, 1], float(focal_spot_long_mm), "gaussian",
+                )
+                source_points = (
+                    source_center[None, :]
+                    + short_coordinates[:, None] * short_axis[None, :]
+                    + long_coordinates[:, None] * long_axis[None, :]
+                )
+            else:
+                source_points, long_coordinates, short_coordinates = sample_source_points(
+                    source_config, source_frame, points[:, 1], points[:, 0],
+                )
+            delta = source_points - source_center[None, :]
+            screen_samples = np.column_stack((
+                delta @ source_frame.screen_u,
+                delta @ source_frame.screen_v,
+            ))
+            source_short_by_rep.append(np.asarray(short_coordinates, dtype=float))
+            source_long_by_rep.append(np.asarray(long_coordinates, dtype=float))
+            source_points_by_rep.append(np.asarray(source_points, dtype=float))
+            source_screen_by_rep.append(np.asarray(screen_samples, dtype=float))
+    else:
+        # Preserve a deterministic small source-preview sample without retaining
+        # a full replicate; detector mode does not need ray-level diagnostics.
+        preview_points = next(iter(_sobol_chunk_iterator(power, seed, 0, chunk_size)))[1]
         if legacy_gaussian:
-            short_coordinates = profile_quantile(
-                points[:, 0], float(focal_spot_short_mm), "gaussian",
-            )
-            long_coordinates = profile_quantile(
-                points[:, 1], float(focal_spot_long_mm), "gaussian",
-            )
-            source_points = (
-                source_center[None, :]
-                + short_coordinates[:, None] * short_axis[None, :]
-                + long_coordinates[:, None] * long_axis[None, :]
-            )
+            preview_short = profile_quantile(preview_points[:, 0], float(focal_spot_short_mm), "gaussian")
+            preview_long = profile_quantile(preview_points[:, 1], float(focal_spot_long_mm), "gaussian")
+            preview_source = (source_center[None, :] + preview_short[:, None] * short_axis[None, :]
+                              + preview_long[:, None] * long_axis[None, :])
         else:
-            source_points, long_coordinates, short_coordinates = sample_source_points(
-                source_config, source_frame, points[:, 1], points[:, 0],
+            preview_source, preview_long, preview_short = sample_source_points(
+                source_config, source_frame, preview_points[:, 1], preview_points[:, 0],
             )
-        delta = source_points - source_center[None, :]
-        screen_samples = np.column_stack((
-            delta @ source_frame.screen_u,
-            delta @ source_frame.screen_v,
+        preview_delta = preview_source - source_center[None, :]
+        preview_screen = np.column_stack((
+            preview_delta @ source_frame.screen_u, preview_delta @ source_frame.screen_v,
         ))
-        source_short_by_rep.append(np.asarray(short_coordinates, dtype=float))
-        source_long_by_rep.append(np.asarray(long_coordinates, dtype=float))
-        source_points_by_rep.append(np.asarray(source_points, dtype=float))
-        source_screen_by_rep.append(np.asarray(screen_samples, dtype=float))
+        source_short_by_rep = [np.asarray(preview_short, dtype=float)]
+        source_long_by_rep = [np.asarray(preview_long, dtype=float)]
+        source_screen_by_rep = [np.asarray(preview_screen, dtype=float)]
     slit_x = float(config.slit_position_x_mm)
     output: list[WavelengthRayBundle] = []
+    used_backends: list[str] = []
 
     for index, (branch, factor, (sigma_width, pi_width)) in enumerate(zip(branch_data, factors, widths)):
         name, wavelength, energy, theta, _b, incident0, _reflection = branch
@@ -660,6 +758,108 @@ def calculate_finite_beam(
             name=f"меридиональной оси для {name}",
         )
         sagittal = _unit(np.cross(central_incident, meridional), name=f"сагиттальной оси для {name}")
+        if streaming:
+            from .finite_beam_engine import trace_finite_beam_rays
+            central_exit = _unit(
+                np.asarray(trace.exit_direction_kalpha1 if index == 0 else trace.exit_direction_kalpha2),
+                name=f"центрального выходящего луча {name}",
+            )
+            total_chunks = replicates * (samples_per_replicate // chunk_size)
+            for replicate in range(replicates):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Расчёт конечного пучка отменён: поступил более новый запрос")
+                replicate_weight_sum = 0.0
+                chunk_index = 0
+                for sample_offset, samples in _sobol_chunk_iterator(
+                    power, seed, replicate, chunk_size,
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Расчёт конечного пучка отменён: поступил более новый запрос")
+                    if legacy_gaussian:
+                        short_coordinates = profile_quantile(
+                            samples[:, 0], float(focal_spot_short_mm), "gaussian",
+                        )
+                        long_coordinates = profile_quantile(
+                            samples[:, 1], float(focal_spot_long_mm), "gaussian",
+                        )
+                        sources = (
+                            source_center[None, :]
+                            + short_coordinates[:, None] * short_axis[None, :]
+                            + long_coordinates[:, None] * long_axis[None, :]
+                        )
+                    else:
+                        sources, _long_coordinates, _short_coordinates = sample_source_points(
+                            source_config, source_frame, samples[:, 1], samples[:, 0],
+                        )
+                    angular_dirs, jacobian, tan_m, tan_s = _sample_angular_directions(
+                        samples[:, 2:4], central_incident, meridional, sagittal,
+                        meridional_half, sagittal_half,
+                    )
+                    if legacy_gaussian:
+                        source_radiance = np.ones_like(jacobian)
+                    else:
+                        source_radiance = angular_weight(source_config, source_frame, angular_dirs)
+                    unnormalized_weights = jacobian * source_radiance
+                    if not np.isfinite(unnormalized_weights).all() or np.any(unnormalized_weights < 0.0):
+                        raise FloatingPointError("Некорректные фазово-пространственные веса в Sobol-блоке")
+                    replicate_weight_sum += float(np.sum(unnormalized_weights, dtype=np.float64))
+                    ray_trace = trace_finite_beam_rays(
+                        sources=sources, directions=angular_dirs, base_weights=unnormalized_weights,
+                        surface_center=surface_center, surface_normal=surface_normal,
+                        surface_tangent=surface_tangent, width_axis=width_axis,
+                        crystal_length_mm=float(config.crystal_length_mm),
+                        crystal_width_mm=float(config.crystal_width_mm),
+                        lattice_normal=lattice_normal, theta_bragg_rad=theta,
+                        sigma_width_rad=sigma_width, pi_width_rad=pi_width,
+                        polarization=polarization, central_incident=central_incident,
+                        central_exit=central_exit, wavelength_angstrom=wavelength,
+                        config=config, backend=compute_backend,
+                    )
+                    used_backends.append(ray_trace.backend)
+                    ray_chunk_callback(FiniteBeamRayChunk(
+                        branch_index=index, branch_name=name, replicate_index=replicate,
+                        sample_offset=sample_offset, source_points=sources,
+                        incident_directions=angular_dirs,
+                        importance_weights=unnormalized_weights, ray_trace=ray_trace,
+                    ))
+                    chunk_index += 1
+                    if progress_callback is not None:
+                        progress_callback(
+                            index * total_chunks
+                            + replicate * (samples_per_replicate // chunk_size)
+                            + chunk_index,
+                            2 * total_chunks,
+                            f"{name}: Sobol-реплика {replicate + 1}/{replicates}",
+                        )
+                if not math.isfinite(replicate_weight_sum) or replicate_weight_sum <= 0.0:
+                    raise ValueError(
+                        f"Все лучи {name} лежат вне допустимой полусферы источника; "
+                        "проверьте take-off angle, профиль и ориентацию источника."
+                    )
+                replicate_complete_callback(index, name, replicate, replicate_weight_sum)
+
+            empty_float = np.empty(0, dtype=np.float64)
+            empty_bool = np.empty(0, dtype=bool)
+            empty_int = np.empty(0, dtype=np.int16)
+            output.append(WavelengthRayBundle(
+                name=name, wavelength_angstrom=float(wavelength), energy_kev=float(energy),
+                darwin_sigma_halfwidth_arcsec=float(sigma_width * _RAD_TO_ARCSEC),
+                darwin_pi_halfwidth_arcsec=float(pi_width * _RAD_TO_ARCSEC),
+                structure_factor_h=factor[0], structure_factor_minus_h=factor[1],
+                source_points=np.empty((0, 3), dtype=np.float64),
+                incident_directions=np.empty((0, 3), dtype=np.float64),
+                crystal_points=np.empty((0, 3), dtype=np.float64),
+                exit_directions=np.empty((0, 3), dtype=np.float64),
+                slit_points=np.empty((0, 3), dtype=np.float64),
+                weights=empty_float, replicate_ids=empty_int,
+                replicate_count=replicates, bragg_deviation_arcsec=empty_float,
+                reflectivity_sigma=empty_float, reflectivity_pi=empty_float,
+                reflectivity=empty_float, hit_crystal=empty_bool,
+                passes_slit=empty_bool, passes_collimator=empty_bool,
+                passes_system=empty_bool, tube_clearance_mm=empty_float,
+            ))
+            continue
+
         rays_data: dict[str, list[np.ndarray]] = {
             key: [] for key in (
                 "sources", "incidents", "crystal", "exits", "slits", "weights", "replicate_ids",
@@ -668,6 +868,8 @@ def calculate_finite_beam(
         }
 
         for replicate, samples in enumerate(samples_by_replicate):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Расчёт конечного пучка отменён: поступил более новый запрос")
             source_short = source_short_by_rep[replicate]
             source_long = source_long_by_rep[replicate]
             sources = source_points_by_rep[replicate]
@@ -688,52 +890,40 @@ def calculate_finite_beam(
                 )
             local_weights = unnormalized_weights / weight_sum / replicates
 
-            crystal_points, hit = _intersect_finite_crystal(
-                sources, angular_dirs, surface_center, surface_normal,
-                surface_tangent, width_axis,
-                config.crystal_length_mm, config.crystal_width_mm,
+            from .finite_beam_engine import trace_finite_beam_rays
+            central_exit = _unit(
+                np.asarray(trace.exit_direction_kalpha1 if index == 0 else trace.exit_direction_kalpha2),
+                name=f"центрального выходящего луча {name}",
             )
-            deviation = np.arcsin(np.clip(np.abs(angular_dirs @ lattice_normal), 0.0, 1.0)) - theta
-            rs = darwin_reflectivity(deviation / sigma_width) if sigma_width > 0 else np.zeros_like(deviation)
-            rp = darwin_reflectivity(deviation / pi_width) if pi_width > 0 else np.zeros_like(deviation)
-            if polarization == "sigma":
-                reflectivity = rs
-            elif polarization == "pi":
-                reflectivity = rp
-            else:
-                reflectivity = 0.5 * (rs + rp)
-            exits, propagating = asymmetric_bragg_exit_directions(
-                angular_dirs,
-                central_incident,
-                _unit(np.asarray(trace.exit_direction_kalpha1 if index == 0 else trace.exit_direction_kalpha2),
-                      name=f"центрального выходящего луча {name}"),
-                surface_normal,
-                wavelength,
+            ray_trace = trace_finite_beam_rays(
+                sources=sources, directions=angular_dirs, base_weights=local_weights,
+                surface_center=surface_center, surface_normal=surface_normal,
+                surface_tangent=surface_tangent, width_axis=width_axis,
+                crystal_length_mm=float(config.crystal_length_mm),
+                crystal_width_mm=float(config.crystal_width_mm),
+                lattice_normal=lattice_normal, theta_bragg_rad=theta,
+                sigma_width_rad=sigma_width, pi_width_rad=pi_width,
+                polarization=polarization, central_incident=central_incident,
+                central_exit=central_exit, wavelength_angstrom=wavelength,
+                config=config, backend=compute_backend,
             )
-            # A ray without a real outgoing solution on the selected external
-            # hemisphere cannot contribute reflected intensity or pass the
-            # downstream optical train.
-            reflectivity = np.where(propagating, reflectivity, 0.0)
-            slit_points, passes_slit, passes_bore, clearance = _slit_and_bore(
-                crystal_points, exits, hit, config,
-            )
-
+            used_backends.append(ray_trace.backend)
             rows = {
                 "sources": sources,
                 "incidents": angular_dirs,
-                "crystal": crystal_points,
-                "exits": exits,
-                "slits": slit_points,
-                "weights": local_weights,
+                "crystal": ray_trace.crystal_points,
+                "exits": ray_trace.exit_directions,
+                "slits": ray_trace.slit_points,
+                "weights": ray_trace.weights,
                 "replicate_ids": np.full(samples_per_replicate, replicate, dtype=np.int16),
-                "deviations": deviation * _RAD_TO_ARCSEC,
-                "rs": rs,
-                "rp": rp,
-                "r": reflectivity,
-                "hit": hit.astype(bool),
-                "slit": passes_slit.astype(bool),
-                "bore": passes_bore.astype(bool),
-                "clearance": clearance,
+                "deviations": ray_trace.deviation_rad * _RAD_TO_ARCSEC,
+                "rs": ray_trace.reflectivity_sigma,
+                "rp": ray_trace.reflectivity_pi,
+                "r": ray_trace.reflectivity,
+                "hit": ray_trace.hit_crystal,
+                "slit": ray_trace.passes_slit,
+                "bore": ray_trace.passes_collimator,
+                "clearance": ray_trace.tube_clearance_mm,
             }
             for key, value in rows.items():
                 rays_data[key].append(np.asarray(value))
@@ -796,4 +986,5 @@ def calculate_finite_beam(
         sagittal_window_halfwidth_arcsec=sagittal_half_arcsec,
         polarization=polarization,
         bundles=tuple(output),
+        compute_backend=(used_backends[0] if used_backends and len(set(used_backends)) == 1 else "mixed"),
     )

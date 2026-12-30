@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 import sys
 
-from PyQt6.QtCore import QEventLoop, QSize, Qt, QTimer
+from PyQt6.QtCore import QEventLoop, QSize, Qt, QTimer, QThreadPool
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QAbstractSpinBox, QCheckBox, QComboBox, QFileDialog,
@@ -58,6 +58,11 @@ from roc_mcs.gui.instrument_kinematics.ring_profile_preview import RingProfilePr
 from roc_mcs.gui.instrument_kinematics.scan_session import (
     ScanCaptureError, ScanSession, capture_detector_snapshot,
 )
+from roc_mcs.gui.instrument_kinematics.detector_tasks import (
+    DetectorCalculationTask, DetectorScanTask,
+)
+from roc_mcs.gui.instrument_kinematics.detector_scan_dialog import DetectorScanDialog
+from threading import Event
 from roc_mcs.gui.roi_explorer.plot_toolbar_style import ICON_DIR
 from roc_mcs.gui.roi_explorer.plot_display_settings import (
     load_workspace_layout_settings,
@@ -633,6 +638,20 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._refresh_timer.setInterval(35)
         self._refresh_timer.timeout.connect(self._refresh_views)
 
+        # Detector calculations run outside the GUI thread.  A single dedicated
+        # worker avoids oversubscribing the workstation and serializes scans.
+        self._detector_pool = QThreadPool(self)
+        self._detector_pool.setMaxThreadCount(1)
+        self._detector_generation = 0
+        self._detector_cancel_event = None
+        self._detector_task = None
+        self._detector_scan_dialog = None
+        self._detector_scan_cancel_event = None
+        self._detector_debounce_timer = QTimer(self)
+        self._detector_debounce_timer.setSingleShot(True)
+        self._detector_debounce_timer.setInterval(300)
+        self._detector_debounce_timer.timeout.connect(self._start_detector_preview)
+
         self._preferences_timer = QTimer(self)
         self._preferences_timer.setSingleShot(True)
         self._preferences_timer.setInterval(350)
@@ -647,6 +666,16 @@ class InstrumentKinematicsWindow(QMainWindow):
     def closeEvent(self, event):  # noqa: N802 - Qt override
         self._refresh_timer.stop()
         self._preferences_timer.stop()
+        self._detector_debounce_timer.stop()
+        if self._detector_cancel_event is not None:
+            self._detector_cancel_event.set()
+        if self._detector_scan_cancel_event is not None:
+            self._detector_scan_cancel_event.set()
+        try:
+            self._detector_pool.clear()
+            self._detector_pool.waitForDone(1200)
+        except Exception:
+            pass
         try:
             self.workspace.mdi_area.save_geometry()
             self._save_ui_preferences()
@@ -721,6 +750,16 @@ class InstrumentKinematicsWindow(QMainWindow):
         self._build_parameter_sidebar()
         self.workspace = InstrumentWorkspaceWidget(self.geometry_model, self.main_splitter)
         self.workspace.set_scan_session(self.scan_session)
+        self.workspace.detector_compute_requested.connect(self._schedule_detector_preview)
+        self.workspace.detector_geometry_changed.connect(self._on_detector_geometry_changed)
+        self.workspace.detector_full_calculation_requested.connect(self._start_detector_full_calculation)
+        self.workspace.detector_scan_requested.connect(self._open_detector_scan_dialog)
+        self.workspace.detector_panel.kalpha2_ratio_changed.connect(
+            self._set_detector_kalpha2_relative_weight
+        )
+        self.workspace.detector_panel.set_kalpha2_relative_weight(
+            self.geometry_model.detector_kalpha2_relative_weight
+        )
         self.workspace.scan_capture_requested.connect(self._capture_detector_scan)
         self.workspace.restore_scan_requested.connect(self._restore_detector_scan)
         self.workspace.reciprocal_pose_apply_requested.connect(
@@ -741,6 +780,210 @@ class InstrumentKinematicsWindow(QMainWindow):
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setSizes([self._sidebar_width, 1120])
         self.main_splitter.splitterMoved.connect(lambda *_: self._schedule_ui_preferences_save())
+
+    # ------------------------------------------------------- modelled detector
+    def _set_detector_kalpha2_relative_weight(self, value: float) -> None:
+        """Commit the explicit spectral mixture weight to both config snapshots."""
+        value = float(value)
+        candidate = InstrumentGeometry(**asdict(self.geometry_model))
+        candidate.detector_kalpha2_relative_weight = value
+        candidate.validate()
+        self.geometry_model = candidate
+        self._rendered_model = InstrumentGeometry(**asdict(candidate))
+        self._schedule_ui_preferences_save()
+        self._schedule_detector_preview()
+
+    def _on_detector_geometry_changed(self, geometry) -> None:
+        """Debounce live detector updates after a geometry transaction commits."""
+        if not bool(geometry.monochromator_enabled) or not bool(geometry.detector_enabled):
+            self._detector_debounce_timer.stop()
+            if self._detector_cancel_event is not None:
+                self._detector_cancel_event.set()
+            self.workspace.clear_detector_result(
+                "Включите монохроматор и 2D-детектор, чтобы рассчитать первичный пучок."
+            )
+            return
+        if self.workspace.mdi_area.is_panel_visible("e"):
+            self._schedule_detector_preview()
+
+    def _schedule_detector_preview(self) -> None:
+        """Coalesce rapid control edits into one preview calculation."""
+        if not self.workspace.mdi_area.is_panel_visible("e"):
+            return
+        geometry = self._rendered_model
+        if not geometry.monochromator_enabled or not geometry.detector_enabled:
+            self.workspace.clear_detector_result(
+                "Для расчёта включите монохроматор и детектор в левой панели."
+            )
+            return
+        if self._detector_cancel_event is not None:
+            self._detector_cancel_event.set()
+        self._detector_debounce_timer.start()
+
+    def _start_detector_preview(self) -> None:
+        self._launch_detector_calculation("preview")
+
+    def _start_detector_full_calculation(self) -> None:
+        self._detector_debounce_timer.stop()
+        self._launch_detector_calculation("full")
+
+    def _launch_detector_calculation(self, quality: str) -> None:
+        from dataclasses import asdict
+        geometry = InstrumentGeometry(**asdict(self._rendered_model))
+        if not geometry.monochromator_enabled or not geometry.detector_enabled:
+            self.workspace.clear_detector_result(
+                "Для расчёта включите монохроматор и детектор."
+            )
+            return
+        if self._detector_cancel_event is not None:
+            self._detector_cancel_event.set()
+        self._detector_generation += 1
+        generation = self._detector_generation
+        cancel_event = Event()
+        self._detector_cancel_event = cancel_event
+        task = DetectorCalculationTask(
+            generation, asdict(geometry), quality=quality,
+            backend="auto", cancel_event=cancel_event,
+        )
+        task.signals.completed.connect(self._on_detector_calculation_completed)
+        task.signals.progress.connect(self._on_detector_calculation_progress)
+        task.signals.failed.connect(self._on_detector_calculation_failed)
+        task.signals.cancelled.connect(self._on_detector_calculation_cancelled)
+        self._detector_task = task
+        self.workspace.detector_panel.set_busy(
+            "Полный расчёт…" if quality == "full" else "Расчёт обновлённого положения…"
+        )
+        self._detector_pool.start(task)
+
+    def _on_detector_calculation_progress(self, generation: int, _completed: int, message: str) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        self.workspace.detector_panel.set_progress(str(message))
+
+    def _on_detector_calculation_completed(self, generation: int, geometry_values: dict, result) -> None:
+        from dataclasses import asdict
+        if int(generation) != self._detector_generation:
+            return
+        # A late result must never overwrite a newer visible mechanical pose.
+        if asdict(self._rendered_model) != dict(geometry_values):
+            self._schedule_detector_preview()
+            return
+        self.workspace.update_detector_result(
+            result,
+            geometry_summary=(
+                f"γD={self._rendered_model.detector_angle_deg:+.3f}° · "
+                f"D={self._rendered_model.detector_distance_mm:.3f} мм"
+            ),
+        )
+        self._detector_task = None
+
+    def _on_detector_calculation_failed(self, generation: int, message: str) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        self.workspace.set_detector_status(message, error=True)
+        self._detector_task = None
+
+    def _on_detector_calculation_cancelled(self, generation: int) -> None:
+        if int(generation) == self._detector_generation:
+            self._detector_task = None
+
+    def _open_detector_scan_dialog(self) -> None:
+        if not self._rendered_model.monochromator_enabled or not self._rendered_model.detector_enabled:
+            QMessageBox.information(
+                self, "Модельный скан", "Для модельного скана включите монохроматор и детектор."
+            )
+            return
+        if self._detector_scan_dialog is not None and self._detector_scan_dialog.isVisible():
+            self._detector_scan_dialog.raise_()
+            self._detector_scan_dialog.activateWindow()
+            return
+        dialog = DetectorScanDialog(self._rendered_model, self)
+        dialog.start_requested.connect(self._start_detector_scan_task)
+        dialog.cancel_requested.connect(self._cancel_detector_scan_task)
+        dialog.finished.connect(lambda _result: setattr(self, "_detector_scan_dialog", None))
+        self._detector_scan_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _start_detector_scan_task(self, spec: dict) -> None:
+        from dataclasses import asdict
+        dialog = self._detector_scan_dialog
+        if dialog is None:
+            return
+        if self._detector_cancel_event is not None:
+            self._detector_cancel_event.set()
+        if self._detector_scan_cancel_event is not None:
+            self._detector_scan_cancel_event.set()
+        self._detector_generation += 1
+        generation = self._detector_generation
+        cancel_event = Event()
+        self._detector_scan_cancel_event = cancel_event
+        base = InstrumentGeometry(**asdict(self._rendered_model))
+        task = DetectorScanTask(
+            generation, asdict(base), spec,
+            first_sequence=self.scan_session.next_sequence,
+            cancel_event=cancel_event,
+        )
+        task.signals.progress.connect(self._on_detector_scan_progress)
+        task.signals.completed.connect(self._on_detector_scan_completed)
+        task.signals.failed.connect(self._on_detector_scan_failed)
+        task.signals.cancelled.connect(self._on_detector_scan_cancelled)
+        self._detector_task = task
+        dialog.set_progress(0, len(spec.get("values", ())), "Подготовка модельного скана…")
+        self.workspace.set_detector_status("Выполняется модельный скан…")
+        self._detector_pool.start(task)
+
+    def _on_detector_scan_progress(self, generation: int, completed: int, message: str) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        dialog = self._detector_scan_dialog
+        if dialog is not None:
+            dialog.set_progress(completed, dialog.progress.maximum(), message)
+
+    def _on_detector_scan_completed(self, generation: int, spec: dict, snapshots) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        try:
+            # Commit the whole series only after every point passed model and
+            # metadata validation.  This prevents partially valid scans.
+            stored = self.scan_session.add_many(snapshots)
+        except Exception as exc:
+            self._on_detector_scan_failed(generation, f"Ошибка сохранения серии: {type(exc).__name__}: {exc}")
+            return
+        self.workspace.refresh_scans(show=True)
+        dialog = self._detector_scan_dialog
+        if dialog is not None:
+            dialog.set_finished(len(stored))
+        self.workspace.set_detector_status(
+            f"Модельный скан завершён: {len(stored)} карт добавлено в общую ленту Scans."
+        )
+        self.status_label.setText(
+            f"Модельный скан {spec.get('parameter', '')}: {len(stored)} точек добавлено в Scans"
+        )
+        self._detector_task = None
+
+    def _on_detector_scan_failed(self, generation: int, message: str) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        dialog = self._detector_scan_dialog
+        if dialog is not None:
+            dialog.set_failed(message)
+        self.workspace.set_detector_status(message, error=True)
+        self._detector_task = None
+
+    def _on_detector_scan_cancelled(self, generation: int) -> None:
+        if int(generation) != self._detector_generation:
+            return
+        dialog = self._detector_scan_dialog
+        if dialog is not None:
+            dialog.set_cancelled()
+        self.workspace.set_detector_status("Модельный скан отменён; неполная серия не добавлена.")
+        self._detector_task = None
+
+    def _cancel_detector_scan_task(self) -> None:
+        if self._detector_scan_cancel_event is not None:
+            self._detector_scan_cancel_event.set()
 
     def _capture_detector_scan(self) -> None:
         """Capture the last successfully rendered detector footprint + geometry."""

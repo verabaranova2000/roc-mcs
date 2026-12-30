@@ -479,7 +479,11 @@ def _tube_clearance(
     return radius - max(r_start, r_end)
 
 
-def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsResult:
+def calculate_optics(
+    config: MonochromatorOpticsConfig, *, compute_backend: str = "auto", cancel_event=None,
+    ray_chunk_callback=None, replicate_complete_callback=None,
+    finite_beam_chunk_size: int = 4096, progress_callback=None,
+) -> MonochromatorOpticsResult:
     """Calculate Mo Kα₁/Kα₂ central rays and their transmission through the transition port.
 
     The outgoing Kα₁ line is defined as +X. ``crystal_to_reference_mm`` sets
@@ -584,6 +588,12 @@ def calculate_optics(config: MonochromatorOpticsConfig) -> MonochromatorOpticsRe
         focal_spot_short_mm=float(spot_short),
         focal_spot_long_mm=float(spot_long),
         source_frame=source_frame,
+        compute_backend=compute_backend,
+        cancel_event=cancel_event,
+        ray_chunk_callback=ray_chunk_callback,
+        replicate_complete_callback=replicate_complete_callback,
+        finite_beam_chunk_size=finite_beam_chunk_size,
+        progress_callback=progress_callback,
     )
 
     return MonochromatorOpticsResult(

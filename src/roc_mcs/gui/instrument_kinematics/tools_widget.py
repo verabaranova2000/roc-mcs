@@ -75,6 +75,7 @@ class InstrumentPlotToolsWidget(QWidget):
     # Projection switching is deliberately not exposed as four extra toolbar buttons.
     projection_requested = pyqtSignal(bool)
     scan_capture_requested = pyqtSignal()
+    sample_visibility_changed = pyqtSignal(bool)
     beam_appearance_changed = pyqtSignal(dict)
     reciprocal_space_changed = pyqtSignal(dict)
     reciprocal_pose_apply_requested = pyqtSignal(dict)
@@ -150,6 +151,18 @@ class InstrumentPlotToolsWidget(QWidget):
             self.capture_scan_button.clicked.connect(self.scan_capture_requested.emit)
             row.addWidget(self.capture_scan_button)
 
+        self.sample_visibility_button = None
+        if self._include_orientation:
+            self.sample_visibility_button = self._button(
+                "sample_show.svg",
+                "Скрыть образец на столике (повторное нажатие покажет образец)",
+                name="instrumentSampleVisibility",
+            )
+            self.sample_visibility_button.setCheckable(True)
+            self.sample_visibility_button.setChecked(True)
+            self.sample_visibility_button.toggled.connect(self._on_sample_visibility_toggled)
+            row.addWidget(self.sample_visibility_button)
+
         self.scene_objects_button = None
         self.scene_objects_menu = None
         self.beam_appearance_action = None
@@ -188,6 +201,43 @@ class InstrumentPlotToolsWidget(QWidget):
             return max(12, min(20, int(raw)))
         except (TypeError, ValueError, OverflowError):
             return 16
+
+    def _on_sample_visibility_toggled(self, visible: bool) -> None:
+        visible = bool(visible)
+        button = self.sample_visibility_button
+        if button is not None:
+            label = "Скрыть образец" if visible else "Показать образец"
+            button.setToolTip(f"{label} на столике")
+            button.setAccessibleName(f"{label} на столике")
+            button.setIcon(svg_icon(
+                ICON_DIR / ("sample_show.svg" if visible else "sample_hide.svg"),
+                widget=button,
+            ))
+        self.sample_visibility_changed.emit(visible)
+
+    def set_sample_visibility(self, visible: bool, *, emit: bool = False) -> None:
+        button = self.sample_visibility_button
+        if button is None:
+            return
+        visible = bool(visible)
+        button.blockSignals(True)
+        button.setChecked(visible)
+        button.blockSignals(False)
+        self._on_sample_visibility_visual(visible)
+        if emit:
+            self.sample_visibility_changed.emit(visible)
+
+    def _on_sample_visibility_visual(self, visible: bool) -> None:
+        button = self.sample_visibility_button
+        if button is None:
+            return
+        label = "Скрыть образец" if visible else "Показать образец"
+        button.setToolTip(f"{label} на столике")
+        button.setAccessibleName(f"{label} на столике")
+        button.setIcon(svg_icon(
+            ICON_DIR / ("sample_show.svg" if visible else "sample_hide.svg"),
+            color=theme_colors(self._theme)["text"], widget=button,
+        ))
 
     def _button(self, icon_name: str, tooltip: str, *, name: str | None = None) -> QToolButton:
         button = QToolButton(self)
@@ -552,6 +602,8 @@ class InstrumentPlotToolsWidget(QWidget):
             self.orientation_button.setEnabled(self._scene_available)
         if self.scene_objects_button is not None:
             self.scene_objects_button.setEnabled(self._scene_available)
+        if self.sample_visibility_button is not None:
+            self.sample_visibility_button.setEnabled(self._scene_available)
         if not self._scene_available:
             self.setToolTip("VTK недоступен: установите vtk в используемое Python-окружение.")
         else:
@@ -572,6 +624,8 @@ class InstrumentPlotToolsWidget(QWidget):
             self.capture_scan_button.setIcon(svg_icon(
                 ICON_DIR / "scan_capture.svg", color=foreground, widget=self.capture_scan_button,
             ))
+        if self.sample_visibility_button is not None:
+            self._on_sample_visibility_visual(self.sample_visibility_button.isChecked())
         if self.scene_objects_button is not None:
             self.scene_objects_button.setIcon(svg_icon(
                 ICON_DIR / "vtk_scene_objects_1.svg", color=foreground,

@@ -233,7 +233,6 @@ class InstrumentGeometry:
     detector_scale_mount_width_mm: float = 24.0
     detector_scale_mount_height_mm: float = 14.0
     detector_scale_mount_embed_mm: float = 1.0
-
     # Specimen placement on the tabletop.  These are the only additional
     # specimen pose coordinates: a polar in-plane translation of its centre
     # and a yaw about the tabletop normal.  Pitch/roll are deliberately not
@@ -436,6 +435,10 @@ class InstrumentGeometry:
     monochromator_crystal_offset_x_mm: float = 0.0
     monochromator_crystal_offset_y_mm: float = 0.0
     monochromator_crystal_offset_z_mm: float = 0.0
+    # Appended model-only parameter: relative emitted Kα₂/Kα₁ line weight for
+    # composite detector fluence maps. Default 1.0 is a placeholder, not a
+    # measured spectrum; kept last to preserve every legacy positional field.
+    detector_kalpha2_relative_weight: float = 1.0
 
     def sync_mechanical_datums(self) -> None:
         """Rebuild dependent geometry from the measured LAB and ring datums.
@@ -650,6 +653,14 @@ class InstrumentGeometry:
             raise ValueError("beam_envelope_enabled должен быть логическим значением")
         if not isinstance(self.detector_enabled, bool):
             raise ValueError("detector_enabled должен быть логическим значением")
+        spectral_ratio = self.detector_kalpha2_relative_weight
+        if (isinstance(spectral_ratio, (bool, np.bool_))
+                or not isinstance(spectral_ratio, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(spectral_ratio))
+                or not 0.0 <= float(spectral_ratio) <= 10.0):
+            raise ValueError(
+                "detector_kalpha2_relative_weight должен быть числом в диапазоне 0…10"
+            )
         if not isinstance(self.diffraction_enabled, bool):
             raise ValueError("diffraction_enabled должен быть логическим значением")
         if not isinstance(self.beam_observed_detector_dx_enabled, bool):

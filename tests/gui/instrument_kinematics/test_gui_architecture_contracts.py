@@ -34,9 +34,9 @@ def test_gui_is_split_into_window_workspace_and_pure_plotting_layers():
     assert "load_workspace_layout_settings(\"instrument_kinematics\")" in window
 
 
-def test_workspace_has_four_independent_mdi_panels_and_scoped_persistence():
+def test_workspace_has_five_independent_mdi_panels_and_scoped_persistence():
     source = (GUI / "workspace.py").read_text(encoding="utf-8")
-    assert 'PANEL_ORDER = ("a", "b", "c", "d")' in source
+    assert 'PANEL_ORDER = ("a", "b", "c", "d", "e")' in source
     assert 'settings_scope: str = "instrument_kinematics"' in source
     assert "class InstrumentMdiArea(QMdiArea)" in source
     assert "class InstrumentWorkspaceWidget(QWidget)" in source

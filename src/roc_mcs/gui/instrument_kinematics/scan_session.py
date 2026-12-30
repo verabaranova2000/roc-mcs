@@ -35,7 +35,7 @@ from roc_mcs.diffraction_geometry.instrument_kinematics import (
 from .beam_appearance_model import normalize_beam_appearance
 
 SCAN_BUNDLE_FORMAT = "roc-mcs-detector-scans"
-SCAN_BUNDLE_VERSION = 1
+SCAN_BUNDLE_VERSION = 2
 DETECTOR_PIXEL_COUNT = 256
 
 
@@ -221,6 +221,10 @@ class DetectorScanSnapshot:
     image: np.ndarray
     configuration: dict[str, Any]
     metadata: dict[str, Any] = field(default_factory=dict)
+    signal_total: np.ndarray | None = None
+    signal_kalpha1: np.ndarray | None = None
+    signal_kalpha2: np.ndarray | None = None
+    signal_standard_error: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         self.scan_id = str(self.scan_id or uuid.uuid4().hex)
@@ -250,6 +254,47 @@ class DetectorScanSnapshot:
             raise ValueError("Метаданные снимка должны быть словарём.")
         self.configuration = _json_copy(self.configuration)
         self.metadata = _json_copy(self.metadata)
+        signal_values = (self.signal_total, self.signal_kalpha1, self.signal_kalpha2)
+        if any(value is not None for value in signal_values):
+            if any(value is None for value in signal_values):
+                raise ValueError("Модельный сигнал должен содержать total, Kα₁ и Kα₂ карты совместно.")
+            for field_name in ("signal_total", "signal_kalpha1", "signal_kalpha2"):
+                array = np.asarray(getattr(self, field_name), dtype=np.float64)
+                if (array.shape != image.shape or not np.isfinite(array).all()
+                        or np.any(array < 0.0)):
+                    raise ValueError(f"{field_name} должна быть конечной неотрицательной матрицей той же формы.")
+                array = np.ascontiguousarray(array.copy())
+                array.setflags(write=False)
+                setattr(self, field_name, array)
+            if self.signal_standard_error is not None:
+                array = np.asarray(self.signal_standard_error, dtype=np.float64)
+                if (array.shape != image.shape or not np.isfinite(array).all()
+                        or np.any(array < 0.0)):
+                    raise ValueError("signal_standard_error должна быть конечной неотрицательной матрицей той же формы.")
+                array = np.ascontiguousarray(array.copy())
+                array.setflags(write=False)
+                self.signal_standard_error = array
+            else:
+                self.signal_standard_error = np.zeros_like(self.signal_total)
+                self.signal_standard_error.setflags(write=False)
+            expected_kind = "modelled_primary_beam_fluence_relative"
+            if self.metadata.get("signal_kind", expected_kind) != expected_kind:
+                raise ValueError("Модельные карты требуют signal_kind=modelled_primary_beam_fluence_relative.")
+            self.metadata["signal_kind"] = expected_kind
+            ratio = float(self.metadata.get("kalpha2_relative_weight", 1.0))
+            if not math.isfinite(ratio) or ratio < 0.0:
+                raise ValueError("kalpha2_relative_weight должен быть конечным и неотрицательным.")
+            if not np.allclose(self.signal_total, self.signal_kalpha1 + ratio*self.signal_kalpha2,
+                               rtol=2e-7, atol=1e-12):
+                raise ValueError("Суммарная карта не совпадает с Kα₁ + вес(Kα₂)·Kα₂.")
+            self.metadata["kalpha2_relative_weight"] = ratio
+        else:
+            if self.signal_standard_error is not None:
+                raise ValueError("Карта ошибки не может храниться без модельных сигналов.")
+            if self.metadata.get("signal_kind", "geometrical_footprint_not_measured_intensity") != (
+                "geometrical_footprint_not_measured_intensity"
+            ):
+                raise ValueError("Неизвестный тип сигнала снимка без модельных карт.")
         if "beam_appearance" in self.metadata:
             self.metadata["beam_appearance"] = normalize_beam_appearance(
                 self.metadata["beam_appearance"]
@@ -378,11 +423,11 @@ class DetectorScanSnapshot:
             ):
                 raise ValueError(f"Граница матрицы {key} не согласована с её центром и размером.")
             self.metadata[key] = expected_value
-        if self.metadata.get("signal_kind", "geometrical_footprint_not_measured_intensity") != (
-            "geometrical_footprint_not_measured_intensity"
-        ):
-            raise ValueError("Неизвестный тип сигнала снимка: ожидается геометрическая маска.")
-        self.metadata.setdefault("signal_kind", "geometrical_footprint_not_measured_intensity")
+        self.metadata.setdefault(
+            "signal_kind",
+            "modelled_primary_beam_fluence_relative" if self.signal_total is not None
+            else "geometrical_footprint_not_measured_intensity",
+        )
         self.metadata.setdefault("pixel_count", pixel_count)
         self.metadata.setdefault("matrix_size_mm", matrix_size)
         self.metadata.setdefault("pixel_pitch_mm", pixel_pitch)
@@ -435,6 +480,10 @@ class DetectorScanSnapshot:
             image=self.image.copy(),
             configuration=copy.deepcopy(self.configuration),
             metadata=copy.deepcopy(self.metadata),
+            signal_total=None if self.signal_total is None else self.signal_total.copy(),
+            signal_kalpha1=None if self.signal_kalpha1 is None else self.signal_kalpha1.copy(),
+            signal_kalpha2=None if self.signal_kalpha2 is None else self.signal_kalpha2.copy(),
+            signal_standard_error=None if self.signal_standard_error is None else self.signal_standard_error.copy(),
         )
 
 
@@ -570,6 +619,117 @@ def capture_detector_snapshot(
     )
 
 
+def capture_modelled_detector_snapshot(
+    geometry: InstrumentGeometry,
+    result,
+    *,
+    sequence: int,
+    label: str | None = None,
+    scan_series: Mapping[str, Any] | None = None,
+) -> DetectorScanSnapshot:
+    """Store a modelled primary-beam fluence map in the shared scan session.
+
+    ``image`` remains the legacy categorical mask shape (0/1/2), but for a
+    modelled scan it means non-zero simulated fluence (0/1, no shadow class).
+    The four float64 signal arrays are stored separately and survive archive
+    export/import without being quantised into the legacy mask.
+    """
+    geometry.validate()
+    if not bool(geometry.detector_enabled):
+        raise ScanCaptureError("Детектор выключен в текущей конфигурации.")
+    result_ratio = float(result.kalpha2_relative_weight)
+    geometry_ratio = float(geometry.detector_kalpha2_relative_weight)
+    if not math.isclose(result_ratio, geometry_ratio, rel_tol=0.0, abs_tol=1.0e-12):
+        raise ScanCaptureError(
+            "Спектральный вес Kα₂ в результате не совпадает с зафиксированной конфигурацией прибора."
+        )
+    total = np.asarray(result.total, dtype=np.float64)
+    k1 = np.asarray(result.kalpha1, dtype=np.float64)
+    k2 = np.asarray(result.kalpha2, dtype=np.float64)
+    error = np.asarray(result.standard_error, dtype=np.float64)
+    if total.shape != (DETECTOR_PIXEL_COUNT, DETECTOR_PIXEL_COUNT):
+        raise ScanCaptureError("Модельный сигнал должен иметь размер 256×256.")
+    if any(array.shape != total.shape for array in (k1, k2, error)):
+        raise ScanCaptureError("Компоненты модельного сигнала имеют разные размеры.")
+    if not all(np.isfinite(array).all() and np.all(array >= 0.0) for array in (total, k1, k2, error)):
+        raise ScanCaptureError("Модельный сигнал содержит некорректные значения.")
+
+    detector = detector_assembly_geometry(geometry)
+    center = np.asarray(detector.active_center, dtype=np.float64)
+    tangent = np.asarray(detector.tangent, dtype=np.float64)
+    normal = np.asarray(detector.radial, dtype=np.float64)
+    vertical = np.array((0.0, 0.0, 1.0), dtype=np.float64)
+    matrix_size = float(geometry.detector_matrix_size_mm)
+    pixel_pitch = matrix_size / DETECTOR_PIXEL_COUNT
+    mask = (total > 0.0).astype(np.uint8)
+    visible_count = int(np.count_nonzero(mask))
+    metadata = {
+        "coordinate_system_id": LAB_COORDINATE_SYSTEM_ID,
+        "coordinate_system_description": (
+            "LAB: top surface of omega graduated cylinder is Z=0; +Z upward; +X incident-beam direction."
+        ),
+        "detector_center_lab_mm": center.tolist(),
+        "detector_tangent_lab": tangent.tolist(),
+        "detector_normal_lab": normal.tolist(),
+        "detector_vertical_lab": vertical.tolist(),
+        "detector_angle_deg": float(geometry.detector_angle_deg),
+        "detector_vertical_offset_mm": float(geometry.detector_vertical_offset_mm),
+        "matrix_size_mm": matrix_size,
+        "pixel_count": DETECTOR_PIXEL_COUNT,
+        "pixel_pitch_mm": pixel_pitch,
+        "detector_z_min_mm": float(center[2] - 0.5*matrix_size),
+        "detector_z_max_mm": float(center[2] + 0.5*matrix_size),
+        "sample_center_lab_mm": np.asarray(state(geometry).sample_center, dtype=float).tolist(),
+        "omega_deg": float(geometry.omega_deg),
+        "psi_deg": float(geometry.psi_deg),
+        "carrier_transverse_offset_mm": float(geometry.carrier_transverse_offset_mm),
+        "detector_gamma_deg": float(geometry.detector_angle_deg),
+        "incident_beam_height_above_omega_surface_mm": float(
+            geometry.incident_beam_height_above_omega_surface_mm
+        ),
+        "shadowed_ray_fraction": 0.0,
+        "visible_pixel_count": visible_count,
+        "shadow_pixel_count": 0,
+        "shadowed_pixel_fraction": 0.0,
+        "detector_view_orientation": "mirror_columns_viewed_from_incident_beam_side",
+        "beam_appearance_schema_version": 1,
+        "beam_appearance": normalize_beam_appearance({}),
+        "signal_kind": "modelled_primary_beam_fluence_relative",
+        "modelled_beam_available": True,
+        "fluence_unit": "relative_weight_per_normalized_characteristic_line",
+        "kalpha2_relative_weight": float(result.kalpha2_relative_weight),
+        "phase_space_power": int(result.phase_space_power),
+        "phase_space_replicates": int(result.replicate_count),
+        "phase_space_seed": int(result.phase_space_seed),
+        "compute_backend": str(result.compute_backend),
+        "quality": str(result.quality),
+        "ray_count_kalpha1": int(result.ray_count_kalpha1),
+        "ray_count_kalpha2": int(result.ray_count_kalpha2),
+        "deposited_weight_kalpha1": float(result.deposited_weight_kalpha1),
+        "deposited_weight_kalpha2": float(result.deposited_weight_kalpha2),
+        "relative_transmission_kalpha1": float(result.relative_transmission_kalpha1),
+        "relative_transmission_kalpha2": float(result.relative_transmission_kalpha2),
+        "reflected_fraction_kalpha1": float(getattr(result, "reflected_fraction_kalpha1", 0.0)),
+        "reflected_fraction_kalpha2": float(getattr(result, "reflected_fraction_kalpha2", 0.0)),
+        "relative_slit_transmission_kalpha1": float(getattr(result, "relative_slit_transmission_kalpha1", 0.0)),
+        "relative_slit_transmission_kalpha2": float(getattr(result, "relative_slit_transmission_kalpha2", 0.0)),
+        "relative_collimator_transmission_kalpha1": float(getattr(result, "relative_collimator_transmission_kalpha1", 0.0)),
+        "relative_collimator_transmission_kalpha2": float(getattr(result, "relative_collimator_transmission_kalpha2", 0.0)),
+        "relative_sensor_capture_kalpha1": float(result.relative_sensor_capture_kalpha1),
+        "relative_sensor_capture_kalpha2": float(result.relative_sensor_capture_kalpha2),
+        "model_notes": list(result.notes),
+        "scan_series": _json_copy(dict(scan_series or {})),
+    }
+    return DetectorScanSnapshot(
+        scan_id=uuid.uuid4().hex, sequence=int(sequence),
+        label=label or f"Scan {int(sequence):03d}",
+        captured_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        image=mask, configuration=as_geometry_dict(geometry), metadata=metadata,
+        signal_total=total, signal_kalpha1=k1, signal_kalpha2=k2,
+        signal_standard_error=error,
+    )
+
+
 def as_geometry_dict(geometry: InstrumentGeometry) -> dict[str, Any]:
     """Serialize every model field plus the explicit LAB datum version marker."""
     from dataclasses import asdict
@@ -625,6 +785,46 @@ class ScanSession:
             self._revision += 1
         return item
 
+    def add_many(
+        self,
+        snapshots: Iterable[DetectorScanSnapshot],
+        *,
+        mark_dirty: bool = True,
+    ) -> tuple[DetectorScanSnapshot, ...]:
+        """Atomically append a batch after every item has been detached/validated.
+
+        This is used for modelled scans: either every calculated point enters the
+        shared Scans strip, or none do.  The session is untouched if validation
+        of any member fails.
+        """
+        detached = []
+        for snapshot in snapshots:
+            if not isinstance(snapshot, DetectorScanSnapshot):
+                raise TypeError("В сессию можно добавить только DetectorScanSnapshot.")
+            detached.append(snapshot.detached())
+        if not detached:
+            return ()
+
+        existing_ids = {item.scan_id for item in self._items}
+        existing_sequences = {item.sequence for item in self._items}
+        next_sequence = self.next_sequence
+        for item in detached:
+            if item.scan_id in existing_ids:
+                item.scan_id = uuid.uuid4().hex
+            existing_ids.add(item.scan_id)
+            if item.sequence in existing_sequences:
+                item.sequence = next_sequence
+                item.label = f"Scan {item.sequence:03d}" if item.label.startswith("Scan ") else item.label
+            existing_sequences.add(item.sequence)
+            next_sequence = max(next_sequence, item.sequence + 1)
+
+        # Single mutation point: all preceding validation and ID/sequence work
+        # happened against local copies only.
+        self._items.extend(detached)
+        if mark_dirty:
+            self._revision += 1
+        return tuple(detached)
+
     def remove(self, scan_id: str) -> bool:
         before = len(self._items)
         self._items = [item for item in self._items if item.scan_id != str(scan_id)]
@@ -674,12 +874,23 @@ class ScanSession:
                     buffer = BytesIO()
                     np.save(buffer, item.image, allow_pickle=False)
                     archive.writestr(image_path, buffer.getvalue())
+                    signal_paths = {}
+                    for field_name in ("signal_total", "signal_kalpha1", "signal_kalpha2", "signal_standard_error"):
+                        values = getattr(item, field_name)
+                        if values is None:
+                            continue
+                        signal_path = f"signals/{item.scan_id}_{field_name}.npy"
+                        signal_buffer = BytesIO()
+                        np.save(signal_buffer, values, allow_pickle=False)
+                        archive.writestr(signal_path, signal_buffer.getvalue())
+                        signal_paths[field_name] = signal_path
                     manifest_scans.append({
                         "scan_id": item.scan_id,
                         "sequence": item.sequence,
                         "label": item.label,
                         "captured_at": item.captured_at,
                         "image_path": image_path,
+                        "signal_paths": signal_paths,
                         "configuration": item.configuration,
                         "metadata": item.metadata,
                     })
@@ -687,6 +898,7 @@ class ScanSession:
                     "format": SCAN_BUNDLE_FORMAT,
                     "version": SCAN_BUNDLE_VERSION,
                     "image_encoding": "numpy-npy-uint8-mask-0-bg-1-visible-2-shadow",
+                    "signal_encoding": "optional-numpy-npy-float64-relative-fluence",
                     "coordinate_system_id": LAB_COORDINATE_SYSTEM_ID,
                     "scan_count": len(manifest_scans),
                     "scans": manifest_scans,
@@ -710,7 +922,7 @@ class ScanSession:
         loaded: list[DetectorScanSnapshot] = []
         with zipfile.ZipFile(source, "r") as archive:
             infos = archive.infolist()
-            if len(infos) > 5002:
+            if len(infos) > 25002:
                 raise ValueError("Коллекция содержит слишком много файлов.")
             names = {info.filename for info in infos}
             if len(names) != len(infos):
@@ -723,7 +935,8 @@ class ScanSession:
             manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
             if not isinstance(manifest, dict) or manifest.get("format") != SCAN_BUNDLE_FORMAT:
                 raise ValueError("Это не архив снимков ROC–MCS.")
-            if int(manifest.get("version", -1)) != SCAN_BUNDLE_VERSION:
+            bundle_version = int(manifest.get("version", -1))
+            if bundle_version not in {1, SCAN_BUNDLE_VERSION}:
                 raise ValueError(f"Неподдерживаемая версия архива снимков: {manifest.get('version')}.")
             if manifest.get("coordinate_system_id") != LAB_COORDINATE_SYSTEM_ID:
                 raise ValueError("Архив снимков создан в неизвестной системе координат LAB.")
@@ -747,6 +960,24 @@ class ScanSession:
                 if total_image_bytes > 512 * 1024 * 1024:
                     raise ValueError("Общий объём изображений в архиве превышает 512 МБ.")
                 image = np.load(BytesIO(archive.read(image_path)), allow_pickle=False)
+                signal_arrays = {}
+                raw_signal_paths = row.get("signal_paths", {})
+                if raw_signal_paths is not None and not isinstance(raw_signal_paths, dict):
+                    raise ValueError("signal_paths в манифесте должны быть словарём.")
+                for field_name, signal_path_value in (raw_signal_paths or {}).items():
+                    if field_name not in {"signal_total", "signal_kalpha1", "signal_kalpha2", "signal_standard_error"}:
+                        raise ValueError("Неизвестный массив модельного сигнала в архиве.")
+                    signal_path = str(signal_path_value)
+                    pure_signal = PurePosixPath(signal_path)
+                    if pure_signal.is_absolute() or ".." in pure_signal.parts or signal_path not in names:
+                        raise ValueError("Недопустимый путь модельного сигнала в архиве.")
+                    signal_info = archive.getinfo(signal_path)
+                    if signal_info.file_size > 16 * 1024 * 1024:
+                        raise ValueError("Файл модельного сигнала превышает допустимый размер.")
+                    total_image_bytes += signal_info.file_size
+                    if total_image_bytes > 512 * 1024 * 1024:
+                        raise ValueError("Общий объём изображений/сигналов в архиве превышает 512 МБ.")
+                    signal_arrays[field_name] = np.load(BytesIO(archive.read(signal_path)), allow_pickle=False)
                 snapshot = DetectorScanSnapshot(
                     scan_id=str(row.get("scan_id") or uuid.uuid4().hex),
                     sequence=int(row.get("sequence", index)),
@@ -755,6 +986,7 @@ class ScanSession:
                     image=image,
                     configuration=row.get("configuration", {}),
                     metadata=row.get("metadata", {}),
+                    **signal_arrays,
                 )
                 restored_geometry, _migration_notices = geometry_from_mapping(snapshot.configuration)
                 restored_geometry.validate()

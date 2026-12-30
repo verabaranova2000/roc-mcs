@@ -33,8 +33,8 @@ def test_scans_panel_is_bottom_splitter_not_a_fifth_mdi_window():
     assert "ScanFilmstripWidget" in workspace
     assert "self.content_splitter.addWidget(self.mdi_area)" in workspace
     assert "self.content_splitter.addWidget(self.scans_panel)" in workspace
-    # The original MDI panel registry is deliberately unchanged.
-    assert 'PANEL_ORDER = ("a", "b", "c", "d")' in workspace
+    # Detector is a fifth MDI view; the Scans filmstrip remains a separate splitter child.
+    assert 'PANEL_ORDER = ("a", "b", "c", "d", "e")' in workspace
 
 
 def test_session_restore_uses_existing_transactional_model_setter():

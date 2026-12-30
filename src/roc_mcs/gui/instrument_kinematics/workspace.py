@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Four-panel MDI workspace for the instrument-kinematics GUI.
+"""Five-view MDI workspace for the instrument-kinematics GUI.
 
 The component intentionally has its own settings namespace and layout policies.
 It follows the proven ROI Explorer/rocking-simulator interaction model without
@@ -30,12 +30,13 @@ LAYOUTS = ("grid", "row", "column", "focus_3d", "focus_a")
 LAYOUT_VERSION = 1
 logger = logging.getLogger(__name__)
 
-PANEL_ORDER = ("a", "b", "c", "d")
+PANEL_ORDER = ("a", "b", "c", "d", "e")
 PANEL_TITLES = {
     "a": "A · ВИД СБОКУ · X–Z",
     "b": "B · ВИД ПО ОСИ ПУЧКА · Y–Z",
     "c": "C · ВИД СВЕРХУ · X–Y",
     "d": "D · 3D · ИНТЕРАКТИВНАЯ СЦЕНА",
+    "e": "E · 2D · ДЕТЕКТОР",
 }
 
 
@@ -78,7 +79,7 @@ class _InstrumentSubWindow(QMdiSubWindow):
 
 
 class InstrumentMdiArea(QMdiArea):
-    """Independent, persistent MDI window manager for views A/B/C/D."""
+    """Independent, persistent MDI window manager for views A/B/C/D/Detector."""
 
     panel_visibility_changed = pyqtSignal(str, bool)
     layout_choice_changed = pyqtSignal(str)
@@ -358,7 +359,7 @@ class InstrumentMdiArea(QMdiArea):
 
         elif mode == "focus_3d" and "d" in by_key and len(wins) > 1:
             d_window = by_key["d"]
-            others = [by_key[k] for k in ("a", "b", "c") if k in by_key]
+            others = [by_key[k] for k in PANEL_ORDER if k != "d" and k in by_key]
             left_stack_min = sum(min_h[w.panel_key] for w in others) + gap * (len(others)-1)
             left_w = max(min_w.get(others[0].panel_key, 220), round((bounds.width()-gap)*0.34))
             left_w = min(left_w, bounds.width()-gap-min_w["d"])
@@ -379,7 +380,7 @@ class InstrumentMdiArea(QMdiArea):
 
         elif mode == "focus_a" and "a" in by_key and len(wins) > 1:
             a_window = by_key["a"]
-            others = [by_key[k] for k in ("b", "c", "d") if k in by_key]
+            others = [by_key[k] for k in PANEL_ORDER if k != "a" and k in by_key]
             right_stack_min = sum(min_h[w.panel_key] for w in others) + gap * (len(others)-1)
             left_w = max(min_w["a"], round((bounds.width()-gap)*0.60))
             left_w = min(left_w, bounds.width()-gap-min_w[others[0].panel_key])
@@ -407,7 +408,7 @@ class InstrumentMdiArea(QMdiArea):
     @classmethod
     def _grid_rectangles(cls, bounds: QRect, wins: list[_InstrumentSubWindow], gap: int,
                          min_w: dict[str, int], min_h: dict[str, int]) -> list[QRect]:
-        """Stable 2×2 placement in A/B/C/D order; partial layouts use the same slots."""
+        """Stable grid in A/B/C/D/Detector order, including partial visibility sets."""
         keys = {w.panel_key for w in wins}
         if keys == {"a", "c", "d"} and len(wins) == 3:
             half_w = max(min_w["a"], round((bounds.width() - gap) * 0.34))
@@ -421,16 +422,32 @@ class InstrumentMdiArea(QMdiArea):
         if len(wins) == 2:
             return cls._rectangles(bounds, [1, 1],
                                    [min_w[w.panel_key] for w in wins], "horizontal", gap)
-        half_w = max(1, (bounds.width()-gap)//2)
-        half_h = max(1, (bounds.height()-gap)//2)
-        slot = {
-            "a": QRect(bounds.x(), bounds.y(), half_w, half_h),
-            "b": QRect(bounds.x()+half_w+gap, bounds.y(), bounds.width()-half_w-gap, half_h),
-            "c": QRect(bounds.x(), bounds.y()+half_h+gap, half_w, bounds.height()-half_h-gap),
-            "d": QRect(bounds.x()+half_w+gap, bounds.y()+half_h+gap,
-                       bounds.width()-half_w-gap, bounds.height()-half_h-gap),
-        }
-        return [slot[w.panel_key] for w in wins]
+        if len(wins) <= 4:
+            columns = 2
+            rows = (len(wins) + columns - 1) // columns
+            widths = cls._rectangles(bounds, [1.0] * columns, [1] * columns, "horizontal", gap)
+            heights = cls._rectangles(bounds, [1.0] * rows, [1] * rows, "vertical", gap)
+            ordered = sorted(wins, key=lambda window: PANEL_ORDER.index(window.panel_key))
+            slots = {}
+            for index, window in enumerate(ordered):
+                row, column = divmod(index, columns)
+                slots[window.panel_key] = QRect(
+                    widths[column].x(), heights[row].y(),
+                    widths[column].width(), heights[row].height(),
+                )
+            return [slots[window.panel_key] for window in wins]
+        # Five-panel layout (A/B/C/D/Detector): a stable row-major 3×2 grid.
+        count = len(wins)
+        columns = 3
+        rows = (count + columns - 1) // columns
+        widths = cls._rectangles(bounds, [1.0] * columns, [1] * columns, "horizontal", gap)
+        heights = cls._rectangles(bounds, [1.0] * rows, [1] * rows, "vertical", gap)
+        rects = []
+        for index, window in enumerate(wins):
+            row, column = divmod(index, columns)
+            cell = QRect(widths[column].x(), heights[row].y(), widths[column].width(), heights[row].height())
+            rects.append(cell)
+        return rects
 
     def _after_layout(self) -> None:
         self._viewport_size = self.viewport().size()
@@ -507,7 +524,7 @@ class InstrumentMdiArea(QMdiArea):
         self._viewport_size = self.viewport().size()
         self._area_size = self.size()
         self.layout_choice_changed.emit(self._layout_choice)
-        # Synchronize the A/B/C/D check buttons with persisted visibility.
+        # Synchronize all view buttons with persisted visibility.
         for key in PANEL_ORDER:
             self.panel_visibility_changed.emit(key, self.is_panel_visible(key))
         self._schedule_save()
@@ -707,7 +724,7 @@ class LayoutPreviewButton(QToolButton):
 
 
 class InstrumentWorkspaceWidget(QWidget):
-    """Toolbar + four MDI views and a resizable, session-scoped Scans strip."""
+    """Toolbar + five MDI views and a resizable, session-scoped Scans strip."""
 
     scan_capture_requested = pyqtSignal()
     restore_scan_requested = pyqtSignal(str)
@@ -715,6 +732,10 @@ class InstrumentWorkspaceWidget(QWidget):
     reciprocal_space_options_changed = pyqtSignal(dict)
     reciprocal_pose_apply_requested = pyqtSignal(dict)
     reciprocal_pose_restore_requested = pyqtSignal()
+    detector_compute_requested = pyqtSignal()
+    detector_geometry_changed = pyqtSignal(object)
+    detector_full_calculation_requested = pyqtSignal()
+    detector_scan_requested = pyqtSignal()
 
     def __init__(self, geometry, parent=None):
         super().__init__(parent)
@@ -755,11 +776,12 @@ class InstrumentWorkspaceWidget(QWidget):
             ("b", "B", "Показать или скрыть вид по оси пучка Y–Z"),
             ("c", "C", "Показать или скрыть вид сверху X–Y"),
             ("d", "3D", "Показать или скрыть интерактивную трёхмерную сцену"),
+            ("e", "Detector", "Открыть модельную проекцию первичного пучка на 2D-матрице"),
         ):
             button = QToolButton(toolbar)
             button.setText(label)
             button.setCheckable(True)
-            button.setChecked(True)
+            button.setChecked(key != "e")
             button.setAutoRaise(True)
             button.setFixedHeight(25)
             button.setToolTip(tooltip)
@@ -827,7 +849,7 @@ class InstrumentWorkspaceWidget(QWidget):
 
         from PyQt6.QtWidgets import QWidgetAction
         for mode, label in (
-            ("grid", "2 × 2 · все виды"),
+            ("grid", "Сетка · все видимые окна"),
             ("focus_3d", "3D крупно · A/B/C слева"),
             ("focus_a", "Вид A крупно · остальные справа"),
             ("row", "Все окна в один ряд"),
@@ -863,7 +885,7 @@ class InstrumentWorkspaceWidget(QWidget):
         self._create_view_panels(geometry)
         self._create_windows_menu()
 
-        self.mdi_area.panel_visibility_changed.connect(self._sync_window_button)
+        self.mdi_area.panel_visibility_changed.connect(self._on_panel_visibility_changed)
         self.mdi_area.layout_choice_changed.connect(self._sync_layout_previews)
         self._style_toolbar()
         self._sync_layout_previews(self.mdi_area.layout_choice)
@@ -1276,6 +1298,8 @@ class InstrumentWorkspaceWidget(QWidget):
                     tools.reset_view_requested.connect(scene.fit_view)
                     tools.camera_axis_direction_requested.connect(scene.set_camera_axis)
                     tools.perspective_view_requested.connect(scene.set_isometric_view)
+                    if tools.sample_visibility_button is not None:
+                        tools.sample_visibility_changed.connect(scene.set_sample_visible)
                     panel.scene = scene
                     if hasattr(canvas, "set_reciprocal_click_callback"):
                         canvas.set_reciprocal_click_callback(
@@ -1317,6 +1341,21 @@ class InstrumentWorkspaceWidget(QWidget):
             panel.setMinimumSize(200, 145)
             self._view_panels[key] = panel
             self.mdi_area.add_panel(key, panel, title=title, initial_visible=True)
+
+        # E is a separate physical 2-D detector view.  It starts hidden to keep
+        # the historical A/B/C/3D workspace fast and visually unchanged.
+        from .detector_panel import ModelledDetectorPanel
+        detector_panel = ModelledDetectorPanel(self.mdi_area)
+        detector_panel.scan_requested.connect(self.detector_scan_requested.emit)
+        detector_panel.full_calculation_requested.connect(self.detector_full_calculation_requested.emit)
+        detector_panel.tools_widget = detector_panel.tools_widget  # common toolbar/theme hook
+        detector_panel.panel_title = PANEL_TITLES["e"]
+        detector_panel.scene = None
+        detector_panel.figure = detector_panel.figure
+        detector_panel.canvas = detector_panel.canvas
+        self.detector_panel = detector_panel
+        self._view_panels["e"] = detector_panel
+        self.mdi_area.add_panel("e", detector_panel, title=PANEL_TITLES["e"], initial_visible=False)
 
     def _create_windows_menu(self) -> None:
         self.windows_menu.clear()
@@ -1407,6 +1446,7 @@ class InstrumentWorkspaceWidget(QWidget):
                 )
         self._install_panel_figures(prepared)
         self._geometry = geometry
+        self.detector_geometry_changed.emit(geometry)
 
     @property
     def reciprocal_space_options(self) -> dict:
@@ -1774,6 +1814,23 @@ class InstrumentWorkspaceWidget(QWidget):
         figure.savefig(path, dpi=180, facecolor=figure.get_facecolor())
         figure.clear()
 
+    def _on_panel_visibility_changed(self, key: str, visible: bool) -> None:
+        self._sync_window_button(key, visible)
+        if str(key).lower() == "e" and bool(visible):
+            self.detector_compute_requested.emit()
+
+    def update_detector_result(self, result, *, geometry_summary: str = "") -> None:
+        if getattr(self, "detector_panel", None) is not None:
+            self.detector_panel.set_result(result, geometry_summary=geometry_summary)
+
+    def set_detector_status(self, message: str, *, error: bool = False) -> None:
+        if getattr(self, "detector_panel", None) is not None:
+            self.detector_panel.set_status(message, error=error)
+
+    def clear_detector_result(self, message: str) -> None:
+        if getattr(self, "detector_panel", None) is not None:
+            self.detector_panel.clear_result(message)
+
     def _sync_window_button(self, key: str, visible: bool) -> None:
         button = self._window_buttons.get(key)
         if button is not None:
@@ -1831,7 +1888,9 @@ class InstrumentWorkspaceWidget(QWidget):
 
         self._theme = apply_widget_palette(self, requested)
         for panel in self._view_panels.values():
-            panel.tools_widget.apply_theme(self._theme)
+            tools_widget = getattr(panel, "tools_widget", None)
+            if tools_widget is not None and hasattr(tools_widget, "apply_theme"):
+                tools_widget.apply_theme(self._theme)
         self.scans_panel.apply_theme(self._theme)
         self.scans_toggle_button.setIcon(svg_icon(
             ICON_DIR / "scan_filmstrip.svg", color=theme_colors(self._theme)["text"],

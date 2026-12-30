@@ -23,7 +23,7 @@ from roc_mcs.gui.roi_explorer.theme import apply_widget_palette, resolve_theme, 
 from .scan_session import (DetectorScanSnapshot, ScanSession,
                            orient_detector_mask_for_beam_side_view)
 from .beam_appearance_model import normalize_beam_appearance
-from .scan_palette import detector_mask_to_rgb
+from .scan_palette import detector_fluence_to_rgb, detector_mask_to_rgb
 
 
 _COLOR_BACKGROUND = QColor("#101820")
@@ -47,6 +47,11 @@ def _timestamp_label(value: str) -> str:
 
 def scan_mask_rgb(snapshot: DetectorScanSnapshot) -> np.ndarray:
     """Return RGB pixels using the capture-time palette and beam-side view."""
+    if snapshot.signal_total is not None:
+        detector_image = orient_detector_mask_for_beam_side_view(snapshot.signal_total)
+        return detector_fluence_to_rgb(
+            detector_image, vmax=snapshot.metadata.get("scan_series_display_vmax"),
+        )
     detector_image = orient_detector_mask_for_beam_side_view(snapshot.image)
     return detector_mask_to_rgb(
         detector_image, snapshot.metadata.get("beam_appearance"),
@@ -108,10 +113,21 @@ class _ScanCard(QFrame):
         layout.addWidget(self.title)
         z = snapshot.detector_z_mm
         md = snapshot.metadata
-        pose = (
-            f"Zᴅ {z:+.2f} mm  ·  ω {float(md.get('omega_deg', 0.0)):+.2f}°\n"
-            f"ψ {float(md.get('psi_deg', 0.0)):+.2f}°  ·  s {float(md.get('carrier_transverse_offset_mm', 0.0)):+.2f} mm"
-        )
+        series = md.get("scan_series") if isinstance(md.get("scan_series"), dict) else {}
+        if snapshot.signal_total is not None and series:
+            parameter = str(series.get("parameter", "parameter"))
+            value = float(series.get("value", 0.0))
+            unit = str(series.get("unit", ""))
+            mode = str(md.get("quality", "model"))
+            pose = (
+                f"{parameter} = {value:+.4g}{unit} · {mode}\n"
+                f"Zᴅ {z:+.2f} mm · γᴅ {float(md.get('detector_angle_deg', 0.0)):+.2f}°"
+            )
+        else:
+            pose = (
+                f"Zᴅ {z:+.2f} mm  ·  ω {float(md.get('omega_deg', 0.0)):+.2f}°\n"
+                f"ψ {float(md.get('psi_deg', 0.0)):+.2f}°  ·  s {float(md.get('carrier_transverse_offset_mm', 0.0)):+.2f} mm"
+            )
         self.details = QLabel(pose, self)
         self.setToolTip(
             f"{snapshot.label}\n{snapshot.captured_at}\n"

@@ -27,6 +27,12 @@ class _XraylibPlotStub(types.ModuleType):
     def Crystal_dSpacing(self, crystal, h, k, l):
         return float(crystal["a"]) / math.sqrt(h*h+k*k+l*l)
 
+    def Crystal_F_H_StructureFactor(self, crystal, energy_kev, h, k, l, debye, rel_angle):
+        # The GUI geometry test needs only a finite non-zero structure factor
+        # to exercise the Darwin-weighted finite-beam rendering path.
+        # Scientific structure-factor values are covered by theory/crystals tests.
+        return complex(32.0, 0.0)
+
     def Bragg_angle(self, crystal, energy_kev, h, k, l):
         wavelength = self.KEV2ANGST / float(energy_kev)
         d = self.Crystal_dSpacing(crystal, h, k, l)

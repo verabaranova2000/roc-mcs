@@ -369,3 +369,26 @@ def test_scan_preview_honours_hidden_shadow_mode_without_changing_mask():
     assert np.any(np.all(rgb == (0x2A, 0x91, 0xC8), axis=2))
     assert not np.any(np.all(rgb == (0xD8, 0x5A, 0x43), axis=2))
     np.testing.assert_array_equal(snapshot.image, original_mask)
+
+
+def test_add_many_is_atomic_when_one_snapshot_is_invalid():
+    session = ScanSession((_snapshot(1),))
+    before_ids = tuple(item.scan_id for item in session.snapshots)
+    before_revision = session._revision
+    valid = _snapshot(2)
+    invalid = _snapshot(3)
+    invalid.configuration = "not-a-configuration-dict"
+    with pytest.raises(ValueError):
+        session.add_many((valid, invalid))
+    assert tuple(item.scan_id for item in session.snapshots) == before_ids
+    assert session._revision == before_revision
+
+
+def test_add_many_commits_complete_batch_with_one_revision():
+    session = ScanSession((_snapshot(1),))
+    before_revision = session._revision
+    added = session.add_many((_snapshot(2), _snapshot(3)))
+    assert len(added) == 2
+    assert session.count == 3
+    assert session._revision == before_revision + 1
+    assert [item.sequence for item in session.snapshots] == [1, 2, 3]

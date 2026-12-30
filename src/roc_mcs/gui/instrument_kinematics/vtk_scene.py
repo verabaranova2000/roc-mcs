@@ -1691,6 +1691,8 @@ class InstrumentKinematicsVTKScene:
 
         self._actors: list[Any] = []
         self._detail_actors: list[Any] = []
+        self._sample_visible = True
+        self._sample_actors: list[Any] = []
         self._reciprocal_actors: list[Any] = []
         self._reciprocal_caption_actor = None
         self._reciprocal_node_actor = None
@@ -1838,6 +1840,7 @@ class InstrumentKinematicsVTKScene:
             "diffracted_shadow": shadow_color,
         })
         actors = []
+        sample_actors = []
         material_colors = {"monochromator": "mono"}
         surface_finish = {
             "omega_housing": (0.48, 0.60, 0.26),
@@ -1863,10 +1866,13 @@ class InstrumentKinematicsVTKScene:
                 color_key = material_colors.get(material, material)
                 ambient, diffuse, specular = surface_finish.get(material, (0.24, 0.72, 0.16))
                 solid_opacity = (0.18 if material == "sample" and data.diffraction_enabled else 1.0)
-                actors.append(self._poly_actor(
+                actor = self._poly_actor(
                     polygons, colors.get(color_key, colors["muted"]), opacity=solid_opacity,
                     ambient=ambient, diffuse=diffuse, specular=specular,
-                ))
+                )
+                actors.append(actor)
+                if material == "sample":
+                    sample_actors.append(actor)
         opacity = {
             "beam": style["kalpha1_opacity"],
             "kalpha2": style["kalpha2_opacity"],
@@ -1983,10 +1989,13 @@ class InstrumentKinematicsVTKScene:
         if data.diffraction_enabled and data.detail_bounds is not None:
             for material, polygons in (data.detail_solids or {}).items():
                 if polygons:
-                    detail_actors.append(self._poly_actor(
+                    actor = self._poly_actor(
                         polygons, colors.get("sample", colors["muted"]),
                         opacity=0.16, ambient=0.48, diffuse=0.48, specular=0.04,
-                    ))
+                    )
+                    detail_actors.append(actor)
+                    if material == "sample":
+                        sample_actors.append(actor)
             for material, polygons in (data.detail_translucent or {}).items():
                 if polygons:
                     detail_actors.append(self._poly_actor(
@@ -2054,6 +2063,7 @@ class InstrumentKinematicsVTKScene:
         return {
             "geometry": geometry, "theme": theme_key, "data": data,
             "actors": actors, "cube_axes": cube_axes,
+            "sample_actors": sample_actors,
             "reciprocal": reciprocal,
             "caption": caption,
             "detail_actors": detail_actors,
@@ -2917,6 +2927,26 @@ class InstrumentKinematicsVTKScene:
         index = next(i for i, node in enumerate(self._reciprocal_nodes) if node.hkl == active)
         return self.reciprocal_node_hover_info(index)
 
+    def set_sample_visible(self, visible: bool) -> None:
+        """Show or hide only the specimen mesh in both the main and detail views.
+
+        The sample carrier/table, diffraction planes, beams and all other actors
+        remain untouched. Visibility is persistent across transactional scene
+        rebuilds and does not mutate the scientific geometry.
+        """
+        if getattr(self, "_finalized", False):
+            return
+        self._sample_visible = bool(visible)
+        for actor in tuple(getattr(self, "_sample_actors", ())):
+            try:
+                actor.SetVisibility(1 if self._sample_visible else 0)
+            except (AttributeError, RuntimeError):
+                continue
+        try:
+            self._render_window.Render()
+        except (AttributeError, RuntimeError):
+            pass
+
     def commit(self, prepared, *, preserve_camera: bool = True) -> None:
         """Atomically replace the mechanical scene and its scientific overlays.
 
@@ -2931,6 +2961,7 @@ class InstrumentKinematicsVTKScene:
 
         old_actors = list(self._actors)
         old_detail_actors = list(self._detail_actors)
+        old_sample_actors = list(self._sample_actors)
         old_reciprocal_actors = list(self._reciprocal_actors)
         old_ghost_actors = list(self._reciprocal_ghost_actors)
         old_visibility = [(actor, int(actor.GetVisibility())) for actor in old_actors]
@@ -2976,6 +3007,7 @@ class InstrumentKinematicsVTKScene:
         old_occluded_draw = int(self._occluded_renderer.GetDraw())
         new_actors = list(prepared["actors"])
         new_detail_actors = list(prepared.get("detail_actors", ()))
+        new_sample_actors = list(prepared.get("sample_actors", ()))
         reciprocal = prepared.get("reciprocal") or {}
         new_reciprocal_actors = list(reciprocal.get("actors", ()))
         new_reciprocal_caption = reciprocal.get("caption")
@@ -3011,6 +3043,9 @@ class InstrumentKinematicsVTKScene:
                     self._detail_renderer.AddActor(actor)
                 added_detail.append(actor)
 
+            for actor in new_sample_actors:
+                actor.SetVisibility(1 if self._sample_visible else 0)
+
             for actor in new_reciprocal_actors:
                 self._renderer.AddActor(actor)
                 added_reciprocal.append(actor)
@@ -3022,6 +3057,7 @@ class InstrumentKinematicsVTKScene:
 
             self._actors = new_actors
             self._detail_actors = new_detail_actors
+            self._sample_actors = new_sample_actors
             self._scene_data = prepared["data"]
             self._geometry = prepared["geometry"]
             self._theme = prepared["theme"]
@@ -3145,6 +3181,7 @@ class InstrumentKinematicsVTKScene:
                 pass
             self._actors = old_actors
             self._detail_actors = old_detail_actors
+            self._sample_actors = old_sample_actors
             self._reciprocal_actors = old_reciprocal_actors
             self._reciprocal_ghost_actors = old_ghost_actors
             self._renderer.SetBackground(*old_background)
@@ -3483,6 +3520,7 @@ class InstrumentKinematicsVTKScene:
                 pass
         self._actors.clear()
         self._detail_actors.clear()
+        self._sample_actors.clear()
         self._reciprocal_actors.clear()
         self._reciprocal_ghost_actors.clear()
         self._reciprocal_occlusion_locator = None
